@@ -496,10 +496,17 @@ impl AppModel {
         changed
     }
 
-    /// Replaces routing rules with one of the intent presets.
+    /// Replaces preset-managed routing rules while preserving user rules and custom groups.
     pub fn apply_preset(&mut self, preset: RoutePreset) {
+        let custom_rules: Vec<RouteRule> = self
+            .routing
+            .rules
+            .drain(..)
+            .filter(|rule| !rule.is_preset_managed())
+            .collect();
         self.routing.preset = preset;
-        self.routing.rules = preset_rules(preset);
+        self.routing.rules = custom_rules;
+        self.routing.rules.extend(preset_rules(preset));
         match preset {
             RoutePreset::BypassMainland | RoutePreset::Global => {
                 self.routing.final_action = RouteAction::proxy();
@@ -589,13 +596,25 @@ impl AppModel {
     }
 }
 
+/// Matches legacy rules (saved before `preset_managed`) against built-in presets.
+pub(crate) fn matches_builtin_preset_rule(rule: &RouteRule) -> bool {
+    RoutePreset::all()
+        .into_iter()
+        .flat_map(preset_rules)
+        .any(|preset| {
+            preset.name == rule.name
+                && preset.matchers == rule.matchers
+                && preset.action == rule.action
+        })
+}
+
 /// Intent-level presets. Note that geo data is expressed semantically
 /// (`geosites: ["cn"]`), letting each adapter pick native geo fields or
 /// generated rule-sets.
 pub fn preset_rules(preset: RoutePreset) -> Vec<RouteRule> {
     let mut rules = lan_direct_rules();
     let cn_ips = || {
-        RouteRule::new(
+        RouteRule::preset(
             "中国大陆 IP 直连",
             Matchers {
                 geoips: vec!["cn".into()],
@@ -605,7 +624,7 @@ pub fn preset_rules(preset: RoutePreset) -> Vec<RouteRule> {
         )
     };
     let ads = || {
-        RouteRule::new(
+        RouteRule::preset(
             "广告拦截",
             Matchers {
                 geosites: vec!["category-ads-all".into()],
@@ -615,7 +634,7 @@ pub fn preset_rules(preset: RoutePreset) -> Vec<RouteRule> {
         )
     };
     let cn_domains = || {
-        RouteRule::new(
+        RouteRule::preset(
             "中国大陆域名直连",
             Matchers {
                 geosites: vec!["cn".into()],
@@ -630,7 +649,7 @@ pub fn preset_rules(preset: RoutePreset) -> Vec<RouteRule> {
             rules.extend([
                 cn_domains(),
                 cn_ips(),
-                RouteRule::new(
+                RouteRule::preset(
                     "境外网站代理",
                     Matchers {
                         geosites: vec!["geolocation-!cn".into()],
@@ -643,7 +662,7 @@ pub fn preset_rules(preset: RoutePreset) -> Vec<RouteRule> {
         RoutePreset::GfwList => {
             rules.insert(0, ads());
             rules.extend([
-                RouteRule::new(
+                RouteRule::preset(
                     "GFWList 代理",
                     Matchers {
                         geosites: vec!["gfw".into()],
@@ -655,7 +674,7 @@ pub fn preset_rules(preset: RoutePreset) -> Vec<RouteRule> {
                 cn_ips(),
             ]);
         }
-        RoutePreset::ProxyApps => rules.push(RouteRule::new(
+        RoutePreset::ProxyApps => rules.push(RouteRule::preset(
             "指定应用代理",
             Matchers {
                 process_names: vec!["telegram".into(), "chrome".into()],
@@ -671,7 +690,7 @@ pub fn preset_rules(preset: RoutePreset) -> Vec<RouteRule> {
 /// Keep address and domain conditions separate: matcher categories are ANDed.
 pub(crate) fn lan_direct_rules() -> Vec<RouteRule> {
     vec![
-        RouteRule::new(
+        RouteRule::preset(
             "局域网直连",
             Matchers {
                 ip_cidrs: [
@@ -690,7 +709,7 @@ pub(crate) fn lan_direct_rules() -> Vec<RouteRule> {
             },
             RouteAction::direct(),
         ),
-        RouteRule::new(
+        RouteRule::preset(
             "局域网域名直连",
             Matchers {
                 domain_suffixes: ["lan", "local", "localhost", "localdomain"]

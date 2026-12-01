@@ -60,6 +60,10 @@ pub struct DnsServer {
     pub expect_ips: Vec<String>,
     #[serde(default)]
     pub client_subnet: Option<String>,
+    /// `Some(true)` for built-in preset servers, `Some(false)` for explicit user
+    /// servers, and `None` for legacy profiles saved before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset_managed: Option<bool>,
 }
 
 impl DnsServer {
@@ -73,6 +77,7 @@ impl DnsServer {
             strategy: None,
             expect_ips: Vec::new(),
             client_subnet: None,
+            preset_managed: Some(false),
         }
     }
     pub fn https(tag: &str, address: &str) -> Self {
@@ -106,6 +111,16 @@ impl DnsServer {
 
     pub fn is_fakeip(&self) -> bool {
         self.server_type == DnsServerType::FakeIp || self.address.trim() == "fakeip"
+    }
+
+    pub fn is_preset_managed(&self) -> bool {
+        if self.is_fakeip() {
+            return true;
+        }
+        match self.preset_managed {
+            Some(managed) => managed,
+            None => crate::dns::matches_builtin_preset_server(self),
+        }
     }
 }
 
@@ -152,13 +167,16 @@ pub fn default_servers() -> Vec<DnsServer> {
     let mut cn = DnsServer::udp("cn", "223.5.5.5");
     cn.domains = vec!["geosite:cn".into()];
     cn.detour = Some("direct".into());
+    cn.preset_managed = Some(true);
 
     let mut remote = DnsServer::https("remote", "1.1.1.1");
     remote.domains = vec!["geosite:geolocation-!cn".into()];
     remote.detour = Some("proxy".into());
+    remote.preset_managed = Some(true);
 
     let mut local = DnsServer::udp("local", "system");
     local.domains = Vec::new();
+    local.preset_managed = Some(true);
 
     let fakeip = DnsServer {
         tag: "fakeip".into(),
@@ -169,6 +187,7 @@ pub fn default_servers() -> Vec<DnsServer> {
         strategy: None,
         expect_ips: Vec::new(),
         client_subnet: None,
+        preset_managed: Some(true),
     };
     vec![fakeip, cn, remote, local]
 }

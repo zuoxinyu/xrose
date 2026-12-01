@@ -573,6 +573,7 @@ fn parse_clash_dns(
                     strategy: None,
                     expect_ips: Vec::new(),
                     client_subnet: None,
+                    preset_managed: Some(false),
                 });
             };
 

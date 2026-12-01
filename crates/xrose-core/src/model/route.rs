@@ -145,6 +145,10 @@ pub struct RouteRule {
     pub matchers: Matchers,
     #[serde(default)]
     pub action: RouteAction,
+    /// `Some(true)` for built-in preset rules, `Some(false)` for explicit user
+    /// rules, and `None` for legacy profiles saved before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset_managed: Option<bool>,
 }
 
 impl RouteRule {
@@ -155,9 +159,26 @@ impl RouteRule {
             enabled: true,
             matchers,
             action,
+            preset_managed: Some(false),
+        }
+    }
+
+    pub(crate) fn preset(name: impl Into<String>, matchers: Matchers, action: RouteAction) -> Self {
+        Self {
+            preset_managed: Some(true),
+            ..Self::new(name, matchers, action)
+        }
+    }
+
+    pub fn is_preset_managed(&self) -> bool {
+        match self.preset_managed {
+            Some(managed) => managed,
+            None => crate::model::matches_builtin_preset_rule(self),
         }
     }
 }
+
+pub const DIAGNOSTIC_RULE_GROUP_ID: &str = "diagnostic-overrides";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -416,6 +437,36 @@ impl RoutingConfig {
             .iter_mut()
             .flat_map(|g| g.rules.iter_mut())
             .chain(self.rules.iter_mut())
+    }
+
+    /// Insert diagnostic override rules at the top of the dedicated diagnostic group.
+    pub fn upsert_diagnostic_rules(&mut self, rules: Vec<RouteRule>) {
+        if rules.is_empty() {
+            return;
+        }
+        let index = self
+            .rule_groups
+            .iter()
+            .position(|g| g.id == DIAGNOSTIC_RULE_GROUP_ID);
+        let mut group = index
+            .map(|i| self.rule_groups.remove(i))
+            .unwrap_or_else(|| RouteRuleGroup {
+                id: DIAGNOSTIC_RULE_GROUP_ID.into(),
+                name: "诊断规则".into(),
+                ..Default::default()
+            });
+        group.enabled = true;
+        for mut rule in rules.into_iter().rev() {
+            rule.preset_managed = Some(false);
+            self.rules.retain(|existing| {
+                existing.is_preset_managed() || existing.matchers != rule.matchers
+            });
+            group
+                .rules
+                .retain(|existing| existing.matchers != rule.matchers);
+            group.rules.insert(0, rule);
+        }
+        self.rule_groups.insert(0, group);
     }
 }
 

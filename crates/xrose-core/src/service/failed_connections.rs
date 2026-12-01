@@ -263,32 +263,7 @@ impl AppService {
                 ));
             }
             let rules_saved = inserted_rules.len();
-            if !next.routing.rule_groups.is_empty() {
-                let index = next
-                    .routing
-                    .rule_groups
-                    .iter()
-                    .position(|g| g.id == "diagnostic-overrides");
-                let mut group = index
-                    .map(|i| next.routing.rule_groups.remove(i))
-                    .unwrap_or_else(|| crate::model::RouteRuleGroup {
-                        id: "diagnostic-overrides".into(),
-                        name: "诊断规则".into(),
-                        ..Default::default()
-                    });
-                group.enabled = true;
-                for rule in inserted_rules.into_iter().rev() {
-                    group.rules.retain(|r| r.matchers != rule.matchers);
-                    group.rules.insert(0, rule);
-                }
-                next.routing.rule_groups.insert(0, group);
-            } else {
-                for rule in inserted_rules.into_iter().rev() {
-                    next.routing.rules.retain(|r| r.matchers != rule.matchers);
-                    next.routing.rules.insert(0, rule);
-                }
-            }
-            next.routing.preset = RoutePreset::Custom;
+            next.routing.upsert_diagnostic_rules(inserted_rules);
             next.updated_at = now_unix();
             let profile = self.inner.store.save_active_profile(&next)?;
             *self.inner.active_profile.write() = Some(profile);
@@ -377,6 +352,7 @@ mod tests {
                 granularity: DomainMatchGranularity::RootDomainSuffix,
             })
             .collect();
+        let before_preset = service.model().routing.preset;
         let (outcome, _) = service
             .apply_failed_rules_sync(&drafts, RouteAction::proxy(), false)
             .unwrap();
@@ -384,11 +360,41 @@ mod tests {
         assert_eq!(outcome.records_marked, 2);
 
         let after = service.snapshot();
+        assert_eq!(after.model.routing.preset, before_preset);
+        assert_eq!(
+            after.model.routing.rule_groups[0].id,
+            crate::model::route::DIAGNOSTIC_RULE_GROUP_ID
+        );
         assert_eq!(after.failed_connections.unfixed_count, 0);
         assert_eq!(service.tray_status().unfixed_failed_connections, 0);
         let first_rule = after.model.routing.effective_rules().next().unwrap();
         assert_eq!(first_rule.matchers.domain_suffixes, ["example.org"]);
         assert_eq!(first_rule.action, RouteAction::proxy());
+
+        service.set_route_preset(crate::model::RoutePreset::Global);
+        assert_eq!(
+            service
+                .model()
+                .routing
+                .effective_rules()
+                .next()
+                .unwrap()
+                .matchers
+                .domain_suffixes,
+            ["example.org"]
+        );
+        service.set_route_preset(crate::model::RoutePreset::BypassMainland);
+        assert_eq!(
+            service
+                .model()
+                .routing
+                .effective_rules()
+                .next()
+                .unwrap()
+                .matchers
+                .domain_suffixes,
+            ["example.org"]
+        );
     }
 
     #[test]

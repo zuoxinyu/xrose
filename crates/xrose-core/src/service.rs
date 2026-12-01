@@ -3955,6 +3955,7 @@ impl AppService {
                     return Err(Error::config("规则分组不存在，请重新选择"));
                 }
             }
+            rule.preset_managed = Some(false);
             if let Some(existing) = model.routing.all_rules_mut().find(|r| r.id == rule.id) {
                 *existing = rule;
             } else if let Some(id) = group_id {
@@ -3967,8 +3968,13 @@ impl AppService {
                     .rules
                     .push(rule);
             } else {
-                model.routing.rules.push(rule);
-                model.routing.preset = RoutePreset::Custom;
+                let insert_at = model
+                    .routing
+                    .rules
+                    .iter()
+                    .position(RouteRule::is_preset_managed)
+                    .unwrap_or(model.routing.rules.len());
+                model.routing.rules.insert(insert_at, rule);
             }
             Ok(true)
         })?;
@@ -4081,9 +4087,9 @@ impl AppService {
                 .rules
                 .extend(group.rules.into_iter().map(|mut rule| {
                     rule.enabled &= group.enabled;
+                    rule.preset_managed = Some(false);
                     rule
                 }));
-            model.routing.preset = RoutePreset::Custom;
         }
         drop(model);
         let _ = self.persist_model();
@@ -4131,8 +4137,9 @@ impl AppService {
                 }
             }
         }
-        if let Some(rule) = rule {
+        if let Some(mut rule) = rule {
             if let Some(id) = group_id {
+                rule.preset_managed = Some(false);
                 model
                     .routing
                     .rule_groups
@@ -4193,6 +4200,7 @@ impl AppService {
                         strategy: None,
                         expect_ips: Vec::new(),
                         client_subnet: None,
+                        preset_managed: Some(true),
                     },
                 );
             }
@@ -4202,13 +4210,20 @@ impl AppService {
         self.mark_dirty();
     }
 
-    pub fn upsert_dns_server(&self, server: crate::model::DnsServer) {
+    pub fn upsert_dns_server(&self, mut server: crate::model::DnsServer) {
+        server.preset_managed = Some(false);
         {
             let mut model = self.inner.model.write();
             if let Some(existing) = model.dns.servers.iter_mut().find(|s| s.tag == server.tag) {
                 *existing = server;
             } else {
-                model.dns.servers.push(server);
+                let insert_at = model
+                    .dns
+                    .servers
+                    .iter()
+                    .position(|s| !s.is_fakeip() && s.is_preset_managed())
+                    .unwrap_or(model.dns.servers.len());
+                model.dns.servers.insert(insert_at, server);
             }
         }
         let _ = self.persist_model();
@@ -5166,31 +5181,11 @@ impl AppService {
             }
         }
         let mut next = model.clone();
-        next.routing.rules.retain(|rule| rule.matchers != matchers);
-        next.routing.rules.insert(
-            0,
-            RouteRule::new(format!("诊断 · {}", target.value(kind)), matchers, action),
-        );
-        if !next.routing.rule_groups.is_empty() {
-            let rule = next.routing.rules.remove(0);
-            let index = next
-                .routing
-                .rule_groups
-                .iter()
-                .position(|g| g.id == "diagnostic-overrides");
-            let mut group = index
-                .map(|i| next.routing.rule_groups.remove(i))
-                .unwrap_or_else(|| crate::model::RouteRuleGroup {
-                    id: "diagnostic-overrides".into(),
-                    name: "诊断规则".into(),
-                    ..Default::default()
-                });
-            group.enabled = true;
-            group.rules.retain(|r| r.matchers != rule.matchers);
-            group.rules.insert(0, rule);
-            next.routing.rule_groups.insert(0, group);
-        }
-        next.routing.preset = RoutePreset::Custom;
+        next.routing.upsert_diagnostic_rules(vec![RouteRule::new(
+            format!("诊断 · {}", target.value(kind)),
+            matchers,
+            action,
+        )]);
         next.updated_at = now_unix();
         let profile = self.inner.store.save_active_profile(&next)?;
         *self.inner.active_profile.write() = Some(profile);
@@ -7420,8 +7415,12 @@ mod tests {
             .load_profile(&service.snapshot().active_profile.unwrap())
             .unwrap()
             .unwrap();
-        assert_eq!(saved.model.routing.rules[0].action, action);
-        let count = service.model().routing.rules.len();
+        assert_eq!(
+            saved.model.routing.rule_groups[0].id,
+            crate::model::route::DIAGNOSTIC_RULE_GROUP_ID
+        );
+        assert_eq!(saved.model.routing.rule_groups[0].rules[0].action, action);
+        let count = service.model().routing.effective_rules().count();
         service
             .inner
             .model
@@ -7447,7 +7446,7 @@ mod tests {
                 .add_diagnostic_rule(&target, DiagnosticRuleKind::Domain, action)
                 .is_err()
         );
-        assert_eq!(service.model().routing.rules.len(), count);
+        assert_eq!(service.model().routing.effective_rules().count(), count);
     }
 
     #[test]
@@ -8041,11 +8040,12 @@ esac
     fn diagnostic_rules_are_exact_prioritized_deduplicated_and_persisted() {
         use crate::model::RouteAction;
         let (service, dir) = service();
+        let initial_preset = service.model().routing.preset;
         let target = DiagnosticTarget {
             domain: "Example.com".into(),
             ..Default::default()
         };
-        let count = service.model().routing.rules.len();
+        let base_count = service.model().routing.effective_rules().count();
         service
             .add_diagnostic_rule(&target, DiagnosticRuleKind::Domain, RouteAction::direct())
             .unwrap();
@@ -8053,16 +8053,43 @@ esac
             .add_diagnostic_rule(&target, DiagnosticRuleKind::Domain, RouteAction::direct())
             .unwrap();
         let model = service.model();
-        assert_eq!(model.routing.rules.len(), count + 1);
-        assert_eq!(model.routing.rules[0].matchers.domains, ["example.com"]);
-        assert_eq!(model.routing.rules[0].action, RouteAction::direct());
+        assert_eq!(model.routing.preset, initial_preset);
+        assert_eq!(model.routing.effective_rules().count(), base_count + 1);
+        assert_eq!(
+            model.routing.rule_groups[0].id,
+            crate::model::route::DIAGNOSTIC_RULE_GROUP_ID
+        );
+        assert_eq!(model.routing.rule_groups[0].rules.len(), 1);
+        assert_eq!(
+            model.routing.rule_groups[0].rules[0].matchers.domains,
+            ["example.com"]
+        );
+        assert_eq!(
+            model.routing.rule_groups[0].rules[0].action,
+            RouteAction::direct()
+        );
+        assert_eq!(
+            model.routing.effective_rules().next().unwrap().id,
+            model.routing.rule_groups[0].rules[0].id
+        );
         let reloaded = Store::open(&AppPaths::from_root(dir.path()))
             .unwrap()
             .load_profile(&service.snapshot().active_profile.unwrap())
+            .unwrap()
             .unwrap();
         assert_eq!(
-            reloaded.unwrap().model.routing.rules[0],
-            model.routing.rules[0]
+            reloaded.model.routing.rule_groups[0],
+            model.routing.rule_groups[0]
+        );
+        service.set_route_preset(RoutePreset::Global);
+        assert_eq!(
+            service.model().routing.rule_groups[0],
+            model.routing.rule_groups[0]
+        );
+        service.set_route_preset(RoutePreset::BypassMainland);
+        assert_eq!(
+            service.model().routing.rule_groups[0],
+            model.routing.rule_groups[0]
         );
         assert!(
             service
@@ -8693,6 +8720,194 @@ proxy-groups:
         );
         service.set_route_preset(RoutePreset::BypassMainland);
         assert!(!service.model().routing.rules.is_empty());
+    }
+
+    #[test]
+    fn custom_rules_and_diagnostic_rules_survive_preset_and_mode_switches() {
+        use crate::model::{Matchers, RouteAction};
+        let (service, dir) = service();
+        let initial_preset = service.model().routing.preset;
+
+        let custom = RouteRule::new(
+            "Custom domain",
+            Matchers {
+                domains: vec!["custom.example".into()],
+                ..Default::default()
+            },
+            RouteAction::proxy(),
+        );
+        service.upsert_rule_in_group(custom.clone(), None).unwrap();
+        assert_eq!(service.model().routing.preset, initial_preset);
+        assert_eq!(service.model().routing.rules[0].id, custom.id);
+
+        let diag_target = DiagnosticTarget {
+            domain: "diag.example".into(),
+            ..Default::default()
+        };
+        service
+            .add_diagnostic_rule(
+                &diag_target,
+                DiagnosticRuleKind::Domain,
+                RouteAction::block(),
+            )
+            .unwrap();
+        assert_eq!(service.model().routing.preset, initial_preset);
+
+        for preset in [
+            RoutePreset::Global,
+            RoutePreset::GfwList,
+            RoutePreset::ProxyApps,
+            RoutePreset::Custom,
+            RoutePreset::BypassMainland,
+        ] {
+            service.switch_route_preset(preset);
+            let model = service.model();
+            assert_eq!(model.routing.preset, preset);
+            assert!(
+                model.routing.rules.iter().any(|r| r.id == custom.id),
+                "custom ungrouped rule lost on preset {preset:?}"
+            );
+            assert_eq!(
+                model.routing.rule_groups[0].id,
+                crate::model::route::DIAGNOSTIC_RULE_GROUP_ID
+            );
+            assert_eq!(
+                model.routing.rule_groups[0].rules[0].matchers.domains,
+                ["diag.example"]
+            );
+            let first_preset = model
+                .routing
+                .rules
+                .iter()
+                .position(RouteRule::is_preset_managed)
+                .unwrap_or(model.routing.rules.len());
+            let custom_pos = model
+                .routing
+                .rules
+                .iter()
+                .position(|r| r.id == custom.id)
+                .unwrap();
+            assert!(custom_pos < first_preset);
+        }
+
+        let stored = Store::open(&AppPaths::from_root(dir.path()))
+            .unwrap()
+            .load_profile(&service.snapshot().active_profile.unwrap())
+            .unwrap()
+            .unwrap();
+        assert!(stored.model.routing.rules.iter().any(|r| r.id == custom.id));
+        assert_eq!(
+            stored.model.routing.rule_groups[0].rules[0]
+                .matchers
+                .domains,
+            ["diag.example"]
+        );
+    }
+
+    #[test]
+    fn legacy_routing_rules_without_preset_flag_keep_custom_and_replace_presets() {
+        use crate::model::{Matchers, RouteAction};
+        let mut model = AppModel::default();
+        model.apply_preset(RoutePreset::BypassMainland);
+        for rule in &mut model.routing.rules {
+            rule.preset_managed = None;
+        }
+        let mut legacy_custom = RouteRule::new(
+            "Legacy custom",
+            Matchers {
+                domains: vec!["legacy.example".into()],
+                ..Default::default()
+            },
+            RouteAction::direct(),
+        );
+        legacy_custom.preset_managed = None;
+        model.routing.rules.insert(0, legacy_custom.clone());
+
+        let json = serde_json::to_string(&model).unwrap();
+        let mut restored: AppModel = serde_json::from_str(&json).unwrap();
+        restored.apply_preset(RoutePreset::Global);
+        assert!(
+            restored
+                .routing
+                .rules
+                .iter()
+                .any(|r| r.id == legacy_custom.id)
+        );
+        assert!(
+            !restored
+                .routing
+                .rules
+                .iter()
+                .any(|r| r.matchers.geosites == ["cn"])
+        );
+        assert_eq!(restored.routing.rules.len(), 3);
+    }
+
+    #[test]
+    fn custom_dns_servers_and_hosts_survive_dns_preset_switches() {
+        use crate::model::DnsServer;
+        let (service, dir) = service();
+        let mut scoped = DnsServer::https("corp", "https://dns.corp.example/dns-query");
+        scoped.domains = vec!["corp.example".into()];
+        service.upsert_dns_server(scoped.clone());
+
+        let mut override_remote =
+            DnsServer::https("remote", "https://custom-remote.example/dns-query");
+        override_remote.detour = Some("proxy".into());
+        service.upsert_dns_server(override_remote.clone());
+
+        let mut hosts = BTreeMap::new();
+        hosts.insert("nas.local".into(), vec!["192.0.2.50".into()]);
+        service.set_hosts(hosts.clone());
+        service.set_dns_enabled(false);
+
+        for preset in crate::dns::DnsPreset::all() {
+            service.set_dns_preset(preset);
+            let dns = service.model().dns;
+            assert!(!dns.enabled, "{preset:?}");
+            assert_eq!(dns.hosts, hosts, "{preset:?}");
+            assert!(
+                dns.servers
+                    .iter()
+                    .any(|s| s.tag == "corp" && s.address == scoped.address),
+                "{preset:?}"
+            );
+            let remotes: Vec<_> = dns.servers.iter().filter(|s| s.tag == "remote").collect();
+            assert_eq!(remotes.len(), 1, "{preset:?}");
+            assert_eq!(remotes[0].address, override_remote.address, "{preset:?}");
+            assert!(
+                service.dns_issues().is_empty(),
+                "{:?}",
+                service.dns_issues()
+            );
+            let expected_preset = if preset == crate::dns::DnsPreset::System {
+                Some(crate::dns::DnsPreset::System)
+            } else {
+                None
+            };
+            assert_eq!(
+                service.snapshot().dns_preset(),
+                expected_preset,
+                "{preset:?}"
+            );
+        }
+
+        // Removing the tag override lets preset detection match while keeping custom resolvers.
+        service.delete_dns_server("remote").unwrap();
+        service.set_dns_preset(crate::dns::DnsPreset::SplitFakeIp);
+        assert_eq!(
+            service.snapshot().dns_preset(),
+            Some(crate::dns::DnsPreset::SplitFakeIp)
+        );
+        assert!(service.model().dns.servers.iter().any(|s| s.tag == "corp"));
+
+        let stored = Store::open(&AppPaths::from_root(dir.path()))
+            .unwrap()
+            .load_profile(&service.snapshot().active_profile.unwrap())
+            .unwrap()
+            .unwrap();
+        assert!(stored.model.dns.servers.iter().any(|s| s.tag == "corp"));
+        assert_eq!(stored.model.dns.hosts, hosts);
     }
 
     #[test]

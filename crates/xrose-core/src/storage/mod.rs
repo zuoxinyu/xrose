@@ -671,7 +671,7 @@ fn migrate_routing_rules(model: &mut serde_json::Value) -> Result<bool> {
         required.extend(lan_rules);
     }
     if china.as_ref().and_then(Value::as_bool).unwrap_or(false) {
-        required.push(RouteRule::new(
+        required.push(RouteRule::preset(
             "中国大陆 IP 直连",
             Matchers {
                 geoips: vec!["cn".into()],

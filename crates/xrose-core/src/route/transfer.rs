@@ -6,7 +6,7 @@ use std::io::Read;
 use std::path::Path;
 
 use crate::error::{Error, Result};
-use crate::model::{AppModel, RoutePreset, RouteRule, RouteRuleGroup, RuleSet};
+use crate::model::{AppModel, RouteRule, RouteRuleGroup, RuleSet};
 use crate::util::new_id;
 use serde::{Deserialize, Serialize};
 
@@ -307,6 +307,7 @@ pub fn prepare(text: &str, model: &AppModel) -> Result<PreparedImport> {
         .chain(bundle.rule_groups.iter_mut().flat_map(|g| &mut g.rules))
     {
         rule.id = new_id("rule");
+        rule.preset_managed = Some(false);
     }
     let catch_all = crate::model::Matchers {
         network: Some(crate::model::Network::TcpUdp),
@@ -342,10 +343,14 @@ impl PreparedImport {
         }
         let routing = &mut model.routing;
         let mut changed = !self.bundle.rules.is_empty() || !self.bundle.rule_groups.is_empty();
-        if !self.bundle.rules.is_empty() {
-            routing.preset = RoutePreset::Custom;
-        }
-        routing.rules.extend(self.bundle.rules);
+        let insert_at = routing
+            .rules
+            .iter()
+            .position(RouteRule::is_preset_managed)
+            .unwrap_or(routing.rules.len());
+        routing
+            .rules
+            .splice(insert_at..insert_at, self.bundle.rules);
         routing.rule_groups.extend(self.bundle.rule_groups);
         for set in self.bundle.rule_sets {
             if !routing.rule_sets.iter().any(|s| s.tag == set.tag) {

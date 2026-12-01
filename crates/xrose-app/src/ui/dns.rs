@@ -400,6 +400,7 @@ impl AppView {
                                                             strategy: None,
                                                             expect_ips: Vec::new(),
                                                             client_subnet: None,
+                                                            preset_managed: Some(false),
                                                         };
                                                         this.service.upsert_dns_server(server);
                                                         for input in [&this.dns_tag, &this.dns_address, &this.dns_domains] {

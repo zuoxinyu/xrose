@@ -810,6 +810,7 @@ fn parse_xray_dns(
                 strategy: None,
                 expect_ips,
                 client_subnet: None,
+                preset_managed: Some(false),
             });
         }
     }

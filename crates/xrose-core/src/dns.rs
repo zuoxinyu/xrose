@@ -41,14 +41,71 @@ impl DnsPreset {
     }
 }
 
-/// Identify resolver policy independently from the enable switch and Hosts.
+fn preset_spec(preset: DnsPreset) -> (bool, Vec<DnsServer>, Option<String>) {
+    match preset {
+        DnsPreset::SplitFakeIp => (
+            true,
+            crate::model::dns::default_servers(),
+            Some("local".into()),
+        ),
+        DnsPreset::Split => (
+            false,
+            crate::model::dns::default_servers()
+                .into_iter()
+                .filter(|s| !s.is_fakeip())
+                .collect(),
+            Some("remote".into()),
+        ),
+        DnsPreset::Encrypted => {
+            let mut remote = DnsServer::https("remote", "1.1.1.1");
+            remote.detour = Some("proxy".into());
+            remote.preset_managed = Some(true);
+            let mut backup = DnsServer::https("backup", "dns.google");
+            backup.preset_managed = Some(true);
+            (false, vec![remote, backup], Some("remote".into()))
+        }
+        DnsPreset::System => {
+            let mut local = DnsServer::udp("local", "system");
+            local.preset_managed = Some(true);
+            (false, vec![local], Some("local".into()))
+        }
+    }
+}
+
+fn same_server_config(a: &DnsServer, b: &DnsServer) -> bool {
+    a.tag == b.tag
+        && a.server_type == b.server_type
+        && a.address == b.address
+        && a.domains == b.domains
+        && a.detour == b.detour
+        && a.strategy == b.strategy
+        && a.expect_ips == b.expect_ips
+        && a.client_subnet == b.client_subnet
+}
+
+pub(crate) fn matches_builtin_preset_server(server: &DnsServer) -> bool {
+    DnsPreset::all()
+        .into_iter()
+        .flat_map(|preset| preset_spec(preset).1)
+        .any(|expected| same_server_config(server, &expected))
+}
+
+/// Identify resolver policy independently from the enable switch, Hosts, and custom servers.
 pub fn detect_preset(config: &DnsConfig) -> Option<DnsPreset> {
+    let managed: Vec<&DnsServer> = config
+        .servers
+        .iter()
+        .filter(|server| server.is_preset_managed())
+        .collect();
     DnsPreset::all().into_iter().find(|preset| {
-        let mut expected = DnsConfig::default();
-        apply_preset(&mut expected, *preset);
-        expected.enabled = config.enabled;
-        expected.hosts = config.hosts.clone();
-        expected == *config
+        let (fake_ip, expected, final_server) = preset_spec(*preset);
+        config.fake_ip == fake_ip
+            && config.final_server == final_server
+            && managed.len() == expected.len()
+            && managed
+                .iter()
+                .zip(expected.iter())
+                .all(|(actual, expected)| same_server_config(actual, expected))
     })
 }
 
@@ -64,34 +121,31 @@ pub fn deletion_reason(config: &DnsConfig, tag: &str) -> Option<&'static str> {
 }
 
 pub fn apply_preset(config: &mut DnsConfig, preset: DnsPreset) {
-    match preset {
-        DnsPreset::SplitFakeIp => {
-            *config = DnsConfig::default();
-            config.fake_ip = true;
-        }
-        DnsPreset::Split => {
-            *config = DnsConfig::default();
-            config.fake_ip = false;
-            config.servers.retain(|s| !s.is_fakeip());
-            config.final_server = Some("remote".into());
-        }
-        DnsPreset::Encrypted => {
-            *config = DnsConfig::default();
-            config.fake_ip = false;
-            config.servers = vec![
-                DnsServer::https("remote", "1.1.1.1"),
-                DnsServer::https("backup", "dns.google"),
-            ];
-            config.servers[0].detour = Some("proxy".into());
-            config.final_server = Some("remote".into());
-        }
-        DnsPreset::System => {
-            *config = DnsConfig::default();
-            config.fake_ip = false;
-            config.servers = vec![DnsServer::udp("local", "system")];
-            config.final_server = Some("local".into());
-        }
+    let (fake_ip, preset_servers, final_server) = preset_spec(preset);
+    let custom_servers: Vec<DnsServer> = config
+        .servers
+        .drain(..)
+        .filter(|server| !server.is_preset_managed())
+        .collect();
+    let custom_tags: std::collections::HashSet<String> =
+        custom_servers.iter().map(|s| s.tag.clone()).collect();
+    let (fakeip_servers, regular_preset_servers): (Vec<DnsServer>, Vec<DnsServer>) =
+        preset_servers.into_iter().partition(DnsServer::is_fakeip);
+
+    let mut servers = fakeip_servers;
+    servers.extend(custom_servers);
+    servers.extend(
+        regular_preset_servers
+            .into_iter()
+            .filter(|server| !custom_tags.contains(&server.tag)),
+    );
+
+    config.fake_ip = fake_ip;
+    if config.fake_ip_range.trim().is_empty() {
+        config.fake_ip_range = crate::model::dns::default_fakeip_range();
     }
+    config.servers = servers;
+    config.final_server = final_server;
 }
 
 /// Validation that does not require a running core.
@@ -232,5 +286,44 @@ mod tests {
                 .iter()
                 .all(|s| s.server_type == DnsServerType::Https)
         );
+    }
+
+    #[test]
+    fn presets_preserve_custom_servers_hosts_and_legacy_profiles() {
+        let mut config = DnsConfig::default();
+        config.enabled = false;
+        config
+            .hosts
+            .insert("host.example".into(), vec!["192.0.2.1".into()]);
+        config.fake_ip_range = "198.19.0.0/16".into();
+        config.fake_ip_filter = vec!["*.corp".into()];
+        let mut custom = DnsServer::https("corp", "https://dns.corp.example/dns-query");
+        custom.domains = vec!["corp.example".into()];
+        config.servers.insert(1, custom.clone());
+
+        for preset in DnsPreset::all() {
+            apply_preset(&mut config, preset);
+            assert!(!config.enabled);
+            assert_eq!(config.hosts["host.example"], ["192.0.2.1"]);
+            assert_eq!(config.fake_ip_range, "198.19.0.0/16");
+            assert_eq!(config.fake_ip_filter, ["*.corp"]);
+            assert!(config.servers.iter().any(|s| s.tag == "corp"));
+            assert_eq!(detect_preset(&config), Some(preset));
+        }
+
+        // Legacy servers saved without `preset_managed` still separate built-ins from custom.
+        let mut legacy = DnsConfig::default();
+        apply_preset(&mut legacy, DnsPreset::Split);
+        for s in &mut legacy.servers {
+            s.preset_managed = None;
+        }
+        let mut legacy_custom = DnsServer::udp("corp-legacy", "192.0.2.53");
+        legacy_custom.preset_managed = None;
+        legacy.servers.insert(0, legacy_custom);
+        assert_eq!(detect_preset(&legacy), Some(DnsPreset::Split));
+        apply_preset(&mut legacy, DnsPreset::System);
+        assert!(legacy.servers.iter().any(|s| s.tag == "corp-legacy"));
+        assert!(!legacy.servers.iter().any(|s| s.tag == "cn"));
+        assert_eq!(detect_preset(&legacy), Some(DnsPreset::System));
     }
 }

@@ -534,6 +534,7 @@ fn parse_singbox_dns(
                             strategy: None,
                             expect_ips: Vec::new(),
                             client_subnet: None,
+                            preset_managed: Some(false),
                         });
                     }
                     "fakeip" => {
@@ -588,6 +589,7 @@ fn parse_singbox_dns(
                                 .get("client_subnet")
                                 .and_then(Value::as_str)
                                 .map(str::to_string),
+                            preset_managed: Some(false),
                         });
                     }
                     other => {
@@ -613,6 +615,7 @@ fn parse_singbox_dns(
                                 .get("client_subnet")
                                 .and_then(Value::as_str)
                                 .map(str::to_string),
+                            preset_managed: Some(false),
                         });
                     }
                     None => {

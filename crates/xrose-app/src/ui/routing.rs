@@ -1630,8 +1630,8 @@ fn route_preset_description(
             "Direct LAN traffic; proxy specified apps and direct all other traffic",
         ),
         RoutePreset::Custom => (
-            "保留自定义分组，以局域网直连规则为起点配置分流",
-            "Keep custom groups and configure routing from LAN direct starter rules",
+            "保留自定义规则与分组，以局域网直连规则为起点配置分流",
+            "Keep custom rules and groups; start from LAN direct rules",
         ),
     };
     crate::i18n::tr(lang, zh, en)

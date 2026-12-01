@@ -107,9 +107,6 @@ fn portable_sub(s: &Subscription) -> Subscription {
     copy.update_interval_secs = s.update_interval_secs;
     copy
 }
-fn same_rule(a: &RouteRule, b: &RouteRule) -> bool {
-    a.name == b.name && a.matchers == b.matchers && a.enabled == b.enabled && a.action == b.action
-}
 
 impl Bundle {
     pub fn capture(
@@ -152,15 +149,6 @@ impl Bundle {
             items.extend(networks.iter().map(|p| Item::Network(portable_mesh(p))));
         }
         if categories.contains(&Category::Rules) {
-            let preset = [
-                crate::model::RoutePreset::BypassMainland,
-                crate::model::RoutePreset::GfwList,
-                crate::model::RoutePreset::ProxyApps,
-            ]
-            .into_iter()
-            .flat_map(crate::model::preset_rules)
-            .chain(crate::model::starter_rules())
-            .collect::<Vec<_>>();
             let defaults = crate::model::route::default_rule_sets();
             items.extend(
                 model
@@ -177,7 +165,7 @@ impl Bundle {
                     .routing
                     .rules
                     .iter()
-                    .filter(|r| !sharing || !preset.iter().any(|p| same_rule(p, r)))
+                    .filter(|r| !sharing || !r.is_preset_managed())
                     .cloned()
                     .map(Item::Rule),
             );
@@ -547,7 +535,7 @@ impl Bundle {
                 Item::Rule(r) => {
                     let mut r = r.clone();
                     resolves(&mut r)?;
-                    model.routing.preset = crate::model::RoutePreset::Custom;
+                    r.preset_managed = Some(false);
                     if let Some(old) = model.routing.rules.iter_mut().find(|v| v.id == r.id) {
                         *old = r
                     } else {
