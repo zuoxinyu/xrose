@@ -196,6 +196,11 @@ pub fn validate(config: &DnsConfig) -> Vec<String> {
             // The adapters synthesize the fakeip server, so this is only a hint.
         }
     }
+    for entry in &config.fake_ip_filter {
+        if let Err(err) = parse_fake_ip_filter_entry(entry) {
+            issues.push(err);
+        }
+    }
     if let Some(final_tag) = &config.final_server {
         if let Some(server) = config.servers.iter().find(|s| &s.tag == final_tag) {
             if server.is_fakeip() {
@@ -222,6 +227,236 @@ fn valid_ipv4_cidr(value: &str) -> bool {
     };
     ip.parse::<std::net::Ipv4Addr>().is_ok()
         && prefix.parse::<u8>().map(|p| p <= 32).unwrap_or(false)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FakeIpFilterPattern {
+    Domain(String),
+    DomainSuffix(String),
+    DomainKeyword(String),
+    DomainRegex(String),
+    Geosite(String),
+    RuleSet(String),
+}
+
+fn is_valid_filter_domain(host: &str) -> bool {
+    !host.is_empty()
+        && !host.contains("..")
+        && !host.split('.').any(str::is_empty)
+        && host.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'_')
+        })
+}
+
+fn glob_to_domain_regex(pattern: &str) -> String {
+    let mut out = String::from("^");
+    let rest = if let Some(after_plus_dot) = pattern.strip_prefix("+.") {
+        out.push_str("(?:.+\\.)?");
+        after_plus_dot
+    } else {
+        pattern
+    };
+    for ch in rest.chars() {
+        match ch {
+            '*' => out.push_str("[^.]+"),
+            '+' => out.push_str(".+"),
+            other => {
+                let mut buf = [0u8; 4];
+                out.push_str(&regex::escape(other.encode_utf8(&mut buf)));
+            }
+        }
+    }
+    out.push('$');
+    out
+}
+
+fn strip_ascii_prefix_ignore_case<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
+    value
+        .get(..prefix.len())
+        .filter(|head| head.eq_ignore_ascii_case(prefix))
+        .map(|_| &value[prefix.len()..])
+}
+
+pub fn parse_fake_ip_filter_entry(raw: &str) -> std::result::Result<FakeIpFilterPattern, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Fake-IP 过滤规则不能为空".into());
+    }
+    if let Some(expr) = strip_ascii_prefix_ignore_case(trimmed, "regex:")
+        .or_else(|| strip_ascii_prefix_ignore_case(trimmed, "regexp:"))
+    {
+        let expr = expr.trim();
+        if expr.is_empty() {
+            return Err(format!("Fake-IP 过滤正则不能为空：{trimmed}"));
+        }
+        regex::Regex::new(expr).map_err(|err| format!("Fake-IP 过滤正则无效“{trimmed}”：{err}"))?;
+        return Ok(FakeIpFilterPattern::DomainRegex(expr.to_string()));
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err(format!("Fake-IP 过滤规则不能包含空白字符：{trimmed}"));
+    }
+    if trimmed.contains("://") || trimmed.contains('/') || trimmed.contains('\\') {
+        return Err(format!(
+            "Fake-IP 过滤规则只支持域名或匹配前缀，不支持 URL 或路径：{trimmed}"
+        ));
+    }
+    if let Some(name) = strip_ascii_prefix_ignore_case(trimmed, "geosite:") {
+        let name = name.to_ascii_lowercase();
+        if name.is_empty() || name.contains(['*', ':']) {
+            return Err(format!("Fake-IP 过滤 geosite 名称无效：{trimmed}"));
+        }
+        return Ok(FakeIpFilterPattern::Geosite(name));
+    }
+    if let Some(tag) = strip_ascii_prefix_ignore_case(trimmed, "rule_set:")
+        .or_else(|| strip_ascii_prefix_ignore_case(trimmed, "rule-set:"))
+    {
+        if tag.is_empty() || tag.contains('*') {
+            return Err(format!("Fake-IP 过滤规则集标签无效：{trimmed}"));
+        }
+        return Ok(FakeIpFilterPattern::RuleSet(tag.to_string()));
+    }
+    if let Some(kw) = strip_ascii_prefix_ignore_case(trimmed, "keyword:") {
+        let kw = kw.to_ascii_lowercase();
+        if kw.is_empty() {
+            return Err(format!("Fake-IP 过滤关键字不能为空：{trimmed}"));
+        }
+        return Ok(FakeIpFilterPattern::DomainKeyword(kw));
+    }
+    if let Some(host) = strip_ascii_prefix_ignore_case(trimmed, "full:")
+        .or_else(|| strip_ascii_prefix_ignore_case(trimmed, "domain:"))
+    {
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        if !is_valid_filter_domain(&host) {
+            return Err(format!("Fake-IP 过滤域名格式无效：{trimmed}"));
+        }
+        return Ok(FakeIpFilterPattern::Domain(host));
+    }
+    if let Some(host) = strip_ascii_prefix_ignore_case(trimmed, "suffix:") {
+        let host = host.trim_matches('.').to_ascii_lowercase();
+        if !is_valid_filter_domain(&host) {
+            return Err(format!("Fake-IP 过滤域名后缀格式无效：{trimmed}"));
+        }
+        return Ok(FakeIpFilterPattern::DomainSuffix(host));
+    }
+
+    let lower = trimmed.trim_end_matches('.').to_ascii_lowercase();
+    if lower.is_empty() || lower.chars().all(|c| matches!(c, '*' | '+' | '.')) {
+        return Err(format!("Fake-IP 过滤规则过于宽泛或格式无效：{trimmed}"));
+    }
+    if lower.contains(':') {
+        return Err(format!("Fake-IP 过滤规则不支持端口或未知前缀：{trimmed}"));
+    }
+    if let Some(body) = lower
+        .strip_prefix("*.")
+        .or_else(|| lower.strip_prefix("+."))
+        .or_else(|| lower.strip_prefix('.'))
+    {
+        if body.is_empty() || body.chars().all(|c| matches!(c, '*' | '+' | '.')) {
+            return Err(format!("Fake-IP 过滤规则格式无效：{trimmed}"));
+        }
+        if !body.contains(['*', '+']) {
+            if !is_valid_filter_domain(body) {
+                return Err(format!("Fake-IP 过滤域名格式无效：{trimmed}"));
+            }
+            return Ok(FakeIpFilterPattern::DomainSuffix(body.to_string()));
+        }
+        let re = glob_to_domain_regex(&lower);
+        regex::Regex::new(&re)
+            .map_err(|err| format!("Fake-IP 通配符规则无效“{trimmed}”：{err}"))?;
+        return Ok(FakeIpFilterPattern::DomainRegex(re));
+    }
+    if lower.contains(['*', '+']) {
+        let re = glob_to_domain_regex(&lower);
+        regex::Regex::new(&re)
+            .map_err(|err| format!("Fake-IP 通配符规则无效“{trimmed}”：{err}"))?;
+        return Ok(FakeIpFilterPattern::DomainRegex(re));
+    }
+    if !is_valid_filter_domain(&lower) {
+        return Err(format!("Fake-IP 过滤域名格式无效：{trimmed}"));
+    }
+    Ok(FakeIpFilterPattern::Domain(lower))
+}
+
+fn canonicalize_fake_ip_filter_entry(raw: &str) -> crate::Result<String> {
+    let trimmed = raw.trim();
+    parse_fake_ip_filter_entry(trimmed).map_err(crate::Error::config)?;
+    if let Some(expr) = strip_ascii_prefix_ignore_case(trimmed, "regex:") {
+        return Ok(format!("regex:{}", expr.trim()));
+    }
+    if let Some(expr) = strip_ascii_prefix_ignore_case(trimmed, "regexp:") {
+        return Ok(format!("regexp:{}", expr.trim()));
+    }
+    if let Some(tag) = strip_ascii_prefix_ignore_case(trimmed, "rule_set:") {
+        return Ok(format!("rule_set:{tag}"));
+    }
+    if let Some(tag) = strip_ascii_prefix_ignore_case(trimmed, "rule-set:") {
+        return Ok(format!("rule-set:{tag}"));
+    }
+    Ok(trimmed.trim_end_matches('.').to_ascii_lowercase())
+}
+
+pub fn normalize_fake_ip_filter(
+    entries: impl IntoIterator<Item = String>,
+) -> crate::Result<Vec<String>> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for raw in entries {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let normalized = canonicalize_fake_ip_filter_entry(trimmed)?;
+        if seen.insert(normalized.clone()) {
+            out.push(normalized);
+        }
+    }
+    Ok(out)
+}
+
+pub fn parse_fake_ip_filter_text(raw: &str) -> crate::Result<Vec<String>> {
+    let mut tokens = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if strip_ascii_prefix_ignore_case(trimmed, "regex:").is_some()
+            || strip_ascii_prefix_ignore_case(trimmed, "regexp:").is_some()
+        {
+            tokens.push(trimmed.to_string());
+        } else {
+            for part in trimmed.split([',', '，']) {
+                let token = part.trim();
+                if !token.is_empty() {
+                    tokens.push(token.to_string());
+                }
+            }
+        }
+    }
+    normalize_fake_ip_filter(tokens)
+}
+
+pub fn fake_ip_filter_matches(filters: &[String], host: &str) -> bool {
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() {
+        return false;
+    }
+    filters
+        .iter()
+        .any(|raw| match parse_fake_ip_filter_entry(raw) {
+            Ok(FakeIpFilterPattern::Domain(d)) => host == d,
+            Ok(FakeIpFilterPattern::DomainSuffix(s)) => {
+                host == s || host.ends_with(&format!(".{s}"))
+            }
+            Ok(FakeIpFilterPattern::DomainKeyword(k)) => host.contains(&k),
+            Ok(FakeIpFilterPattern::DomainRegex(expr)) => {
+                regex::Regex::new(&expr).is_ok_and(|re| re.is_match(&host))
+            }
+            Ok(FakeIpFilterPattern::Geosite(geo)) if geo == "cn" => host.ends_with(".cn"),
+            Ok(FakeIpFilterPattern::Geosite(_)) | Ok(FakeIpFilterPattern::RuleSet(_)) | Err(_) => {
+                false
+            }
+        })
 }
 
 #[cfg(test)]
@@ -325,5 +560,78 @@ mod tests {
         assert!(legacy.servers.iter().any(|s| s.tag == "corp-legacy"));
         assert!(!legacy.servers.iter().any(|s| s.tag == "cn"));
         assert_eq!(detect_preset(&legacy), Some(DnsPreset::System));
+    }
+
+    #[test]
+    fn fake_ip_filter_parses_normalizes_validates_and_matches() {
+        assert_eq!(
+            parse_fake_ip_filter_entry("*.LAN.").unwrap(),
+            FakeIpFilterPattern::DomainSuffix("lan".into())
+        );
+        assert_eq!(
+            parse_fake_ip_filter_entry("+.msftconnecttest.com").unwrap(),
+            FakeIpFilterPattern::DomainSuffix("msftconnecttest.com".into())
+        );
+        assert_eq!(
+            parse_fake_ip_filter_entry("time.windows.com").unwrap(),
+            FakeIpFilterPattern::Domain("time.windows.com".into())
+        );
+        assert_eq!(
+            parse_fake_ip_filter_entry("keyword:stun").unwrap(),
+            FakeIpFilterPattern::DomainKeyword("stun".into())
+        );
+        assert_eq!(
+            parse_fake_ip_filter_entry("geosite:CN").unwrap(),
+            FakeIpFilterPattern::Geosite("cn".into())
+        );
+        assert_eq!(
+            parse_fake_ip_filter_entry("rule_set:Custom-Set").unwrap(),
+            FakeIpFilterPattern::RuleSet("Custom-Set".into())
+        );
+        assert!(matches!(
+            parse_fake_ip_filter_entry("*.stun.*.*").unwrap(),
+            FakeIpFilterPattern::DomainRegex(_)
+        ));
+        assert!(matches!(
+            parse_fake_ip_filter_entry("regex:^stun\\d{1,3}\\.example\\.com$").unwrap(),
+            FakeIpFilterPattern::DomainRegex(_)
+        ));
+
+        for bad in [
+            "",
+            "*",
+            "*.",
+            "+.",
+            "https://example.com",
+            "example.com/path",
+            "bad domain",
+            "regex:[unclosed",
+            "example.com:443",
+        ] {
+            assert!(parse_fake_ip_filter_entry(bad).is_err(), "{bad}");
+        }
+
+        let parsed = parse_fake_ip_filter_text(
+            "# comment\n; another\n*.LAN， time.windows.com, *.lan\nregex:^srv\\d{1,2}\\.example\\.org$\nrule_set:Custom-Set\n",
+        )
+        .unwrap();
+        assert_eq!(
+            parsed,
+            vec![
+                "*.lan",
+                "time.windows.com",
+                "regex:^srv\\d{1,2}\\.example\\.org$",
+                "rule_set:Custom-Set",
+            ]
+        );
+
+        assert!(fake_ip_filter_matches(&parsed, "nas.lan"));
+        assert!(fake_ip_filter_matches(&parsed, "time.windows.com"));
+        assert!(!fake_ip_filter_matches(&parsed, "a.time.windows.com"));
+        assert!(fake_ip_filter_matches(&parsed, "srv12.example.org"));
+
+        let mut config = DnsConfig::default();
+        config.fake_ip_filter.push("https://bad.example".into());
+        assert!(!validate(&config).is_empty());
     }
 }

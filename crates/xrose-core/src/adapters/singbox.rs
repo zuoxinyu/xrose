@@ -1547,6 +1547,74 @@ fn dns_server_object(server: &crate::model::DnsServer, local_tag: &str) -> Optio
     Some(Value::Object(object))
 }
 
+fn dns_domain_matcher(sets: &super::DnsDomainSets) -> Option<Value> {
+    let mut parts = Vec::new();
+    if !sets.domains.is_empty() {
+        parts.push(json!({"domain": sets.domains}));
+    }
+    if !sets.suffixes.is_empty() {
+        parts.push(json!({"domain_suffix": sets.suffixes}));
+    }
+    if !sets.keywords.is_empty() {
+        parts.push(json!({"domain_keyword": sets.keywords}));
+    }
+    if !sets.regexes.is_empty() {
+        parts.push(json!({"domain_regex": sets.regexes}));
+    }
+    let mut rule_sets = sets.rule_sets.clone();
+    for geosite in &sets.geosites {
+        rule_sets.push(format!("geosite-{geosite}"));
+    }
+    if !rule_sets.is_empty() {
+        parts.push(json!({"rule_set": rule_sets}));
+    }
+    match parts.len() {
+        0 => None,
+        1 => parts.into_iter().next(),
+        _ => Some(json!({"type": "logical", "mode": "or", "rules": parts})),
+    }
+}
+
+fn fake_ip_filter_matchers(filters: &[String], warnings: &mut Vec<String>) -> Vec<Value> {
+    use crate::dns::{FakeIpFilterPattern, parse_fake_ip_filter_entry};
+
+    let mut domains = Vec::new();
+    let mut suffixes = Vec::new();
+    let mut keywords = Vec::new();
+    let mut regexes = Vec::new();
+    let mut rule_sets = Vec::new();
+
+    for raw in filters {
+        match parse_fake_ip_filter_entry(raw) {
+            Ok(FakeIpFilterPattern::Domain(v)) => domains.push(v),
+            Ok(FakeIpFilterPattern::DomainSuffix(v)) => suffixes.push(v),
+            Ok(FakeIpFilterPattern::DomainKeyword(v)) => keywords.push(v),
+            Ok(FakeIpFilterPattern::DomainRegex(v)) => regexes.push(v),
+            Ok(FakeIpFilterPattern::Geosite(name)) => rule_sets.push(format!("geosite-{name}")),
+            Ok(FakeIpFilterPattern::RuleSet(tag)) => rule_sets.push(tag),
+            Err(err) => warnings.push(format!("已跳过无效的 Fake-IP 过滤规则：{err}")),
+        }
+    }
+
+    let mut matchers = Vec::new();
+    if !domains.is_empty() {
+        matchers.push(json!({"domain": domains}));
+    }
+    if !suffixes.is_empty() {
+        matchers.push(json!({"domain_suffix": suffixes}));
+    }
+    if !keywords.is_empty() {
+        matchers.push(json!({"domain_keyword": keywords}));
+    }
+    if !regexes.is_empty() {
+        matchers.push(json!({"domain_regex": regexes}));
+    }
+    if !rule_sets.is_empty() {
+        matchers.push(json!({"rule_set": rule_sets}));
+    }
+    matchers
+}
+
 fn build_dns(
     model: &AppModel,
     default_group: &str,
@@ -1678,44 +1746,6 @@ fn build_dns(
         }
     }
 
-    // fake-ip filters must win over the fakeip server rules.
-    if fake_enabled {
-        for filter in &model.dns.fake_ip_filter {
-            let suffix = filter
-                .trim()
-                .trim_start_matches("*.")
-                .trim_start_matches('.')
-                .to_string();
-            if suffix.is_empty() {
-                continue;
-            }
-            rules.push(json!({"domain_suffix": [suffix], "server": local_tag}));
-        }
-    }
-
-    for server in &model.dns.servers {
-        if server.is_fakeip() || server.domains.is_empty() {
-            continue;
-        }
-        let sets = split_dns_domains(&server.domains);
-        let goes_through_proxy = server
-            .detour
-            .as_deref()
-            .and_then(|d| resolve_detour(model, d, default_group))
-            .map(|d| d != "direct" && d == default_group)
-            .unwrap_or(false);
-        let target = if fake_enabled && goes_through_proxy {
-            &fake_tag
-        } else {
-            server.tag.as_str()
-        };
-        rules.push(dns_server_rule(&sets, target));
-    }
-
-    if fake_enabled && model.work_mode == crate::model::WorkMode::Direct {
-        rules.push(json!({"query_type": ["A", "AAAA"], "action": "route", "server": fake_tag}));
-    }
-
     let final_tag = model
         .dns
         .final_server
@@ -1731,6 +1761,61 @@ fn build_dns(
         })
         .cloned()
         .unwrap_or_else(|| local_tag.clone());
+
+    let filter_matchers = if fake_enabled {
+        fake_ip_filter_matchers(&model.dns.fake_ip_filter, warnings)
+    } else {
+        Vec::new()
+    };
+
+    for server in &model.dns.servers {
+        if server.is_fakeip() || server.domains.is_empty() {
+            continue;
+        }
+        let sets = split_dns_domains(&server.domains);
+        let goes_through_proxy = server
+            .detour
+            .as_deref()
+            .and_then(|d| resolve_detour(model, d, default_group))
+            .map(|d| d != "direct" && d == default_group)
+            .unwrap_or(false);
+        if fake_enabled && goes_through_proxy {
+            if filter_matchers.is_empty() {
+                rules.push(dns_server_rule(&sets, &fake_tag));
+            } else if let Some(server_matcher) = dns_domain_matcher(&sets) {
+                let mut and_rules = vec![server_matcher];
+                for matcher in &filter_matchers {
+                    let mut inverted = matcher.clone();
+                    if let Some(obj) = inverted.as_object_mut() {
+                        obj.insert("invert".into(), json!(true));
+                    }
+                    and_rules.push(inverted);
+                }
+                rules.push(json!({
+                    "type": "logical",
+                    "mode": "and",
+                    "rules": and_rules,
+                    "action": "route",
+                    "server": fake_tag
+                }));
+                rules.push(dns_server_rule(&sets, &server.tag));
+            }
+        } else {
+            rules.push(dns_server_rule(&sets, &server.tag));
+        }
+    }
+
+    if fake_enabled && model.work_mode == crate::model::WorkMode::Direct {
+        for matcher in &filter_matchers {
+            let mut rule = matcher.clone();
+            if let Some(obj) = rule.as_object_mut() {
+                obj.insert("action".into(), json!("route"));
+                obj.insert("server".into(), json!(&final_tag));
+            }
+            rules.push(rule);
+        }
+        rules.push(json!({"query_type": ["A", "AAAA"], "action": "route", "server": fake_tag}));
+    }
 
     let dns = json!({
         "servers": servers,
@@ -2154,6 +2239,87 @@ mod tests {
         assert!(outbounds.iter().all(|o| o["tag"] != "block"));
         assert!(!json.to_string().contains("geoip\""));
         assert!(!json.to_string().contains("geosite\""));
+    }
+
+    #[test]
+    fn fake_ip_filter_compiles_logical_bypass_rules_and_collects_rule_sets() {
+        let (mut model, settings, ctx) = sample();
+        model.dns.fake_ip = true;
+        model.dns.fake_ip_filter = vec![
+            "*.lan".into(),
+            "localhost".into(),
+            "stun.l.google.com".into(),
+            "*.stun.*.*".into(),
+            "keyword:turn".into(),
+            "geosite:private".into(),
+        ];
+        model.routing.rule_sets.push(crate::model::RuleSet {
+            tag: "geosite-private".into(),
+            url: "https://rules.example.org/geosite-private.srs".into(),
+            format: crate::model::RuleSetFormat::Binary,
+            download_detour: false,
+            update_interval_hours: 168,
+        });
+
+        let required = super::super::required_rule_sets(&model);
+        assert!(required.iter().any(|s| s.tag == "geosite-private"));
+
+        let compiled = SingBoxAdapter.compile(&model, &settings, &ctx).unwrap();
+        assert!(compiled.warnings.is_empty(), "{:?}", compiled.warnings);
+        let rules = compiled.json["dns"]["rules"].as_array().unwrap();
+        let fakeip_rule_pos = rules
+            .iter()
+            .position(|r| r["type"] == "logical" && r["mode"] == "and" && r["server"] == "fakeip")
+            .unwrap();
+        let remote_rule_pos = rules
+            .iter()
+            .position(|r| {
+                r["server"] == "remote" && r["rule_set"] == json!(["geosite-geolocation-!cn"])
+            })
+            .unwrap();
+        assert!(fakeip_rule_pos < remote_rule_pos);
+        let and_rules = rules[fakeip_rule_pos]["rules"].as_array().unwrap();
+        assert!(and_rules.iter().any(|r| {
+            r["invert"] == true
+                && r["domain"]
+                    .as_array()
+                    .is_some_and(|d| d.contains(&json!("stun.l.google.com")))
+        }));
+        assert!(and_rules.iter().any(|r| {
+            r["invert"] == true
+                && r["domain_suffix"]
+                    .as_array()
+                    .is_some_and(|d| d.contains(&json!("lan")))
+        }));
+        assert!(and_rules.iter().any(|r| {
+            r["invert"] == true
+                && r["domain_keyword"]
+                    .as_array()
+                    .is_some_and(|d| d.contains(&json!("turn")))
+        }));
+        assert!(and_rules.iter().any(|r| {
+            r["invert"] == true && r["domain_regex"].as_array().is_some_and(|d| !d.is_empty())
+        }));
+        assert!(and_rules.iter().any(|r| {
+            r["invert"] == true
+                && r["rule_set"]
+                    .as_array()
+                    .is_some_and(|d| d.contains(&json!("geosite-private")))
+        }));
+
+        // Direct mode routes filtered domains to the real final DNS before fakeip catch-all.
+        model.work_mode = crate::model::WorkMode::Direct;
+        let direct_compiled = SingBoxAdapter.compile(&model, &settings, &ctx).unwrap();
+        let direct_rules = direct_compiled.json["dns"]["rules"].as_array().unwrap();
+        let filter_pos = direct_rules
+            .iter()
+            .position(|r| r["server"] == "local" && r["domain"].is_array())
+            .unwrap();
+        let catch_all_pos = direct_rules
+            .iter()
+            .position(|r| r["server"] == "fakeip" && r["query_type"] == json!(["A", "AAAA"]))
+            .unwrap();
+        assert!(filter_pos < catch_all_pos);
     }
 
     #[test]

@@ -4265,6 +4265,60 @@ impl AppService {
         self.mark_dirty();
     }
 
+    pub fn set_fake_ip_filter(&self, filters: Vec<String>) -> Result<()> {
+        let normalized = dns::normalize_fake_ip_filter(filters)?;
+        self.commit_model_change(|model| {
+            if model.dns.fake_ip_filter == normalized {
+                return Ok(false);
+            }
+            model.dns.fake_ip_filter = normalized;
+            model.updated_at = now_unix();
+            Ok(true)
+        })?;
+        Ok(())
+    }
+
+    pub fn add_fake_ip_filter_entries(&self, raw: &str) -> Result<usize> {
+        let parsed = dns::parse_fake_ip_filter_text(raw)?;
+        if parsed.is_empty() {
+            return Err(Error::config("请输入至少一条 Fake-IP 过滤域名"));
+        }
+        let mut added = 0usize;
+        self.commit_model_change(|model| {
+            let mut next = model.dns.fake_ip_filter.clone();
+            for entry in &parsed {
+                if !next.contains(entry) {
+                    next.push(entry.clone());
+                    added += 1;
+                }
+            }
+            if added == 0 {
+                return Ok(false);
+            }
+            model.dns.fake_ip_filter = next;
+            model.updated_at = now_unix();
+            Ok(true)
+        })?;
+        Ok(added)
+    }
+
+    pub fn remove_fake_ip_filter_entry(&self, entry: &str) -> Result<()> {
+        self.commit_model_change(|model| {
+            let before = model.dns.fake_ip_filter.len();
+            model.dns.fake_ip_filter.retain(|item| item != entry);
+            if model.dns.fake_ip_filter.len() == before {
+                return Ok(false);
+            }
+            model.updated_at = now_unix();
+            Ok(true)
+        })?;
+        Ok(())
+    }
+
+    pub fn reset_fake_ip_filter(&self) -> Result<()> {
+        self.set_fake_ip_filter(crate::model::dns::default_fakeip_filter())
+    }
+
     pub fn dns_issues(&self) -> Vec<String> {
         dns::validate(&self.inner.model.read().dns)
     }
@@ -8908,6 +8962,80 @@ proxy-groups:
             .unwrap();
         assert!(stored.model.dns.servers.iter().any(|s| s.tag == "corp"));
         assert_eq!(stored.model.dns.hosts, hosts);
+    }
+
+    #[test]
+    fn fake_ip_filter_edits_validate_persist_and_survive_dns_presets() {
+        let (service, dir) = service();
+        let added = service
+            .add_fake_ip_filter_entries("*.LAN, stun.l.google.com，+.msftconnecttest.com")
+            .unwrap();
+        assert_eq!(added, 2);
+        assert!(
+            service
+                .model()
+                .dns
+                .fake_ip_filter
+                .contains(&"stun.l.google.com".to_string())
+        );
+        assert!(
+            service
+                .model()
+                .dns
+                .fake_ip_filter
+                .contains(&"+.msftconnecttest.com".to_string())
+        );
+
+        let before_invalid = service.model().dns.fake_ip_filter;
+        assert!(
+            service
+                .add_fake_ip_filter_entries("https://invalid.example/path")
+                .is_err()
+        );
+        assert!(service.set_fake_ip_filter(vec!["*".into()]).is_err());
+        assert_eq!(service.model().dns.fake_ip_filter, before_invalid);
+
+        service
+            .remove_fake_ip_filter_entry("stun.l.google.com")
+            .unwrap();
+        assert!(
+            !service
+                .model()
+                .dns
+                .fake_ip_filter
+                .contains(&"stun.l.google.com".to_string())
+        );
+
+        for preset in crate::dns::DnsPreset::all() {
+            service.set_dns_preset(preset);
+            assert!(
+                service
+                    .model()
+                    .dns
+                    .fake_ip_filter
+                    .contains(&"+.msftconnecttest.com".to_string()),
+                "{preset:?}"
+            );
+        }
+
+        let stored = Store::open(&AppPaths::from_root(dir.path()))
+            .unwrap()
+            .load_profile(&service.snapshot().active_profile.unwrap())
+            .unwrap()
+            .unwrap();
+        assert!(
+            stored
+                .model
+                .dns
+                .fake_ip_filter
+                .contains(&"+.msftconnecttest.com".to_string())
+        );
+
+        service.reset_fake_ip_filter().unwrap();
+        assert_eq!(
+            service.model().dns.fake_ip_filter,
+            crate::model::dns::default_fakeip_filter()
+        );
     }
 
     #[test]

@@ -108,6 +108,20 @@ fn add_dns_tags(tags: &mut BTreeSet<String>, server: &DnsServer) {
     tags.extend(domains.rule_sets);
 }
 
+fn add_fake_ip_filter_tags(tags: &mut BTreeSet<String>, filters: &[String]) {
+    for raw in filters {
+        match crate::dns::parse_fake_ip_filter_entry(raw) {
+            Ok(crate::dns::FakeIpFilterPattern::Geosite(name)) => {
+                tags.insert(format!("geosite-{name}"));
+            }
+            Ok(crate::dns::FakeIpFilterPattern::RuleSet(tag)) => {
+                tags.insert(tag);
+            }
+            _ => {}
+        }
+    }
+}
+
 pub(crate) fn rule_set_tags(model: &AppModel, mode: WorkMode) -> BTreeSet<String> {
     let mut tags = BTreeSet::new();
     if mode == WorkMode::Mesh {
@@ -132,6 +146,9 @@ pub(crate) fn rule_set_tags(model: &AppModel, mode: WorkMode) -> BTreeSet<String
                 continue;
             }
             add_dns_tags(&mut tags, server);
+        }
+        if model.dns.fake_ip {
+            add_fake_ip_filter_tags(&mut tags, &model.dns.fake_ip_filter);
         }
     }
     tags
@@ -162,6 +179,7 @@ pub(crate) fn downloadable_rule_sets(model: &AppModel) -> Vec<RuleSet> {
     for server in &model.dns.servers {
         add_dns_tags(&mut tags, server);
     }
+    add_fake_ip_filter_tags(&mut tags, &model.dns.fake_ip_filter);
     tags.into_iter()
         .filter_map(|tag| resolve_rule_set(model, &tag))
         .collect()

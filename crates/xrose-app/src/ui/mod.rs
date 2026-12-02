@@ -383,6 +383,7 @@ pub struct AppView {
     pub(crate) dns_tag: Entity<InputState>,
     pub(crate) dns_address: Entity<InputState>,
     pub(crate) dns_domains: Entity<InputState>,
+    pub(crate) fake_ip_filter_input: Entity<InputState>,
     pub(crate) host_domain: Entity<InputState>,
     pub(crate) host_ips: Entity<InputState>,
     pub(crate) port_input: Entity<InputState>,
@@ -422,6 +423,7 @@ pub struct AppView {
     pub(crate) show_subscription_form: bool,
     pub(crate) show_rule_form: bool,
     pub(crate) show_dns_form: bool,
+    pub(crate) show_fake_ip_filter: bool,
     pub(crate) show_host_form: bool,
     pub(crate) matcher_kind: MatcherKind,
     pub(crate) rule_action: RouteActionKind,
@@ -534,6 +536,18 @@ impl AppView {
             cx,
             "域名条件，例如 geosite:geolocation-!cn（逗号分隔）",
         );
+        let fake_ip_filter_input =
+            text_input(window, cx, "*.lan, time.windows.com, +.msftconnecttest.com");
+        cx.subscribe_in(
+            &fake_ip_filter_input,
+            window,
+            |this, _, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.submit_fake_ip_filter_input(window, cx);
+                }
+            },
+        )
+        .detach();
         let host_domain = text_input(window, cx, "例如 example.com");
         let host_ips = text_input(window, cx, "1.2.3.4, 2001:db8::1");
         let port_input = cx.new(|cx| {
@@ -695,6 +709,7 @@ impl AppView {
             dns_tag,
             dns_address,
             dns_domains,
+            fake_ip_filter_input,
             host_domain,
             host_ips,
             port_input,
@@ -734,6 +749,7 @@ impl AppView {
             show_subscription_form: false,
             show_rule_form: false,
             show_dns_form: false,
+            show_fake_ip_filter: false,
             show_host_form: false,
             matcher_kind: initial_matcher_kind,
             rule_action: RouteActionKind::Proxy,
@@ -870,6 +886,13 @@ impl AppView {
                 self.tr(
                     "域名条件，例如 geosite:geolocation-!cn（逗号分隔）",
                     "Domain conditions, e.g. geosite:geolocation-!cn (comma separated)",
+                ),
+            ),
+            (
+                &self.fake_ip_filter_input,
+                self.tr(
+                    "*.lan, time.windows.com, +.msftconnecttest.com",
+                    "*.lan, time.windows.com, +.msftconnecttest.com",
                 ),
             ),
             (

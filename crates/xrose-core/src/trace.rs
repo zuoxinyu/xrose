@@ -527,7 +527,12 @@ async fn run_inner(service: &AppService, session: &mut TraceSession) -> Result<(
                 };
                 session.dns_server = Some(resolver.into());
                 let fake = if dns_config.fake_ip {
-                    " · 已启用 Fake-IP"
+                    if crate::dns::fake_ip_filter_matches(&dns_config.fake_ip_filter, &target.host)
+                    {
+                        " · 已命中 Fake-IP 过滤（跳过 Fake-IP）"
+                    } else {
+                        " · 已启用 Fake-IP"
+                    }
                 } else {
                     ""
                 };

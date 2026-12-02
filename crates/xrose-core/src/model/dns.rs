@@ -128,6 +128,10 @@ pub fn default_fakeip_range() -> String {
     "198.18.0.0/15".into()
 }
 
+pub fn default_fakeip_filter() -> Vec<String> {
+    vec!["*.lan".into(), "*.local".into(), "localhost".into()]
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DnsConfig {
     #[serde(default = "crate::model::default_true")]
@@ -154,7 +158,7 @@ impl Default for DnsConfig {
             enabled: true,
             fake_ip: true,
             fake_ip_range: default_fakeip_range(),
-            fake_ip_filter: vec!["*.lan".into(), "*.local".into(), "localhost".into()],
+            fake_ip_filter: default_fakeip_filter(),
             servers: default_servers(),
             hosts: BTreeMap::new(),
             final_server: Some("local".into()),

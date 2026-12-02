@@ -1,10 +1,12 @@
+use gpui_base::Disableable;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::Input;
+use gpui_kit::component::input::{Input, Textarea, TextareaState};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use xrose_core::dns::{self, DnsPreset};
 use xrose_core::mesh::{MeshPhase, MeshSnapshot};
+use xrose_core::model::dns::default_fakeip_filter;
 use xrose_core::model::{DnsServer, DnsServerType, MeshDnsMode, WorkMode};
 use xrose_core::settings::Language;
 
@@ -14,7 +16,7 @@ use super::theme::palette;
 use super::widgets::*;
 use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{ActiveTheme, Icon};
+use gpui_kit::component::{ActiveTheme, Icon, Sizable, WindowExt};
 
 fn visible_dns_servers(servers: &[DnsServer]) -> Vec<&DnsServer> {
     servers.iter().filter(|s| !s.is_fakeip()).collect()
@@ -93,6 +95,154 @@ impl AppView {
         self.sync(cx);
     }
 
+    pub(super) fn submit_fake_ip_filter_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let raw = self.fake_ip_filter_input.read(cx).value().to_string();
+        match self.service.add_fake_ip_filter_entries(&raw) {
+            Ok(added) => {
+                self.fake_ip_filter_input
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+                if added == 0 {
+                    self.service.toast(
+                        xrose_core::service::ToastLevel::Info,
+                        self.tr("域名已在过滤列表中", "Domain already in filter list")
+                            .to_string(),
+                    );
+                }
+                self.sync(cx);
+            }
+            Err(error) => {
+                self.service
+                    .toast(xrose_core::service::ToastLevel::Error, error.to_string());
+                self.sync(cx);
+            }
+        }
+    }
+
+    pub(super) fn open_fake_ip_filter_dialog(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let lang = self.lang();
+        let initial = self.snapshot.model.dns.fake_ip_filter.join("\n");
+        let input = cx.new(|cx| {
+            let mut state = TextareaState::new(window, cx).rows(8);
+            state.set_value(initial, window, cx);
+            state
+        });
+        let error = cx.new(|_| None::<String>);
+        let view = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, window, cx| {
+            let p = palette(cx);
+            let tr = |zh, en| super::tr(lang, zh, en);
+            let mono = cx.theme().mono_font_family.clone();
+            let form = div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .pb_1()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(p.muted_fg)
+                        .child(tr(
+                            "每行或逗号分隔一条规则，# 或 ; 开头为注释。支持 *.lan、+.example.com、localhost、keyword:、regex:、geosite: 与 rule_set:。",
+                            "One pattern per line or comma-separated (# or ; for comments). Supports *.lan, +.example.com, localhost, keyword:, regex:, geosite:, and rule_set:.",
+                        )),
+                )
+                .child(div().font_family(mono).child(Textarea::new(&input).h(px(220.))));
+            let dialog_error = error.read(cx).clone();
+            let (reset_input, reset_error) = (input.clone(), error.clone());
+            let (save_input, save_error, save_view) = (input.clone(), error.clone(), view.clone());
+            let focus = input.read(cx).focus_handle(cx);
+            super::dialogs::settings_dialog(
+                dialog,
+                tr("批量编辑 Fake-IP 过滤域名", "Edit Fake-IP filter domains"),
+                form,
+                &p,
+                window,
+            )
+            .overlay_closable(false)
+            .footer(super::dialogs::dialog_footer(
+                &p,
+                dialog_error,
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .w_full()
+                    .gap_2()
+                    .child(
+                        Button::new("fake-ip-filter-dialog-reset")
+                            .ghost()
+                            .label(tr("恢复默认", "Reset defaults"))
+                            .on_click(move |_, window, cx| {
+                                reset_input.update(cx, |state, cx| {
+                                    state.set_value(
+                                        default_fakeip_filter().join("\n"),
+                                        window,
+                                        cx,
+                                    );
+                                });
+                                reset_error.update(cx, |err, cx| {
+                                    *err = None;
+                                    cx.notify();
+                                });
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Button::new("fake-ip-filter-dialog-cancel")
+                                    .label(tr("取消", "Cancel"))
+                                    .on_click(|_, window, cx| window.close_dialog(cx)),
+                            )
+                            .child(
+                                Button::new("fake-ip-filter-dialog-save")
+                                    .primary()
+                                    .label(tr("保存", "Save"))
+                                    .on_click(move |_, window, cx| {
+                                        focus.dispatch_action(
+                                            &gpui_kit::component::dialog::Confirm {
+                                                secondary: false,
+                                            },
+                                            window,
+                                            cx,
+                                        );
+                                    }),
+                            ),
+                    ),
+            ))
+            .on_ok(move |_, _, cx| {
+                save_view
+                    .update(cx, |this, cx| {
+                        let raw = save_input.read(cx).value().to_string();
+                        let result = dns::parse_fake_ip_filter_text(&raw)
+                            .and_then(|list| this.service.set_fake_ip_filter(list))
+                            .map_err(|err| err.to_string());
+                        match result {
+                            Ok(()) => {
+                                this.sync(cx);
+                                true
+                            }
+                            Err(err) => {
+                                save_error.update(cx, |e, cx| {
+                                    *e = Some(err);
+                                    cx.notify();
+                                });
+                                cx.notify();
+                                false
+                            }
+                        }
+                    })
+                    .unwrap_or(false)
+            })
+        });
+    }
+
     pub(crate) fn page_dns(
         &mut self,
         window: &mut Window,
@@ -117,6 +267,13 @@ impl AppView {
         );
 
         let mut body = div().flex().flex_col().gap_4().w_full();
+
+        let fake_ip_filter_sample =
+            self.expand_motion
+                .sample("dns-fakeip-filter", self.show_fake_ip_filter, window, cx);
+        let default_filter = default_fakeip_filter();
+        let is_default_filter = dns_config.fake_ip_filter == default_filter;
+        let mono = cx.theme().mono_font_family.clone();
 
         body = body.child(
             card(&p)
@@ -170,55 +327,242 @@ impl AppView {
                 })
                 .child({
                     let tip = self.tr("仅 sing-box 下支持", "Supported on sing-box only");
+                    let filter_tip = self.tr(
+                        "配置不返回 Fake-IP 的域名，命中后改为真实解析",
+                        "Domains excluded from Fake-IP so they resolve to real IPs",
+                    );
                     div()
                         .flex()
+                        .flex_wrap()
                         .items_center()
-                        .gap_6()
+                        .justify_between()
+                        .gap_3()
                         .child(
                             div()
                                 .flex()
+                                .flex_wrap()
                                 .items_center()
-                                .gap_1p5()
+                                .gap_6()
                                 .child(
-                                    toggle("fake-ip", self.tr("fake-ip", "fake-ip"), dns_config.fake_ip)
-                                        .on_change(cx.listener(|this, checked, _, cx| {
-                                            this.service.set_fake_ip(*checked);
-                                            this.sync(cx);
-                                        })),
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            toggle("fake-ip", self.tr("fake-ip", "fake-ip"), dns_config.fake_ip)
+                                                .on_change(cx.listener(|this, checked, _, cx| {
+                                                    this.service.set_fake_ip(*checked);
+                                                    this.sync(cx);
+                                                })),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("fake-ip-support-tip")
+                                                .aria_label(tip.clone())
+                                                .flex()
+                                                .items_center()
+                                                .text_color(p.muted_fg)
+                                                .hover(|s| s.text_color(p.fg))
+                                                .child(Icon::new(IconName::Info).size(px(14.)))
+                                                .tooltip(move |window, cx| {
+                                                    Tooltip::new(tip.clone()).build(window, cx)
+                                                }),
+                                        ),
                                 )
                                 .child(
                                     div()
-                                        .id("fake-ip-support-tip")
-                                        .aria_label(tip.clone())
                                         .flex()
                                         .items_center()
-                                        .text_color(p.muted_fg)
-                                        .hover(|s| s.text_color(p.fg))
-                                        .child(Icon::new(IconName::Info).size(px(14.)))
-                                        .tooltip(move |window, cx| {
-                                            Tooltip::new(tip.clone()).build(window, cx)
-                                        }),
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(p.muted_fg)
+                                                .child(self.tr("fake-ip 网段", "fake-ip range")),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_family(mono.clone())
+                                                .text_color(p.fg)
+                                                .child(dns_config.fake_ip_range.clone()),
+                                        ),
                                 ),
                         )
                         .child(
+                            Button::new("toggle-fake-ip-filter")
+                                .compact()
+                                .ghost()
+                                .h(px(super::theme::CONTROL_HEIGHT))
+                                .icon(
+                                    Icon::new(IconName::ChevronRight)
+                                        .rotate(percentage(0.25 * fake_ip_filter_sample.progress)),
+                                )
+                                .label(format!(
+                                    "{} · {}",
+                                    self.tr("过滤域名", "Filter domains"),
+                                    dns_config.fake_ip_filter.len()
+                                ))
+                                .tooltip(filter_tip)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_fake_ip_filter = !this.show_fake_ip_filter;
+                                    cx.notify();
+                                })),
+                        )
+                })
+                .when(fake_ip_filter_sample.mounted, |card| {
+                    card.child(fake_ip_filter_sample.wrap(
+                        "dns-fakeip-filter-reveal",
+                        div().w_full().child(
                             div()
                                 .flex()
-                                .items_center()
-                                .gap_2()
+                                .flex_col()
+                                .gap_3()
+                                .p_3()
+                                .rounded_md()
+                                .bg(p.row_bg())
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w(px(220.))
+                                                .child(Input::new(&self.fake_ip_filter_input)),
+                                        )
+                                        .child(
+                                            Button::new("add-fake-ip-filter")
+                                                .compact()
+                                                .h(px(super::theme::CONTROL_HEIGHT))
+                                                .primary()
+                                                .icon(IconName::Plus)
+                                                .label(self.tr("添加", "Add"))
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.submit_fake_ip_filter_input(window, cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("batch-edit-fake-ip-filter")
+                                                .compact()
+                                                .ghost()
+                                                .h(px(super::theme::CONTROL_HEIGHT))
+                                                .label(self.tr("批量编辑…", "Batch edit…"))
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.open_fake_ip_filter_dialog(window, cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("reset-fake-ip-filter")
+                                                .compact()
+                                                .ghost()
+                                                .h(px(super::theme::CONTROL_HEIGHT))
+                                                .disabled(is_default_filter)
+                                                .label(self.tr("恢复默认", "Reset"))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    if let Err(err) =
+                                                        this.service.reset_fake_ip_filter()
+                                                    {
+                                                        this.service.toast(
+                                                            xrose_core::service::ToastLevel::Error,
+                                                            err.to_string(),
+                                                        );
+                                                    }
+                                                    this.sync(cx);
+                                                })),
+                                        ),
+                                )
+                                .when(dns_config.fake_ip_filter.is_empty(), |panel| {
+                                    panel.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.muted_fg)
+                                            .child(self.tr(
+                                                "暂无过滤域名，所有命中代理域名的查询都会分配 Fake-IP",
+                                                "No filter domains configured; matching proxy queries receive Fake-IPs",
+                                            )),
+                                    )
+                                })
+                                .when(!dns_config.fake_ip_filter.is_empty(), |panel| {
+                                    panel.child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .gap_1p5()
+                                            .children(dns_config.fake_ip_filter.iter().enumerate().map(
+                                                |(index, entry)| {
+                                                    let remove_entry = entry.clone();
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_1()
+                                                        .pl_2()
+                                                        .pr_1()
+                                                        .py_0p5()
+                                                        .rounded_md()
+                                                        .bg(p.panel)
+                                                        .border_1()
+                                                        .border_color(p.border)
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .font_family(mono.clone())
+                                                                .text_color(p.fg)
+                                                                .child(entry.clone()),
+                                                        )
+                                                        .child(
+                                                            Button::new((
+                                                                "remove-fake-ip-filter",
+                                                                index,
+                                                            ))
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .p_0()
+                                                            .w(px(18.))
+                                                            .h(px(18.))
+                                                            .icon(
+                                                                Icon::new(IconName::X)
+                                                                    .size(px(12.))
+                                                                    .text_color(p.muted_fg),
+                                                            )
+                                                            .accessibility_label(self.tr(
+                                                                "移除过滤域名",
+                                                                "Remove filter domain",
+                                                            ))
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    if let Err(err) = this
+                                                                        .service
+                                                                        .remove_fake_ip_filter_entry(
+                                                                            &remove_entry,
+                                                                        )
+                                                                    {
+                                                                        this.service.toast(
+                                                                            xrose_core::service::ToastLevel::Error,
+                                                                            err.to_string(),
+                                                                        );
+                                                                    }
+                                                                    this.sync(cx);
+                                                                },
+                                                            )),
+                                                        )
+                                                },
+                                            )),
+                                    )
+                                })
                                 .child(
                                     div()
                                         .text_xs()
                                         .text_color(p.muted_fg)
-                                        .child(self.tr("fake-ip 网段", "fake-ip range")),
-                                )
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_family(cx.theme().mono_font_family.clone())
-                                        .text_color(p.fg)
-                                        .child(dns_config.fake_ip_range.clone()),
+                                        .child(self.tr(
+                                            "支持 *.example.com、+.example.com、精确域名、keyword:、regex:、geosite: 与 rule_set:，多个条件用逗号分隔；命中后跳过 Fake-IP 并使用真实 DNS 解析",
+                                            "Supports *.example.com, +.example.com, exact domains, keyword:, regex:, geosite:, and rule_set: (comma-separated); matching domains bypass Fake-IP",
+                                        )),
                                 ),
-                        )
+                        ),
+                    ))
                 }),
         );
 
