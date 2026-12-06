@@ -186,9 +186,20 @@ pub(crate) fn parse(root: &Value) -> Result<ParsedConfig> {
         })
         .or_else(|| groups.first().map(|g| g.id.clone()));
 
-    let dns = root
-        .get("dns")
-        .and_then(|dns| parse_singbox_dns(dns, &direct_tags, &group_tag_to_id, &mut warnings));
+    let defined_rule_sets: BTreeSet<String> = routing
+        .as_ref()
+        .map(|r| r.rule_sets.iter().map(|s| s.tag.clone()).collect())
+        .unwrap_or_default();
+
+    let dns = root.get("dns").and_then(|dns| {
+        parse_singbox_dns(
+            dns,
+            &direct_tags,
+            &group_tag_to_id,
+            &defined_rule_sets,
+            &mut warnings,
+        )
+    });
 
     dedup_warnings(&mut warnings);
 
@@ -286,7 +297,10 @@ fn parse_singbox_route(
                 continue;
             }
             let action_field = item.get("action").and_then(Value::as_str);
-            if matches!(action_field, Some("sniff" | "hijack-dns" | "resolve")) {
+            if matches!(
+                action_field,
+                Some("sniff" | "hijack-dns" | "resolve" | "route-options")
+            ) {
                 continue;
             }
             let outbound = item.get("outbound").and_then(Value::as_str);
@@ -470,6 +484,7 @@ fn parse_singbox_dns(
     dns: &Value,
     direct_tags: &BTreeSet<String>,
     group_tags: &BTreeMap<String, String>,
+    defined_rule_sets: &BTreeSet<String>,
     warnings: &mut Vec<String>,
 ) -> Option<DnsConfig> {
     let mut config = DnsConfig {
@@ -630,6 +645,23 @@ fn parse_singbox_dns(
     if let Some(rules) = dns.get("rules").and_then(Value::as_array) {
         let mut skipped_dns_rules = 0usize;
         for rule in rules {
+            if rule.get("type").and_then(Value::as_str) == Some("logical")
+                || rule.get("invert").and_then(Value::as_bool).unwrap_or(false)
+                || rule.get("clash_mode").is_some()
+            {
+                skipped_dns_rules += 1;
+                continue;
+            }
+            let action_field = rule.get("action").and_then(Value::as_str);
+            if matches!(action_field, Some("route-options")) {
+                continue;
+            }
+            if let Some(action) = action_field
+                && action != "route"
+            {
+                skipped_dns_rules += 1;
+                continue;
+            }
             let Some(server_tag) = rule.get("server").and_then(Value::as_str) else {
                 continue;
             };
@@ -640,6 +672,7 @@ fn parse_singbox_dns(
                 continue;
             };
             let mut added = false;
+            let mut missing_set = false;
             for d in json_string_list(rule.get("domain")) {
                 let entry = format!("full:{d}");
                 if !server.domains.contains(&entry) {
@@ -678,25 +711,30 @@ fn parse_singbox_dns(
                 }
             }
             for rs in json_string_list(rule.get("rule_set")) {
-                if safe_tag(&rs) {
-                    let entry = if let Some(gs) = rs.strip_prefix("geosite-") {
-                        format!("geosite:{gs}")
-                    } else {
-                        format!("rule_set:{rs}")
-                    };
-                    if !server.domains.contains(&entry) {
-                        server.domains.push(entry);
-                    }
-                    added = true;
+                if !safe_tag(&rs)
+                    || (!defined_rule_sets.contains(&rs)
+                        && crate::adapters::default_rule_set(&rs).is_none())
+                {
+                    missing_set = true;
+                    continue;
                 }
+                let entry = if let Some(gs) = rs.strip_prefix("geosite-") {
+                    format!("geosite:{gs}")
+                } else {
+                    format!("rule_set:{rs}")
+                };
+                if !server.domains.contains(&entry) {
+                    server.domains.push(entry);
+                }
+                added = true;
             }
-            if !added && rule.get("outbound").is_none() {
+            if !added && (missing_set || rule.get("outbound").is_none()) {
                 skipped_dns_rules += 1;
             }
         }
         if skipped_dns_rules > 0 {
             warnings.push(format!(
-                "已跳过 {skipped_dns_rules} 条无域名匹配条件的 sing-box DNS 规则"
+                "已跳过 {skipped_dns_rules} 条逻辑组合、取反、含未定义规则集或无域名匹配条件的 sing-box DNS 规则"
             ));
         }
     }

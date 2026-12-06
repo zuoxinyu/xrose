@@ -94,8 +94,40 @@ pub struct Subscription {
     pub last_error: Option<String>,
     #[serde(default)]
     pub node_count: usize,
+    /// Whether refreshing this subscription also syncs routing rules and rule sets
+    /// (for full-config subscriptions such as sing-box JSON).
+    #[serde(default)]
+    pub import_routing: bool,
+    /// Whether refreshing this subscription also syncs DNS configuration
+    /// (for full-config subscriptions such as sing-box JSON).
+    #[serde(default)]
+    pub import_dns: bool,
+    /// Detected format from the last successful refresh.
+    #[serde(default)]
+    pub last_format: Option<SourceFormat>,
+    /// Whether the latest fetched payload contained routing rules or rule sets.
+    #[serde(default)]
+    pub has_routing: bool,
+    /// Whether the latest fetched payload contained DNS configuration.
+    #[serde(default)]
+    pub has_dns: bool,
     #[serde(default)]
     pub sort: i64,
+}
+
+/// Deterministic `RouteRuleGroup` ID for rules managed by a subscription.
+pub fn subscription_route_group_id(subscription_id: &str) -> String {
+    format!("sub-route-{subscription_id}")
+}
+
+/// Display name for a `RouteRuleGroup` managed by a subscription.
+pub fn subscription_route_group_name(subscription_name: &str) -> String {
+    let trimmed = subscription_name.trim();
+    if trimmed.is_empty() {
+        "订阅规则".into()
+    } else {
+        format!("订阅规则 · {trimmed}")
+    }
 }
 
 pub const DEFAULT_UPDATE_INTERVAL_HOURS: u64 = 12;
@@ -126,6 +158,11 @@ impl Subscription {
             usage: None,
             last_error: None,
             node_count: 0,
+            import_routing: false,
+            import_dns: false,
+            last_format: None,
+            has_routing: false,
+            has_dns: false,
             sort: 0,
         }
     }

@@ -683,11 +683,24 @@ fn read_input(args: &[String]) -> Result<String, String> {
 fn parse(args: &[String]) -> Result<(), String> {
     let content = read_input(args)?;
     let parsed = parse_subscription(&content);
+    let (rule_count, rule_set_count) = parsed
+        .routing
+        .as_ref()
+        .map(|r| (r.rule_count(), r.rule_sets.len()))
+        .unwrap_or((0, 0));
+    let dns_servers = parsed
+        .dns
+        .as_ref()
+        .map(|d| d.servers.iter().filter(|s| !s.is_fakeip()).count())
+        .unwrap_or(0);
     println!(
-        "格式：{}，节点：{}，分组：{}",
+        "格式：{}，节点：{}，出站组：{}，路由规则：{}，规则集：{}，DNS 服务器：{}",
         parsed.format.label(),
         parsed.nodes.len(),
-        parsed.groups.len()
+        parsed.groups.len(),
+        rule_count,
+        rule_set_count,
+        dns_servers
     );
     for warning in &parsed.warnings {
         println!("  警告：{warning}");

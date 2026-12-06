@@ -105,6 +105,8 @@ fn portable_sub(s: &Subscription) -> Subscription {
     copy.user_agent = s.user_agent.clone();
     copy.headers = s.headers.clone();
     copy.update_interval_secs = s.update_interval_secs;
+    copy.import_routing = s.import_routing;
+    copy.import_dns = s.import_dns;
     copy
 }
 

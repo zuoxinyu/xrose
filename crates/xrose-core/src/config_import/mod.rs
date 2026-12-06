@@ -6,7 +6,7 @@
 
 mod apply;
 mod clash;
-mod singbox;
+pub(crate) mod singbox;
 mod xray;
 mod xrose_backup;
 
@@ -243,7 +243,7 @@ impl Default for ImportResult {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct ParsedRouting {
+pub struct ParsedRouting {
     pub preset: RoutePreset,
     pub rules: Vec<RouteRule>,
     pub rule_groups: Vec<RouteRuleGroup>,
@@ -273,14 +273,14 @@ impl Default for ParsedRouting {
 }
 
 impl ParsedRouting {
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.rules.is_empty()
             && self.rule_groups.is_empty()
             && self.rule_sets.is_empty()
             && self.final_action.is_none()
     }
 
-    pub(crate) fn rule_count(&self) -> usize {
+    pub fn rule_count(&self) -> usize {
         self.rules.len()
             + self
                 .rule_groups

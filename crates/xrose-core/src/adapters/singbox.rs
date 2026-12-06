@@ -503,6 +503,15 @@ impl CoreAdapter for SingBoxAdapter {
         let rule_set_tags = super::rule_set_tags(model, model.work_mode);
         let rule_sets_json =
             build_rule_sets(model, &rule_set_tags, ctx, &default_group, &mut warnings);
+        let compiled_rule_sets: std::collections::BTreeSet<String> = rule_sets_json
+            .iter()
+            .filter_map(|v| v.get("tag").and_then(Value::as_str).map(str::to_string))
+            .collect();
+        let compiled_outbounds: std::collections::BTreeSet<String> = outbounds
+            .iter()
+            .chain(endpoints.iter())
+            .filter_map(|v| v.get("tag").and_then(Value::as_str).map(str::to_string))
+            .collect();
 
         // --- route -------------------------------------------------------
         let mut rules: Vec<Value> = Vec::new();
@@ -554,7 +563,14 @@ impl CoreAdapter for SingBoxAdapter {
         }
         let mut resolve_direct = direct && model.dns.enabled;
         for rule in model.routing.rules_for_mode(model.work_mode) {
-            if let Some(value) = singbox_rule(model, rule, &mut warnings) {
+            if let Some(value) = singbox_rule(
+                model,
+                rule,
+                &default_group,
+                &compiled_outbounds,
+                &compiled_rule_sets,
+                &mut warnings,
+            ) {
                 if resolve_direct {
                     let m = &rule.matchers;
                     if !m.ip_cidrs.is_empty()
@@ -602,8 +618,14 @@ impl CoreAdapter for SingBoxAdapter {
         // --- DNS ---------------------------------------------------------
         let mut dns_section = Value::Null;
         if model.dns.enabled {
-            let (dns, bootstrap_tag) =
-                build_dns(model, &default_group, &mut warnings, ctx.mesh_transport);
+            let (dns, bootstrap_tag) = build_dns(
+                model,
+                &default_group,
+                &compiled_outbounds,
+                &compiled_rule_sets,
+                &mut warnings,
+                ctx.mesh_transport,
+            );
             dns_section = dns;
             route["default_domain_resolver"] = json!(bootstrap_tag);
             let mut vpn_rules = Vec::new();
@@ -1273,12 +1295,14 @@ fn transport_json(node: &Node) -> Option<Value> {
         } => {
             let mut value = json!({"type": "ws", "path": path});
             let mut map = Map::new();
-            if let Some(host) = host {
-                if !host.is_empty() {
-                    map.insert("Host".into(), json!(host));
-                }
+            let has_explicit_host = host.as_deref().is_some_and(|h| !h.is_empty());
+            if let Some(host) = host.as_deref().filter(|h| !h.is_empty()) {
+                map.insert("Host".into(), json!(host));
             }
             for (k, v) in headers {
+                if has_explicit_host && k.eq_ignore_ascii_case("host") {
+                    continue;
+                }
                 map.insert(k.clone(), json!(v));
             }
             if !map.is_empty() {
@@ -1351,7 +1375,10 @@ fn rule_set_json(set: &RuleSet, ctx: &CompileContext, default_group: &str) -> Va
 fn singbox_rule(
     model: &AppModel,
     rule: &crate::model::RouteRule,
-    _warnings: &mut [String],
+    default_group: &str,
+    compiled_outbounds: &std::collections::BTreeSet<String>,
+    compiled_rule_sets: &std::collections::BTreeSet<String>,
+    warnings: &mut Vec<String>,
 ) -> Option<Value> {
     let m = &rule.matchers;
     let mut object = Map::new();
@@ -1412,13 +1439,21 @@ fn singbox_rule(
     for geoip in &m.geoips {
         rule_sets.push(format!("geoip-{geoip}"));
     }
+    rule_sets.retain(|tag| compiled_rule_sets.contains(tag));
     if !rule_sets.is_empty() {
         object.insert("rule_set".into(), json!(rule_sets));
     }
     if object.is_empty() {
         return None;
     }
-    let target = action_tag(CoreKind::SingBox, model, &rule.action)?;
+    let mut target = action_tag(CoreKind::SingBox, model, &rule.action)?;
+    if target != "direct" && target != "block" && !compiled_outbounds.contains(&target) {
+        warnings.push(format!(
+            "规则“{}”引用的出站组不可用，已回退到默认代理出站",
+            rule.name
+        ));
+        target = default_group.to_string();
+    }
     if target == "block" {
         object.insert("action".into(), json!("reject"));
     } else {
@@ -1575,7 +1610,11 @@ fn dns_domain_matcher(sets: &super::DnsDomainSets) -> Option<Value> {
     }
 }
 
-fn fake_ip_filter_matchers(filters: &[String], warnings: &mut Vec<String>) -> Vec<Value> {
+fn fake_ip_filter_matchers(
+    filters: &[String],
+    compiled_rule_sets: &std::collections::BTreeSet<String>,
+    warnings: &mut Vec<String>,
+) -> Vec<Value> {
     use crate::dns::{FakeIpFilterPattern, parse_fake_ip_filter_entry};
 
     let mut domains = Vec::new();
@@ -1609,6 +1648,7 @@ fn fake_ip_filter_matchers(filters: &[String], warnings: &mut Vec<String>) -> Ve
     if !regexes.is_empty() {
         matchers.push(json!({"domain_regex": regexes}));
     }
+    rule_sets.retain(|tag| compiled_rule_sets.contains(tag));
     if !rule_sets.is_empty() {
         matchers.push(json!({"rule_set": rule_sets}));
     }
@@ -1618,6 +1658,8 @@ fn fake_ip_filter_matchers(filters: &[String], warnings: &mut Vec<String>) -> Ve
 fn build_dns(
     model: &AppModel,
     default_group: &str,
+    compiled_outbounds: &std::collections::BTreeSet<String>,
+    compiled_rule_sets: &std::collections::BTreeSet<String>,
     warnings: &mut Vec<String>,
     mesh_transport: bool,
 ) -> (Value, String) {
@@ -1691,7 +1733,18 @@ fn build_dns(
         if let Some(target) = &server.detour {
             if let Some(detour) = resolve_detour(model, target, default_group) {
                 if detour != "direct" {
-                    entry["detour"] = json!(detour);
+                    let effective = if compiled_outbounds.contains(&detour) {
+                        detour
+                    } else {
+                        warnings.push(format!(
+                            "DNS 服务器“{}”引用的出站组不可用，已回退到默认代理出站",
+                            server.tag
+                        ));
+                        default_group.to_string()
+                    };
+                    if effective != "direct" && compiled_outbounds.contains(&effective) {
+                        entry["detour"] = json!(effective);
+                    }
                 }
             }
         }
@@ -1763,7 +1816,7 @@ fn build_dns(
         .unwrap_or_else(|| local_tag.clone());
 
     let filter_matchers = if fake_enabled {
-        fake_ip_filter_matchers(&model.dns.fake_ip_filter, warnings)
+        fake_ip_filter_matchers(&model.dns.fake_ip_filter, compiled_rule_sets, warnings)
     } else {
         Vec::new()
     };
@@ -1772,12 +1825,32 @@ fn build_dns(
         if server.is_fakeip() || server.domains.is_empty() {
             continue;
         }
-        let sets = split_dns_domains(&server.domains);
+        let mut sets = split_dns_domains(&server.domains);
+        sets.rule_sets
+            .retain(|tag| compiled_rule_sets.contains(tag));
+        sets.geosites
+            .retain(|name| compiled_rule_sets.contains(&format!("geosite-{name}")));
+        if sets.domains.is_empty()
+            && sets.suffixes.is_empty()
+            && sets.keywords.is_empty()
+            && sets.regexes.is_empty()
+            && sets.geosites.is_empty()
+            && sets.rule_sets.is_empty()
+        {
+            continue;
+        }
         let goes_through_proxy = server
             .detour
             .as_deref()
             .and_then(|d| resolve_detour(model, d, default_group))
-            .map(|d| d != "direct" && d == default_group)
+            .map(|d| {
+                let effective = if d == "direct" || compiled_outbounds.contains(&d) {
+                    d
+                } else {
+                    default_group.to_string()
+                };
+                effective != "direct" && effective == default_group
+            })
             .unwrap_or(false);
         if fake_enabled && goes_through_proxy {
             if filter_matchers.is_empty() {
@@ -2832,5 +2905,119 @@ mod tests {
         assert_eq!(probe_outs[1]["detour"], "probe-hop-0");
         assert!(probe_outs[1].get("bind_interface").is_none());
         assert_eq!(probe["route"]["final"], exit.outbound_tag());
+    }
+
+    #[test]
+    fn degrades_dangling_dns_detour_unknown_rule_set_and_dedups_ws_host() {
+        use crate::adapters::{CompileContext, CoreAdapter};
+        use crate::model::{
+            AppModel, DnsServer, DnsServerType, Matchers, Node, Protocol, RouteAction, RouteRule,
+            Transport, WorkMode,
+        };
+        use crate::settings::Settings;
+
+        let mut model = AppModel::default();
+        model.work_mode = WorkMode::Proxy;
+        let mut node = Node::new("WS-Node", Protocol::Vless, "ws.example.com", 443);
+        node.credentials.uuid = Some("11111111-2222-3333-4444-555555555555".into());
+        node.transport = Transport::WebSocket {
+            path: "/ws".into(),
+            host: Some("cdn.example.com".into()),
+            headers: std::collections::BTreeMap::from([
+                ("host".into(), "cdn.example.com".into()),
+                ("X-Extra".into(), "ok".into()),
+            ]),
+        };
+        model.add_nodes([node.clone()]);
+        model.routing.rules.push(RouteRule::new(
+            "stale-group-rule",
+            Matchers {
+                domain_suffixes: vec!["app.example".into()],
+                ..Default::default()
+            },
+            RouteAction::proxy_via("group-missing"),
+        ));
+        model.dns.enabled = true;
+        model.dns.servers = vec![
+            DnsServer::udp("local", "system"),
+            DnsServer {
+                tag: "remote".into(),
+                server_type: DnsServerType::Https,
+                address: "https://1.1.1.1/dns-query".into(),
+                domains: vec!["rule_set:missing-only".into()],
+                detour: Some("group-deleted".into()),
+                strategy: None,
+                expect_ips: Vec::new(),
+                client_subnet: None,
+                preset_managed: Some(false),
+            },
+            DnsServer {
+                tag: "partial".into(),
+                server_type: DnsServerType::Udp,
+                address: "223.5.5.5".into(),
+                domains: vec!["rule_set:missing-only".into(), "suffix:keep.example".into()],
+                detour: Some("direct".into()),
+                strategy: None,
+                expect_ips: Vec::new(),
+                client_subnet: None,
+                preset_managed: Some(false),
+            },
+        ];
+        model.dns.final_server = Some("remote".into());
+
+        let settings = Settings::default();
+        let ctx = CompileContext::new(
+            &settings,
+            std::path::PathBuf::from("/tmp/xrose-test-data"),
+            std::path::PathBuf::from("/tmp/xrose-test-run"),
+        );
+        let compiled = super::SingBoxAdapter
+            .compile(&model, &settings, &ctx)
+            .unwrap();
+
+        // WebSocket headers must emit canonical Host once without lowercase duplicate.
+        let outbounds = compiled.json["outbounds"].as_array().unwrap();
+        let ws_out = outbounds
+            .iter()
+            .find(|o| o["tag"] == node.outbound_tag())
+            .unwrap();
+        let ws_headers = ws_out["transport"]["headers"].as_object().unwrap();
+        assert_eq!(
+            ws_headers.get("Host").and_then(|v| v.as_str()),
+            Some("cdn.example.com")
+        );
+        assert_eq!(
+            ws_headers.get("X-Extra").and_then(|v| v.as_str()),
+            Some("ok")
+        );
+        assert!(!ws_headers.contains_key("host"));
+
+        // Dangling DNS detour must degrade to compiled default group tag.
+        let outbound_tags: std::collections::BTreeSet<&str> =
+            outbounds.iter().filter_map(|o| o["tag"].as_str()).collect();
+        let dns_servers = compiled.json["dns"]["servers"].as_array().unwrap();
+        let remote = dns_servers.iter().find(|s| s["tag"] == "remote").unwrap();
+        let remote_detour = remote["detour"].as_str().unwrap();
+        assert!(outbound_tags.contains(remote_detour));
+        assert_eq!(remote_detour, "group-proxy");
+
+        // DNS rules must neither reference unknown rule_sets nor emit empty catch-all rules.
+        let dns_rules = compiled.json["dns"]["rules"].as_array().unwrap();
+        for rule in dns_rules {
+            if let Some(rs) = rule.get("rule_set").and_then(|v| v.as_array()) {
+                assert!(rs.iter().all(|t| t.as_str() != Some("missing-only")));
+            }
+            if rule.get("server").and_then(|v| v.as_str()) == Some("remote") {
+                panic!(
+                    "server with only missing rule_set must not emit a catch-all DNS rule: {rule}"
+                );
+            }
+        }
+        assert!(dns_rules.iter().any(|r| {
+            r.get("server").and_then(|v| v.as_str()) == Some("partial")
+                && r.get("domain_suffix")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|a| a.iter().any(|v| v.as_str() == Some("keep.example")))
+        }));
     }
 }

@@ -52,7 +52,10 @@ use crate::runtime::{ClashClient, ClashConnection, ClashProxy, TrafficHistory, T
 use crate::settings::LogLevel;
 use crate::settings::Settings;
 use crate::storage::{LatencyEntry, ProfileMeta, Store};
-use crate::subscription::{Subscription, SubscriptionUsage, parse_subscription, qr_ascii};
+use crate::subscription::{
+    Subscription, SubscriptionUsage, parse_subscription, qr_ascii, subscription_route_group_id,
+    subscription_route_group_name,
+};
 use crate::system::privilege::{self, HelperRequest, HelperStatus};
 use crate::system::{self, DoctorCheck, PacServer, ProxyManager};
 use crate::trace::{self, TraceSession};
@@ -81,6 +84,17 @@ struct MergeOutcome {
     total: usize,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SubscriptionSyncOutcome {
+    pub added: usize,
+    pub removed: usize,
+    pub total: usize,
+    pub groups_synced: usize,
+    pub rules_synced: usize,
+    pub rule_sets_synced: usize,
+    pub dns_synced: bool,
+}
+
 enum SubscriptionRefresh {
     Missing,
     Busy,
@@ -96,6 +110,10 @@ enum SubscriptionRefresh {
         added: usize,
         removed: usize,
         total: usize,
+        groups_synced: usize,
+        rules_synced: usize,
+        rule_sets_synced: usize,
+        dns_synced: bool,
         format: &'static str,
         warnings: usize,
     },
@@ -1476,6 +1494,9 @@ impl AppService {
                 sub.usage = None;
                 sub.server_update_interval_secs = None;
                 sub.last_error = None;
+                sub.last_format = None;
+                sub.has_routing = false;
+                sub.has_dns = false;
             }
             sub.update_interval_secs = sub.effective_update_interval_secs(global_hours);
         })
@@ -1500,6 +1521,81 @@ impl AppService {
 
     pub fn set_subscription_enabled(&self, id: &str, enabled: bool) -> Result<()> {
         self.change_subscription(id, |sub| sub.enabled = enabled)
+    }
+
+    /// Configures whether refreshing a full-config subscription (such as sing-box JSON)
+    /// also synchronizes its routing rules/rule sets and DNS settings.
+    ///
+    /// Only one subscription may own DNS synchronization at a time; enabling `import_dns`
+    /// disables it on other subscriptions. Enabling either option clears cached HTTP
+    /// validators so the next refresh fetches and applies the newly enabled sections.
+    pub fn set_subscription_import_options(
+        &self,
+        id: &str,
+        import_routing: bool,
+        import_dns: bool,
+    ) -> Result<()> {
+        let disable_routing_cleanup;
+        {
+            let mut subs = self.inner.subs.write();
+            if self.is_busy(&format!("sub:{id}")) {
+                return Err(Error::other("订阅正在更新，请稍后再试"));
+            }
+            let index = subs
+                .iter()
+                .position(|s| s.id == id)
+                .ok_or_else(|| Error::other("订阅不存在"))?;
+            let mut updated = subs[index].clone();
+            let enabling_routing = import_routing && !updated.import_routing;
+            let enabling_dns = import_dns && !updated.import_dns;
+            disable_routing_cleanup = updated.import_routing && !import_routing;
+
+            let mut cleared_other_dns: Vec<(usize, Subscription)> = Vec::new();
+            if import_dns {
+                for (other_idx, other) in subs.iter().enumerate() {
+                    if other_idx != index && other.import_dns {
+                        if self.is_busy(&format!("sub:{}", other.id)) {
+                            return Err(Error::other("其他订阅正在更新，请稍后再试"));
+                        }
+                        let mut next_other = other.clone();
+                        next_other.import_dns = false;
+                        cleared_other_dns.push((other_idx, next_other));
+                    }
+                }
+            }
+
+            updated.import_routing = import_routing;
+            updated.import_dns = import_dns;
+            if enabling_routing || enabling_dns {
+                updated.etag = None;
+                updated.last_modified = None;
+            }
+
+            self.inner.store.save_subscription(&updated)?;
+            for (_, next_other) in &cleared_other_dns {
+                self.inner.store.save_subscription(next_other)?;
+            }
+            for (other_idx, next_other) in cleared_other_dns {
+                subs[other_idx] = next_other;
+            }
+            subs[index] = updated;
+        }
+        if disable_routing_cleanup {
+            let route_group_id = subscription_route_group_id(id);
+            let removed = self.commit_model_change(|model| {
+                let before = model.routing.rule_groups.len();
+                model.routing.rule_groups.retain(|g| g.id != route_group_id);
+                let changed = model.routing.rule_groups.len() != before;
+                if changed {
+                    model.updated_at = now_unix();
+                }
+                Ok(changed)
+            })?;
+            if removed {
+                self.refresh_doctor();
+            }
+        }
+        Ok(())
     }
 
     /// Removes every subscription whose provider expiry time is in the past along
@@ -1531,6 +1627,7 @@ impl AppService {
         let mut removed_node_ids = Vec::new();
         self.commit_model_change(|model| {
             let mut total_removed = 0usize;
+            let mut extras_changed = false;
             for id in &expired_ids {
                 removed_node_ids.extend(
                     model
@@ -1538,12 +1635,15 @@ impl AppService {
                         .into_iter()
                         .map(|n| n.id.clone()),
                 );
-                total_removed += model.remove_subscription_nodes(id);
+                let (removed, extra) = cleanup_removed_subscription_state(model, id);
+                total_removed += removed;
+                extras_changed |= extra;
             }
-            for group in &mut model.groups {
-                group.repair();
+            let changed = total_removed > 0 || extras_changed;
+            if changed {
+                model.updated_at = now_unix();
             }
-            Ok(total_removed > 0)
+            Ok(changed)
         })?;
         if !removed_node_ids.is_empty() {
             self.remove_health_targets(&removed_node_ids);
@@ -1568,11 +1668,12 @@ impl AppService {
                 .into_iter()
                 .map(|n| n.id.clone())
                 .collect();
-            let removed = model.remove_subscription_nodes(id);
-            for group in &mut model.groups {
-                group.repair();
+            let (removed, extras_changed) = cleanup_removed_subscription_state(model, id);
+            let changed = removed > 0 || extras_changed;
+            if changed {
+                model.updated_at = now_unix();
             }
-            Ok(removed > 0)
+            Ok(changed)
         })?;
         self.remove_health_targets(&removed_ids);
         self.refresh_doctor();
@@ -1612,21 +1713,38 @@ impl AppService {
                     added,
                     removed,
                     total,
+                    groups_synced,
+                    rules_synced,
+                    rule_sets_synced,
+                    dns_synced,
                     format,
                     warnings,
                 } => {
-                    let summary = match (added, removed) {
+                    let mut summary = match (added, removed) {
                         (0, 0) => format!("已是最新（共 {total} 个节点）"),
                         (a, 0) => format!("新增 {a} 个节点（共 {total} 个）"),
                         (0, r) => format!("清理 {r} 个下线节点（剩余 {total} 个）"),
                         (a, r) => format!("新增 {a} 个、清理 {r} 个下线节点（共 {total} 个）"),
                     };
+                    let mut extras = Vec::new();
+                    if groups_synced > 0 {
+                        extras.push(format!("{groups_synced} 个出站组"));
+                    }
+                    if rules_synced > 0 || rule_sets_synced > 0 {
+                        extras.push(format!("{rules_synced} 条规则 / {rule_sets_synced} 个规则集"));
+                    }
+                    if dns_synced {
+                        extras.push("DNS".into());
+                    }
+                    if !extras.is_empty() {
+                        summary.push_str(&format!("，同步 {}", extras.join("、")));
+                    }
                     if warnings > 0 {
                         service.toast(
                             ToastLevel::Warning,
                             format!("“{name}”更新完成：{summary}（{format}，{warnings} 条解析警告见日志）"),
                         );
-                    } else if added == 0 && removed == 0 {
+                    } else if added == 0 && removed == 0 && extras.is_empty() {
                         service.toast(ToastLevel::Info, format!("“{name}”{summary}"));
                     } else {
                         service.toast(
@@ -1723,7 +1841,14 @@ impl AppService {
                         format!("订阅“{}”解析警告：{warning}", subscription.name),
                     );
                 }
-                let outcome = match self.merge_parsed(&subscription.id, &parsed, true) {
+                let outcome = match self.merge_parsed_with_options(
+                    &subscription.id,
+                    &subscription.name,
+                    &parsed,
+                    true,
+                    subscription.import_routing,
+                    subscription.import_dns,
+                ) {
                     Ok(outcome) => outcome,
                     Err(error) => {
                         self.set_busy(&key, false);
@@ -1742,6 +1867,9 @@ impl AppService {
                     .as_ref()
                     .map(SubscriptionUsage::from_userinfo);
                 updated.last_updated = Some(now_unix());
+                updated.last_format = Some(parsed.format);
+                updated.has_routing = parsed.has_routing();
+                updated.has_dns = parsed.has_dns();
                 updated.last_error = if parsed.is_empty() {
                     Some(format!("未解析出节点：{}", parsed.warnings.join("；")))
                 } else {
@@ -1768,6 +1896,10 @@ impl AppService {
                         added: outcome.added,
                         removed: outcome.removed,
                         total: outcome.total,
+                        groups_synced: outcome.groups_synced,
+                        rules_synced: outcome.rules_synced,
+                        rule_sets_synced: outcome.rule_sets_synced,
+                        dns_synced: outcome.dns_synced,
                         format: parsed.format.label(),
                         warnings: parsed.warnings.len(),
                     }
@@ -1824,8 +1956,22 @@ impl AppService {
             let mut removed_nodes = 0usize;
             for result in results {
                 match result {
-                    SubscriptionRefresh::Updated { added, removed, .. } => {
-                        if added > 0 || removed > 0 {
+                    SubscriptionRefresh::Updated {
+                        added,
+                        removed,
+                        groups_synced,
+                        rules_synced,
+                        rule_sets_synced,
+                        dns_synced,
+                        ..
+                    } => {
+                        if added > 0
+                            || removed > 0
+                            || groups_synced > 0
+                            || rules_synced > 0
+                            || rule_sets_synced > 0
+                            || dns_synced
+                        {
                             updated += 1;
                             added_nodes += added;
                             removed_nodes += removed;
@@ -1867,10 +2013,12 @@ impl AppService {
             } else if updated == 0 {
                 service.toast(ToastLevel::Info, "所有订阅均已是最新");
             } else {
-                service.toast(
-                    ToastLevel::Success,
-                    format!("订阅更新完成：{delta_text}（{updated}/{total} 个订阅有变更）"),
-                );
+                let detail = if delta_text.is_empty() {
+                    format!("{updated}/{total} 个订阅有变更")
+                } else {
+                    format!("{delta_text}（{updated}/{total} 个订阅有变更）")
+                };
+                service.toast(ToastLevel::Success, format!("订阅更新完成：{detail}"));
             }
         });
     }
@@ -1885,18 +2033,102 @@ impl AppService {
         parsed: &crate::subscription::ParsedSubscription,
         prune_missing: bool,
     ) -> Result<MergeOutcome> {
+        let outcome = self.merge_parsed_with_options(
+            subscription_id,
+            "",
+            parsed,
+            prune_missing,
+            false,
+            false,
+        )?;
+        Ok(MergeOutcome {
+            added: outcome.added,
+            removed: outcome.removed,
+            total: outcome.total,
+        })
+    }
+
+    /// Imports and converts a subscription payload (including full sing-box JSON)
+    /// into the active profile, optionally synchronizing its routing rules/rule sets
+    /// and DNS configuration under a subscription-scoped rule group.
+    pub fn import_subscription_payload(
+        &self,
+        subscription_id: &str,
+        subscription_name: &str,
+        content: &str,
+        prune_missing: bool,
+        import_routing: bool,
+        import_dns: bool,
+    ) -> Result<SubscriptionSyncOutcome> {
+        let parsed = parse_subscription(content);
+        for warning in &parsed.warnings {
+            self.inner.core.logs().push(
+                LogStream::App,
+                LogLevel::Warn,
+                format!("订阅“{subscription_name}”解析警告：{warning}"),
+            );
+        }
+        if parsed.is_empty() {
+            let reason = if parsed.warnings.is_empty() {
+                "订阅中没有可导入的节点".to_string()
+            } else {
+                parsed.warnings.join("；")
+            };
+            return Err(Error::Subscription(reason));
+        }
+        let outcome = self.merge_parsed_with_options(
+            subscription_id,
+            subscription_name,
+            &parsed,
+            prune_missing,
+            import_routing,
+            import_dns,
+        )?;
+        let existing_sub = self
+            .inner
+            .subs
+            .read()
+            .iter()
+            .find(|s| s.id == subscription_id)
+            .cloned();
+        if let Some(mut updated) = existing_sub {
+            updated.last_updated = Some(now_unix());
+            updated.last_format = Some(parsed.format);
+            updated.has_routing = parsed.has_routing();
+            updated.has_dns = parsed.has_dns();
+            updated.last_error = None;
+            updated.node_count = outcome.total;
+            self.update_subscription_settings(updated)?;
+        }
+        Ok(outcome)
+    }
+
+    fn merge_parsed_with_options(
+        &self,
+        subscription_id: &str,
+        subscription_name: &str,
+        parsed: &crate::subscription::ParsedSubscription,
+        prune_missing: bool,
+        import_routing: bool,
+        import_dns: bool,
+    ) -> Result<SubscriptionSyncOutcome> {
         if parsed.nodes.is_empty() {
             let total = self.model().nodes_of_subscription(subscription_id).len();
-            return Ok(MergeOutcome {
-                added: 0,
-                removed: 0,
+            return Ok(SubscriptionSyncOutcome {
                 total,
+                ..Default::default()
             });
         }
         let mut added = 0usize;
         let mut removed_ids = Vec::new();
         let mut total = 0usize;
-        self.commit_model_change(|model| {
+        let mut groups_synced = 0usize;
+        let mut rules_synced = 0usize;
+        let mut rule_sets_synced = 0usize;
+        let mut dns_synced = false;
+        let mut sync_warnings: Vec<String> = Vec::new();
+
+        let model_changed = self.commit_model_change(|model| {
             let mut incoming: Vec<Node> = parsed.nodes.clone();
             for node in &mut incoming {
                 node.subscription_id = Some(subscription_id.to_string());
@@ -1958,49 +2190,404 @@ impl AppService {
                 .filter(|n| n.subscription_id.as_deref() == Some(subscription_id))
                 .map(|n| (n.name.clone(), n.id.clone()))
                 .collect();
-            let mut groups_changed = false;
-            for group in &parsed.groups {
-                let members: Vec<String> = group
-                    .members
+            let sub_node_ids: std::collections::HashSet<String> =
+                sub_nodes.iter().map(|(_, id)| id.clone()).collect();
+            let find_node_id = |name: &str| -> Option<String> {
+                sub_nodes
                     .iter()
-                    .filter_map(|name| {
-                        sub_nodes
-                            .iter()
-                            .find(|(node_name, _)| node_name == name)
-                            .map(|(_, id)| id.clone())
-                    })
-                    .collect();
+                    .find(|(node_name, _)| node_name == name)
+                    .map(|(_, id)| id.clone())
+            };
+
+            let mut groups_changed = false;
+            let mut group_id_by_name: std::collections::HashMap<String, String> =
+                std::collections::HashMap::new();
+            for group in &parsed.groups {
+                let mut members: Vec<String> = Vec::new();
+                for name in &group.members {
+                    if let Some(id) = find_node_id(name)
+                        && !members.contains(&id)
+                    {
+                        members.push(id);
+                    }
+                }
                 if members.is_empty() {
                     continue;
                 }
-                if let Some(existing) = model.groups.iter_mut().find(|g| g.name == group.name) {
+                let default_member_id = group
+                    .default_member
+                    .as_deref()
+                    .and_then(find_node_id)
+                    .filter(|id| members.contains(id));
+
+                if let Some(existing) = model.groups.iter_mut().find(|g| {
+                    !matches!(g.id.as_str(), "proxy" | "auto")
+                        && g.name.eq_ignore_ascii_case(&group.name)
+                }) {
+                    let mut group_modified = false;
                     if existing.kind != group.kind || !existing.enabled {
                         existing.kind = group.kind;
                         existing.enabled = true;
-                        groups_changed = true;
+                        group_modified = true;
+                    }
+                    if let Some(url) = &group.url
+                        && existing.url.as_deref() != Some(url.as_str())
+                    {
+                        existing.url = Some(url.clone());
+                        group_modified = true;
+                    }
+                    if let Some(interval) = group.interval_secs
+                        && existing.interval_secs != interval
+                    {
+                        existing.interval_secs = interval;
+                        group_modified = true;
+                    }
+                    if let Some(tolerance) = group.tolerance_ms
+                        && existing.tolerance_ms != tolerance
+                    {
+                        existing.tolerance_ms = tolerance;
+                        group_modified = true;
+                    }
+                    if prune_missing {
+                        let before = existing.members.len();
+                        existing
+                            .members
+                            .retain(|m| !sub_node_ids.contains(m) || members.contains(m));
+                        if existing.members.len() != before {
+                            group_modified = true;
+                        }
                     }
                     for member in members {
                         if !existing.members.contains(&member) {
                             existing.members.push(member);
-                            groups_changed = true;
+                            group_modified = true;
                         }
                     }
-                    existing.repair();
+                    if existing.selected.is_none()
+                        && let Some(default_id) = default_member_id
+                    {
+                        existing.selected = Some(default_id);
+                        group_modified = true;
+                    }
+                    if existing.repair() {
+                        group_modified = true;
+                    }
+                    group_id_by_name.insert(group.name.clone(), existing.id.clone());
+                    if group_modified {
+                        groups_changed = true;
+                        groups_synced += 1;
+                    }
                 } else {
                     let mut new_group =
                         crate::model::OutboundGroup::new(group.name.clone(), group.kind);
                     new_group.members = members;
-                    new_group.selected = new_group.members.first().cloned();
+                    new_group.selected =
+                        default_member_id.or_else(|| new_group.members.first().cloned());
+                    if let Some(url) = &group.url {
+                        new_group.url = Some(url.clone());
+                    }
+                    if let Some(interval) = group.interval_secs {
+                        new_group.interval_secs = interval;
+                    }
+                    if let Some(tolerance) = group.tolerance_ms {
+                        new_group.tolerance_ms = tolerance;
+                    }
+                    new_group.repair();
+                    let new_id = new_group.id.clone();
                     model.groups.push(new_group);
+                    group_id_by_name.insert(group.name.clone(), new_id);
                     groups_changed = true;
+                    groups_synced += 1;
                 }
             }
             for group in &mut model.groups {
-                group.repair();
+                if group.repair() {
+                    groups_changed = true;
+                }
             }
+
+            // Map temporary group IDs inside parsed routing/DNS to real model group IDs.
+            let mut group_id_map: std::collections::HashMap<String, String> =
+                std::collections::HashMap::new();
+            for (old_id, name) in &parsed.group_names_by_id {
+                if let Some(real_id) = group_id_by_name.get(name).cloned().or_else(|| {
+                    model
+                        .groups
+                        .iter()
+                        .find(|g| {
+                            !matches!(g.id.as_str(), "proxy" | "auto")
+                                && g.name.eq_ignore_ascii_case(name)
+                        })
+                        .or_else(|| model.groups.iter().find(|g| g.name.eq_ignore_ascii_case(name)))
+                        .map(|g| g.id.clone())
+                }) {
+                    group_id_map.insert(old_id.clone(), real_id);
+                }
+            }
+
+            // Sync routing rules & rule sets into a subscription-scoped RouteRuleGroup.
+            let mut routing_changed = false;
+            if import_routing {
+                let route_group_id = subscription_route_group_id(subscription_id);
+                if let Some(routing) = &parsed.routing
+                    && !routing.is_empty()
+                {
+                    for set in &routing.rule_sets {
+                        if !crate::route::transfer::safe_tag(&set.tag)
+                            || !crate::config_import::safe_rule_set_url(&set.url)
+                        {
+                            continue;
+                        }
+                        let key = set.tag.to_ascii_lowercase();
+                        if !model
+                            .routing
+                            .rule_sets
+                            .iter()
+                            .any(|s| s.tag.to_ascii_lowercase() == key)
+                        {
+                            model.routing.rule_sets.push(set.clone());
+                            rule_sets_synced += 1;
+                            routing_changed = true;
+                        }
+                    }
+
+                    let defined_set_by_lower: std::collections::HashMap<String, String> = model
+                        .routing
+                        .rule_sets
+                        .iter()
+                        .map(|s| (s.tag.to_ascii_lowercase(), s.tag.clone()))
+                        .collect();
+
+                    let mut remapped_rules = Vec::new();
+                    for mut rule in routing
+                        .rules
+                        .iter()
+                        .chain(routing.rule_groups.iter().flat_map(|g| &g.rules))
+                        .cloned()
+                    {
+                        let mut cleaned_sets = Vec::new();
+                        for tag in &rule.matchers.rule_sets {
+                            if !crate::route::transfer::safe_tag(tag) {
+                                continue;
+                            }
+                            if let Some(canonical) =
+                                defined_set_by_lower.get(&tag.to_ascii_lowercase())
+                            {
+                                if !cleaned_sets.contains(canonical) {
+                                    cleaned_sets.push(canonical.clone());
+                                }
+                            } else if crate::adapters::default_rule_set(tag).is_some()
+                                && !cleaned_sets.contains(tag)
+                            {
+                                cleaned_sets.push(tag.clone());
+                            }
+                        }
+                        rule.matchers.rule_sets = cleaned_sets;
+                        if rule.matchers.is_empty() {
+                            continue;
+                        }
+                        if let Some(old_group_id) = rule.action.group.clone() {
+                            rule.action.group = group_id_map
+                                .get(&old_group_id)
+                                .cloned()
+                                .or_else(|| model.group(&old_group_id).map(|_| old_group_id));
+                        }
+                        remapped_rules.push(rule);
+                    }
+
+                    if !remapped_rules.is_empty() {
+                        let route_group_name = subscription_route_group_name(subscription_name);
+                        if let Some(existing) = model
+                            .routing
+                            .rule_groups
+                            .iter_mut()
+                            .find(|g| g.id == route_group_id)
+                        {
+                            let same = existing.name == route_group_name
+                                && rules_semantically_equal(&existing.rules, &remapped_rules);
+                            if !same {
+                                for rule in &mut remapped_rules {
+                                    rule.id = crate::util::new_id("rule");
+                                }
+                                rules_synced = remapped_rules.len();
+                                existing.name = route_group_name;
+                                existing.rules = remapped_rules;
+                                routing_changed = true;
+                            }
+                        } else {
+                            for rule in &mut remapped_rules {
+                                rule.id = crate::util::new_id("rule");
+                            }
+                            rules_synced = remapped_rules.len();
+                            model
+                                .routing
+                                .rule_groups
+                                .push(crate::model::RouteRuleGroup {
+                                    id: route_group_id,
+                                    name: route_group_name,
+                                    enabled: true,
+                                    rules: remapped_rules,
+                                });
+                            routing_changed = true;
+                        }
+                    } else {
+                        let before = model.routing.rule_groups.len();
+                        model.routing.rule_groups.retain(|g| g.id != route_group_id);
+                        if model.routing.rule_groups.len() != before {
+                            routing_changed = true;
+                        }
+                    }
+
+                    if routing.final_action.is_some() {
+                        sync_warnings.push(
+                            "订阅包含默认路由动作（route.final），同步时保留当前配置档的默认动作"
+                                .into(),
+                        );
+                    }
+
+                    if let Some(strategy) = routing.domain_strategy
+                        && model.routing.domain_strategy == crate::model::DomainStrategy::AsIs
+                        && strategy != crate::model::DomainStrategy::AsIs
+                    {
+                        model.routing.domain_strategy = strategy;
+                        routing_changed = true;
+                    }
+                } else {
+                    let before = model.routing.rule_groups.len();
+                    model.routing.rule_groups.retain(|g| g.id != route_group_id);
+                    if model.routing.rule_groups.len() != before {
+                        routing_changed = true;
+                    }
+                }
+            }
+
+            // Sync DNS configuration with remapped group detours.
+            let mut dns_changed = false;
+            if import_dns && let Some(incoming_dns) = &parsed.dns {
+                let mut remapped_dns = incoming_dns.clone();
+                let defined_set_by_lower: std::collections::HashMap<String, String> = model
+                    .routing
+                    .rule_sets
+                    .iter()
+                    .map(|s| (s.tag.to_ascii_lowercase(), s.tag.clone()))
+                    .collect();
+                let mut dropped_dns_rule_sets = 0usize;
+                for server in &mut remapped_dns.servers {
+                    if let Some(detour) = server.detour.clone() {
+                        let trimmed = detour.trim();
+                        if trimmed.is_empty() {
+                            server.detour = None;
+                        } else if matches!(trimmed, "direct" | "proxy" | "default") {
+                            server.detour = Some(trimmed.to_string());
+                        } else if let Some(real_id) = group_id_map.get(trimmed) {
+                            server.detour = Some(real_id.clone());
+                        } else if let Some(old_id) = trimmed.strip_prefix("group-")
+                            && let Some(real_id) = group_id_map.get(old_id)
+                        {
+                            server.detour = Some(real_id.clone());
+                        } else if model
+                            .groups
+                            .iter()
+                            .any(|g| {
+                                (g.id == trimmed || g.tag() == trimmed)
+                                    && g.enabled
+                                    && !g.members.is_empty()
+                            })
+                        {
+                            server.detour = Some(trimmed.to_string());
+                        } else {
+                            server.detour = Some("proxy".into());
+                        }
+                    }
+                    let mut cleaned_domains = Vec::with_capacity(server.domains.len());
+                    for entry in &server.domains {
+                        if let Some(raw_tag) = entry.trim().strip_prefix("rule_set:") {
+                            let tag = raw_tag.trim();
+                            if !crate::route::transfer::safe_tag(tag) {
+                                dropped_dns_rule_sets += 1;
+                                continue;
+                            }
+                            if let Some(canonical) =
+                                defined_set_by_lower.get(&tag.to_ascii_lowercase())
+                            {
+                                let normalized = format!("rule_set:{canonical}");
+                                if !cleaned_domains.contains(&normalized) {
+                                    cleaned_domains.push(normalized);
+                                }
+                            } else if crate::adapters::default_rule_set(tag).is_some() {
+                                let normalized = format!("rule_set:{tag}");
+                                if !cleaned_domains.contains(&normalized) {
+                                    cleaned_domains.push(normalized);
+                                }
+                            } else {
+                                dropped_dns_rule_sets += 1;
+                            }
+                        } else if !cleaned_domains.contains(entry) {
+                            cleaned_domains.push(entry.clone());
+                        }
+                    }
+                    server.domains = cleaned_domains;
+                }
+                if dropped_dns_rule_sets > 0 {
+                    sync_warnings.push(format!(
+                        "已忽略 {dropped_dns_rule_sets} 条引用未导入规则集的 DNS 分流条件（开启路由同步后可一并导入自定义规则集）"
+                    ));
+                }
+                // Preserve local user hosts and Fake-IP bypass entries while applying feed entries.
+                let mut merged_hosts = model.dns.hosts.clone();
+                for (domain, ips) in remapped_dns.hosts {
+                    merged_hosts.insert(domain, ips);
+                }
+                remapped_dns.hosts = merged_hosts;
+                let mut merged_filter = model.dns.fake_ip_filter.clone();
+                for pattern in remapped_dns.fake_ip_filter {
+                    if !merged_filter.contains(&pattern) {
+                        merged_filter.push(pattern);
+                    }
+                }
+                remapped_dns.fake_ip_filter = merged_filter;
+                if remapped_dns.fake_ip && remapped_dns.fake_ip_range.trim().is_empty() {
+                    remapped_dns.fake_ip_range = crate::model::dns::default_fakeip_range();
+                }
+                if remapped_dns
+                    .servers
+                    .iter()
+                    .all(crate::model::DnsServer::is_fakeip)
+                {
+                    remapped_dns
+                        .servers
+                        .push(crate::model::DnsServer::udp("local", "system"));
+                }
+                if remapped_dns.final_server.as_deref().is_none_or(|tag| {
+                    !remapped_dns
+                        .servers
+                        .iter()
+                        .any(|s| s.tag == tag && !s.is_fakeip())
+                }) {
+                    remapped_dns.final_server = remapped_dns
+                        .servers
+                        .iter()
+                        .find(|s| !s.is_fakeip() && s.domains.is_empty())
+                        .or_else(|| remapped_dns.servers.iter().find(|s| !s.is_fakeip()))
+                        .map(|s| s.tag.clone());
+                }
+                if model.dns != remapped_dns {
+                    model.dns = remapped_dns;
+                    dns_changed = true;
+                    dns_synced = true;
+                }
+                for issue in crate::dns::validate(&model.dns) {
+                    sync_warnings.push(format!("DNS 校验提示：{issue}"));
+                }
+            }
+
             total = model.nodes_of_subscription(subscription_id).len();
-            let changed =
-                added > 0 || !removed_ids.is_empty() || updated_existing || groups_changed;
+            let changed = added > 0
+                || !removed_ids.is_empty()
+                || updated_existing
+                || groups_changed
+                || routing_changed
+                || dns_changed;
             if changed {
                 model.updated_at = now_unix();
             }
@@ -2009,13 +2596,29 @@ impl AppService {
         if !removed_ids.is_empty() {
             self.remove_health_targets(&removed_ids);
         }
-        if added > 0 || !removed_ids.is_empty() {
+        for warning in &sync_warnings {
+            let label = if subscription_name.trim().is_empty() {
+                subscription_id
+            } else {
+                subscription_name
+            };
+            self.inner.core.logs().push(
+                LogStream::App,
+                LogLevel::Warn,
+                format!("订阅“{label}”同步提示：{warning}"),
+            );
+        }
+        if model_changed {
             self.refresh_doctor();
         }
-        Ok(MergeOutcome {
+        Ok(SubscriptionSyncOutcome {
             added,
             removed: removed_ids.len(),
             total,
+            groups_synced,
+            rules_synced,
+            rule_sets_synced,
+            dns_synced,
         })
     }
 
@@ -6268,6 +6871,112 @@ fn pretty_host(url: &str) -> String {
         .unwrap_or_else(|| "订阅".into())
 }
 
+fn cleanup_removed_subscription_state(
+    model: &mut AppModel,
+    subscription_id: &str,
+) -> (usize, bool) {
+    let sub_node_ids: std::collections::BTreeSet<String> = model
+        .nodes_of_subscription(subscription_id)
+        .into_iter()
+        .map(|n| n.id.clone())
+        .collect();
+    let default_group_id = model.default_group_id();
+    let had_sub_member: std::collections::BTreeSet<String> = model
+        .groups
+        .iter()
+        .filter(|g| {
+            g.id != "proxy"
+                && default_group_id.as_deref() != Some(g.id.as_str())
+                && g.members.iter().any(|m| sub_node_ids.contains(m))
+        })
+        .map(|g| g.id.clone())
+        .collect();
+
+    let removed_nodes = model.remove_subscription_nodes(subscription_id);
+
+    let route_group_id = subscription_route_group_id(subscription_id);
+    let before_routes = model.routing.rule_groups.len();
+    model.routing.rule_groups.retain(|g| g.id != route_group_id);
+    let mut extras_changed = model.routing.rule_groups.len() != before_routes;
+
+    for group in &mut model.groups {
+        if group.repair() {
+            extras_changed = true;
+        }
+    }
+
+    let emptied_groups: Vec<(String, String)> = model
+        .groups
+        .iter()
+        .filter(|g| had_sub_member.contains(&g.id) && g.members.is_empty())
+        .map(|g| (g.id.clone(), g.tag()))
+        .collect();
+    if !emptied_groups.is_empty() {
+        let emptied_ids: std::collections::BTreeSet<&str> =
+            emptied_groups.iter().map(|(id, _)| id.as_str()).collect();
+        let emptied_tags: std::collections::BTreeSet<&str> =
+            emptied_groups.iter().map(|(_, tag)| tag.as_str()).collect();
+        for server in &mut model.dns.servers {
+            if let Some(detour) = server.detour.as_deref()
+                && (emptied_ids.contains(detour) || emptied_tags.contains(detour))
+            {
+                server.detour = Some("proxy".into());
+                extras_changed = true;
+            }
+        }
+        for rule in model.routing.all_rules_mut() {
+            if rule
+                .action
+                .group
+                .as_deref()
+                .is_some_and(|gid| emptied_ids.contains(gid))
+            {
+                rule.action.group = None;
+                extras_changed = true;
+            }
+        }
+        if model
+            .routing
+            .final_action
+            .group
+            .as_deref()
+            .is_some_and(|gid| emptied_ids.contains(gid))
+        {
+            model.routing.final_action.group = None;
+            extras_changed = true;
+        }
+        let removable_ids: std::collections::BTreeSet<String> = emptied_groups
+            .iter()
+            .filter(|(id, _)| {
+                id != "proxy"
+                    && default_group_id.as_deref() != Some(id.as_str())
+                    && model.group_chain_references(id).is_empty()
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        if !removable_ids.is_empty() {
+            let before_groups = model.groups.len();
+            model.groups.retain(|g| !removable_ids.contains(&g.id));
+            if model.groups.len() != before_groups {
+                extras_changed = true;
+            }
+        }
+    }
+
+    (removed_nodes, extras_changed)
+}
+
+fn rules_semantically_equal(a: &[crate::model::RouteRule], b: &[crate::model::RouteRule]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b.iter()).all(|(lhs, rhs)| {
+            lhs.name == rhs.name
+                && lhs.enabled == rhs.enabled
+                && lhs.matchers == rhs.matchers
+                && lhs.action == rhs.action
+                && lhs.preset_managed == rhs.preset_managed
+        })
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -7766,6 +8475,149 @@ mod tests {
                 .any(|n| n.server == "pasted-b.example.com")
         );
 
+        // Full sing-box JSON subscription syncs outbound groups, routing rule group, rule sets,
+        // and DNS idempotently, and cleans up its subscription-scoped rule group on deletion.
+        let singbox_v1 = r#"
+        {
+          "dns": {
+            "servers": [
+              {"type": "local", "tag": "local"},
+              {"type": "https", "tag": "remote", "server": "1.1.1.1", "detour": "SB-Select"},
+              {"type": "udp", "tag": "cn", "server": "223.5.5.5", "detour": "direct"}
+            ],
+            "rules": [{"rule_set": ["geosite-cn"], "action": "route", "server": "cn"}],
+            "final": "remote"
+          },
+          "outbounds": [
+            {"type": "vless", "tag": "SB-HK", "server": "sb-hk.example.com", "server_port": 443, "uuid": "11111111-2222-3333-4444-555555555555", "tls": {"enabled": true, "server_name": "sb-hk.example.com"}},
+            {"type": "hysteria2", "tag": "SB-JP", "server": "sb-jp.example.com", "server_port": 443, "password": "pw", "tls": {"enabled": true, "server_name": "sb-jp.example.com"}},
+            {"type": "urltest", "tag": "SB-Auto", "outbounds": ["SB-HK", "SB-JP"], "url": "https://www.gstatic.com/generate_204", "interval": "4m", "tolerance": 75},
+            {"type": "selector", "tag": "SB-Select", "outbounds": ["SB-Auto", "SB-HK", "SB-JP"], "default": "SB-JP"},
+            {"type": "direct", "tag": "direct"}
+          ],
+          "route": {
+            "rule_set": [
+              {"type": "remote", "tag": "sb-ads", "format": "binary", "url": "https://example.com/sb-ads.srs", "download_detour": "SB-Select", "update_interval": "24h"}
+            ],
+            "rules": [
+              {"action": "sniff"},
+              {"rule_set": ["sb-ads"], "action": "reject"},
+              {"domain_suffix": ["corp.example"], "outbound": "SB-Auto"}
+            ],
+            "final": "SB-Select"
+          }
+        }
+        "#;
+        let sb_sub_id = "sub-singbox-test";
+        let sync1 = service
+            .import_subscription_payload(sb_sub_id, "机场A", singbox_v1, true, true, true)
+            .unwrap();
+        assert_eq!(sync1.added, 2);
+        assert_eq!(sync1.groups_synced, 2);
+        assert_eq!(sync1.rules_synced, 2);
+        assert_eq!(sync1.rule_sets_synced, 1);
+        assert!(sync1.dns_synced);
+
+        let model_after_v1 = service.model();
+        let sb_auto = model_after_v1
+            .groups
+            .iter()
+            .find(|g| g.name == "SB-Auto")
+            .unwrap();
+        assert_eq!(sb_auto.interval_secs, 240);
+        assert_eq!(sb_auto.tolerance_ms, 75);
+        let route_group_id = subscription_route_group_id(sb_sub_id);
+        let route_group = model_after_v1
+            .routing
+            .rule_groups
+            .iter()
+            .find(|g| g.id == route_group_id)
+            .unwrap();
+        assert_eq!(route_group.rules.len(), 2);
+        assert!(
+            route_group
+                .rules
+                .iter()
+                .any(|r| r.action.group.as_deref() == Some(sb_auto.id.as_str()))
+        );
+        let sb_select = model_after_v1
+            .groups
+            .iter()
+            .find(|g| g.name == "SB-Select")
+            .unwrap();
+        let remote_dns = model_after_v1
+            .dns
+            .servers
+            .iter()
+            .find(|s| s.tag == "remote")
+            .unwrap();
+        assert_eq!(remote_dns.detour.as_deref(), Some(sb_select.id.as_str()));
+
+        // Re-importing the same subscription updates the subscription-scoped rule group in place.
+        let rule_ids_v1: Vec<String> = route_group.rules.iter().map(|r| r.id.clone()).collect();
+        let sync2 = service
+            .import_subscription_payload(sb_sub_id, "机场A", singbox_v1, true, true, true)
+            .unwrap();
+        assert_eq!(sync2.added, 0);
+        assert_eq!(sync2.groups_synced, 0);
+        assert_eq!(sync2.rules_synced, 0);
+        assert_eq!(sync2.rule_sets_synced, 0);
+        assert!(!sync2.dns_synced);
+        let model_after_v2 = service.model();
+        assert_eq!(
+            model_after_v2
+                .routing
+                .rule_groups
+                .iter()
+                .filter(|g| g.id == route_group_id)
+                .count(),
+            1
+        );
+        let rule_ids_v2: Vec<String> = model_after_v2
+            .routing
+            .rule_groups
+            .iter()
+            .find(|g| g.id == route_group_id)
+            .unwrap()
+            .rules
+            .iter()
+            .map(|r| r.id.clone())
+            .collect();
+        assert_eq!(rule_ids_v2, rule_ids_v1);
+
+        // Register and delete the sing-box subscription to verify rule group, empty groups,
+        // and DNS detour cleanup.
+        let mut sb_sub = Subscription::new("机场A", "https://sb.example/sub");
+        sb_sub.id = sb_sub_id.to_string();
+        service.update_subscription_settings(sb_sub).unwrap();
+        service.delete_subscription(sb_sub_id).unwrap();
+        let model_after_delete = service.model();
+        assert!(
+            model_after_delete
+                .nodes_of_subscription(sb_sub_id)
+                .is_empty()
+        );
+        assert!(
+            model_after_delete
+                .routing
+                .rule_groups
+                .iter()
+                .all(|g| g.id != route_group_id)
+        );
+        assert!(
+            model_after_delete
+                .groups
+                .iter()
+                .all(|g| g.name != "SB-Select" && g.name != "SB-Auto")
+        );
+        let remote_dns_after_delete = model_after_delete
+            .dns
+            .servers
+            .iter()
+            .find(|s| s.tag == "remote")
+            .unwrap();
+        assert_eq!(remote_dns_after_delete.detour.as_deref(), Some("proxy"));
+
         // Empty feed must never delete existing subscription nodes.
         let empty = parse_subscription("");
         let third = service.merge_parsed(&active_id, &empty, true).unwrap();
@@ -7820,6 +8672,328 @@ mod tests {
         );
         assert_eq!(service.model().nodes_of_subscription(&active_id).len(), 2);
         assert!(service.model().node(&manual_id).is_some());
+    }
+
+    #[test]
+    fn singbox_subscription_sync_lifecycle_and_compile_invariants() {
+        use crate::adapters::{CompileContext, CoreAdapter, SingBoxAdapter};
+
+        let (service, _dir) = service();
+        // Add a baseline manual node so proxy mode remains compilable after deleting subscriptions.
+        service
+            .add_manual_node(NodeDraft {
+                name: "Base".into(),
+                protocol: Protocol::Vless,
+                server: "base.example.com".into(),
+                port: 443,
+                uuid: "22222222-2222-3333-4444-555555555555".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        service.select_proxy_mode().unwrap();
+
+        // Seed user local DNS hosts, fake-ip filter, and a case-variant existing rule_set.
+        service
+            .commit_model_change(|model| {
+                model
+                    .dns
+                    .hosts
+                    .insert("nas.local.example".into(), vec!["192.0.2.20".into()]);
+                model.dns.fake_ip_filter.push("*.lan.example".into());
+                model.routing.rule_sets.push(crate::model::RuleSet {
+                    tag: "SB-Ads".into(),
+                    url: "https://example.com/local-ads.srs".into(),
+                    format: crate::model::RuleSetFormat::Binary,
+                    download_detour: true,
+                    update_interval_hours: 24,
+                });
+                Ok(true)
+            })
+            .unwrap();
+
+        let mut sub_a = Subscription::new("SubA", "https://sub-a.example/feed");
+        sub_a.etag = Some("W/\"a1\"".into());
+        sub_a.last_modified = Some("Mon, 01 Jan 2026 00:00:00 GMT".into());
+        let sub_a_id = sub_a.id.clone();
+        service.update_subscription_settings(sub_a).unwrap();
+
+        let mut sub_b = Subscription::new("SubB", "https://sub-b.example/feed");
+        sub_b.etag = Some("W/\"b1\"".into());
+        let sub_b_id = sub_b.id.clone();
+        service.update_subscription_settings(sub_b).unwrap();
+
+        // Enabling import options clears HTTP validators and enforces single DNS owner.
+        service
+            .set_subscription_import_options(&sub_a_id, true, true)
+            .unwrap();
+        let snap_a = service
+            .snapshot()
+            .subscriptions
+            .into_iter()
+            .find(|s| s.id == sub_a_id)
+            .unwrap();
+        assert!(snap_a.import_routing && snap_a.import_dns);
+        assert!(snap_a.etag.is_none() && snap_a.last_modified.is_none());
+
+        service
+            .set_subscription_import_options(&sub_b_id, false, true)
+            .unwrap();
+        let subs_after_b = service.snapshot().subscriptions;
+        assert!(
+            !subs_after_b
+                .iter()
+                .find(|s| s.id == sub_a_id)
+                .unwrap()
+                .import_dns
+        );
+        assert!(
+            subs_after_b
+                .iter()
+                .find(|s| s.id == sub_b_id)
+                .unwrap()
+                .etag
+                .is_none()
+        );
+        // Re-assign DNS ownership back to sub_a.
+        service
+            .set_subscription_import_options(&sub_a_id, true, true)
+            .unwrap();
+
+        // Import DNS-only (import_routing = false) with custom rule_set in dns.rules:
+        // must strip undefined custom rule_set from DNS and still compile cleanly.
+        let dns_with_custom_set = r#"
+        {
+          "dns": {
+            "servers": [
+              {"type": "local", "tag": "local"},
+              {"type": "https", "tag": "remote", "server": "1.1.1.1", "detour": "SubSelect"},
+              {"type": "udp", "tag": "cn", "server": "223.5.5.5", "detour": "direct"}
+            ],
+            "rules": [
+              {"rule_set": ["only-in-route", "geosite-cn"], "action": "route", "server": "cn"}
+            ],
+            "final": "remote"
+          },
+          "outbounds": [
+            {"type": "vless", "tag": "HK", "server": "hk-a.example.com", "server_port": 443, "uuid": "11111111-2222-3333-4444-555555555555", "tls": {"enabled": true, "server_name": "hk-a.example.com"}},
+            {"type": "hysteria2", "tag": "JP", "server": "jp-a.example.com", "server_port": 443, "password": "pw", "tls": {"enabled": true, "server_name": "jp-a.example.com"}},
+            {"type": "selector", "tag": "SubSelect", "outbounds": ["HK", "JP"], "default": "JP"},
+            {"type": "urltest", "tag": "代理", "outbounds": ["HK", "JP"]},
+            {"type": "direct", "tag": "direct"}
+          ],
+          "route": {
+            "rule_set": [
+              {"type": "remote", "tag": "only-in-route", "format": "binary", "url": "https://example.com/only.srs"},
+              {"type": "remote", "tag": "sb-ads", "format": "binary", "url": "https://example.com/ads.srs"}
+            ],
+            "rules": [
+              {"rule_set": ["sb-ads"], "action": "reject"},
+              {"domain_suffix": ["corp.example"], "outbound": "SubSelect"}
+            ],
+            "final": "SubSelect"
+          }
+        }
+        "#;
+
+        let dns_only_sync = service
+            .import_subscription_payload(&sub_a_id, "SubA", dns_with_custom_set, true, false, true)
+            .unwrap();
+        assert!(dns_only_sync.dns_synced);
+        assert_eq!(dns_only_sync.rules_synced, 0);
+        let model_dns_only = service.model();
+        // Built-in "proxy" group must not be overwritten by subscription group named "代理".
+        let builtin_proxy = model_dns_only.group("proxy").unwrap();
+        assert_eq!(builtin_proxy.kind, crate::model::GroupKind::Selector);
+        // Local user hosts and fake-ip filter must be preserved.
+        assert!(model_dns_only.dns.hosts.contains_key("nas.local.example"));
+        assert!(
+            model_dns_only
+                .dns
+                .fake_ip_filter
+                .contains(&"*.lan.example".to_string())
+        );
+        // Undefined custom rule_set stripped from DNS server domains when import_routing=false.
+        let cn_server = model_dns_only
+            .dns
+            .servers
+            .iter()
+            .find(|s| s.tag == "cn")
+            .unwrap();
+        assert_eq!(cn_server.domains, vec!["geosite:cn"]);
+        // Compiled sing-box JSON must have no dangling rule_set or detour references.
+        let settings = service.settings();
+        let ctx = CompileContext::new(
+            &settings,
+            service.paths().data_dir.clone(),
+            service.paths().runtime_dir.clone(),
+        );
+        let compiled_dns_only = SingBoxAdapter
+            .compile(&model_dns_only, &settings, &ctx)
+            .unwrap();
+        assert!(
+            compiled_dns_only.json["dns"]["rules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|r| !r.to_string().contains("only-in-route"))
+        );
+
+        // Now import with import_routing=true: case-variant "sb-ads" maps to existing "SB-Ads".
+        let full_sync = service
+            .import_subscription_payload(&sub_a_id, "SubA", dns_with_custom_set, true, true, true)
+            .unwrap();
+        assert_eq!(full_sync.rules_synced, 2);
+        let route_gid = subscription_route_group_id(&sub_a_id);
+        let model_full = service.model();
+        let route_group = model_full
+            .routing
+            .rule_groups
+            .iter()
+            .find(|g| g.id == route_gid)
+            .unwrap();
+        assert!(
+            route_group
+                .rules
+                .iter()
+                .any(|r| r.matchers.rule_sets == vec!["SB-Ads"])
+        );
+        // Subscription metadata updated by import_subscription_payload.
+        let sub_a_meta = service
+            .snapshot()
+            .subscriptions
+            .into_iter()
+            .find(|s| s.id == sub_a_id)
+            .unwrap();
+        assert_eq!(
+            sub_a_meta.last_format,
+            Some(crate::subscription::SourceFormat::SingBoxJson)
+        );
+        assert!(sub_a_meta.has_routing && sub_a_meta.has_dns);
+        assert_eq!(sub_a_meta.node_count, 2);
+
+        // Customizing a selector group's interval_secs must survive re-sync when JSON omits interval.
+        let sub_select_id = model_full
+            .groups
+            .iter()
+            .find(|g| g.name == "SubSelect")
+            .unwrap()
+            .id
+            .clone();
+        service
+            .commit_model_change(|model| {
+                model.group_mut(&sub_select_id).unwrap().interval_secs = 600;
+                Ok(true)
+            })
+            .unwrap();
+        // Identical re-import must be a no-op (no dirty mark, no overwritten interval).
+        service.inner.reload.lock().dirty = false;
+        let noop = service
+            .import_subscription_payload(&sub_a_id, "SubA", dns_with_custom_set, true, true, true)
+            .unwrap();
+        assert_eq!(noop.added, 0);
+        assert_eq!(noop.removed, 0);
+        assert_eq!(noop.groups_synced, 0);
+        assert_eq!(noop.rules_synced, 0);
+        assert_eq!(noop.rule_sets_synced, 0);
+        assert!(!noop.dns_synced);
+        assert!(!service.snapshot().config_dirty);
+        assert_eq!(
+            service.model().group(&sub_select_id).unwrap().interval_secs,
+            600
+        );
+
+        // Updating feed to remove JP from SubSelect (keeping JP in subscription) and empty route rules:
+        // must prune JP from SubSelect and delete the now-empty sub-route rule group.
+        let updated_feed = r#"
+        {
+          "outbounds": [
+            {"type": "vless", "tag": "HK", "server": "hk-a.example.com", "server_port": 443, "uuid": "11111111-2222-3333-4444-555555555555", "tls": {"enabled": true, "server_name": "hk-a.example.com"}},
+            {"type": "hysteria2", "tag": "JP", "server": "jp-a.example.com", "server_port": 443, "password": "pw", "tls": {"enabled": true, "server_name": "jp-a.example.com"}},
+            {"type": "selector", "tag": "SubSelect", "outbounds": ["HK"]},
+            {"type": "direct", "tag": "direct"}
+          ],
+          "route": {"rules": []}
+        }
+        "#;
+        let prune_sync = service
+            .import_subscription_payload(&sub_a_id, "SubA", updated_feed, true, true, true)
+            .unwrap();
+        assert_eq!(prune_sync.groups_synced, 1);
+        let model_pruned = service.model();
+        assert_eq!(model_pruned.group(&sub_select_id).unwrap().members.len(), 1);
+        assert!(
+            model_pruned
+                .routing
+                .rule_groups
+                .iter()
+                .all(|g| g.id != route_gid)
+        );
+
+        // Re-import full feed, then test disabling import_routing removes sub-route immediately,
+        // and changing URL clears last_format/has_routing/has_dns.
+        service
+            .import_subscription_payload(&sub_a_id, "SubA", dns_with_custom_set, true, true, true)
+            .unwrap();
+        assert!(
+            service
+                .model()
+                .routing
+                .rule_groups
+                .iter()
+                .any(|g| g.id == route_gid)
+        );
+        service
+            .set_subscription_import_options(&sub_a_id, false, true)
+            .unwrap();
+        assert!(
+            service
+                .model()
+                .routing
+                .rule_groups
+                .iter()
+                .all(|g| g.id != route_gid)
+        );
+        service
+            .edit_subscription_with_interval(
+                &sub_a_id,
+                "SubA",
+                "https://sub-a-new.example/feed",
+                None,
+            )
+            .unwrap();
+        let reset_meta = service
+            .snapshot()
+            .subscriptions
+            .into_iter()
+            .find(|s| s.id == sub_a_id)
+            .unwrap();
+        assert_eq!(reset_meta.last_format, None);
+        assert!(!reset_meta.has_routing && !reset_meta.has_dns);
+
+        // Delete sub_a and verify sing-box compiles cleanly with no dangling DNS detour.
+        service.delete_subscription(&sub_a_id).unwrap();
+        let model_deleted = service.model();
+        let compiled_after_delete = SingBoxAdapter
+            .compile(&model_deleted, &settings, &ctx)
+            .unwrap();
+        let compiled_tags: std::collections::BTreeSet<&str> =
+            compiled_after_delete.json["outbounds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|o| o["tag"].as_str())
+                .collect();
+        for server in compiled_after_delete.json["dns"]["servers"]
+            .as_array()
+            .unwrap()
+        {
+            if let Some(detour) = server.get("detour").and_then(|v| v.as_str()) {
+                assert!(
+                    compiled_tags.contains(detour),
+                    "dangling DNS detour after deletion: {detour}"
+                );
+            }
+        }
     }
 
     #[cfg(unix)]

@@ -38,12 +38,20 @@ impl SourceFormat {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ParsedGroup {
     pub name: String,
     pub kind: GroupKind,
-    /// Member names as written in the subscription.
+    /// Member names as written in the subscription (flattened for nested groups).
     pub members: Vec<String>,
+    /// Optional default/selected member node name.
+    pub default_member: Option<String>,
+    /// Optional URLTest probe URL.
+    pub url: Option<String>,
+    /// Optional URLTest probe interval in seconds.
+    pub interval_secs: Option<u64>,
+    /// Optional URLTest tolerance in milliseconds.
+    pub tolerance_ms: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -51,12 +59,28 @@ pub struct ParsedSubscription {
     pub format: SourceFormat,
     pub nodes: Vec<Node>,
     pub groups: Vec<ParsedGroup>,
+    /// Parsed routing rules, rule sets, final action and domain strategy (when present).
+    pub routing: Option<crate::config_import::ParsedRouting>,
+    /// Parsed DNS configuration (when present).
+    pub dns: Option<crate::model::DnsConfig>,
+    /// Name of the default outbound group (e.g. from `route.final` or primary selector).
+    pub default_group: Option<String>,
+    /// Maps temporary group IDs referenced inside `routing` / `dns` back to group names.
+    pub group_names_by_id: BTreeMap<String, String>,
     pub warnings: Vec<String>,
 }
 
 impl ParsedSubscription {
     pub fn is_empty(&self) -> bool {
         self.nodes.is_empty()
+    }
+
+    pub fn has_routing(&self) -> bool {
+        self.routing.as_ref().is_some_and(|r| !r.is_empty())
+    }
+
+    pub fn has_dns(&self) -> bool {
+        self.dns.is_some()
     }
 }
 
@@ -89,9 +113,20 @@ pub fn parse_subscription(content: &str) -> ParsedSubscription {
     }
 
     let lower = content.to_ascii_lowercase();
-    if content.starts_with('{') || content.starts_with('[') {
-        if let Ok(value) = serde_json::from_str::<serde_json::Value>(content) {
-            let mut parsed = if value.get("outbounds").is_some() || value.get("endpoints").is_some()
+    if content.starts_with('{')
+        || content.starts_with('[')
+        || content.starts_with("//")
+        || content.starts_with("/*")
+    {
+        let stripped = crate::config_import::strip_json_comments(content);
+        let json_candidate = stripped.trim();
+        if (json_candidate.starts_with('{') || json_candidate.starts_with('['))
+            && let Ok(value) = serde_json::from_str::<serde_json::Value>(json_candidate)
+        {
+            let mut parsed = if value.get("outbounds").is_some()
+                || value.get("endpoints").is_some()
+                || value.get("route").is_some()
+                || value.get("dns").is_some()
             {
                 parse_singbox_json(&value)
             } else if value.get("servers").is_some() {
@@ -103,9 +138,9 @@ pub fn parse_subscription(content: &str) -> ParsedSubscription {
                     ..Default::default()
                 }
             };
-            if lower.contains("\"proxies\"") {
+            if value.get("proxies").is_some() {
                 // Clash's JSON-ish superset: its YAML parser handles JSON too.
-                let mut yaml_parsed = parse_clash_yaml(content);
+                let mut yaml_parsed = parse_clash_yaml(json_candidate);
                 if !yaml_parsed.nodes.is_empty() {
                     yaml_parsed.warnings.extend(parsed.warnings);
                     parsed = yaml_parsed;
@@ -200,10 +235,22 @@ pub fn parse_clash_yaml(content: &str) -> ParsedSubscription {
                 }
             }
             if !name.is_empty() && !members.is_empty() {
+                let url = yaml_str(group, "url").filter(|s| !s.trim().is_empty());
+                let interval_secs = yaml_str(group, "interval")
+                    .and_then(|s| crate::config_import::parse_duration_secs(&s))
+                    .map(|secs| secs.max(30));
+                let tolerance_ms = group
+                    .get("tolerance")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v.min(u32::MAX as u64) as u32);
                 parsed.groups.push(ParsedGroup {
                     name,
                     kind,
                     members,
+                    default_member: None,
+                    url,
+                    interval_secs,
+                    tolerance_ms,
                 });
             }
         }
@@ -576,6 +623,13 @@ pub(crate) fn parse_singbox_outbound(
     let mut node = Node::new(name, protocol, host, port);
     node.credentials.anytls = anytls;
     node.source = crate::model::NodeSource::Subscription;
+    if outbound
+        .get("network")
+        .and_then(|v| v.as_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("tcp"))
+    {
+        node.udp = false;
+    }
     let string = |key: &str| {
         outbound
             .get(key)
@@ -644,25 +698,36 @@ pub(crate) fn parse_singbox_outbound(
                     .collect()
             })
             .unwrap_or_default();
-        if let Some(utls) = tls.get("utls") {
+        if let Some(utls) = tls.get("utls")
+            && utls
+                .get("enabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true)
+        {
             node.tls.fingerprint = utls
                 .get("fingerprint")
                 .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
                 .map(str::to_string);
         }
-        if let Some(reality) = tls.get("reality") {
-            node.tls.reality =
-                reality
-                    .get("public_key")
-                    .and_then(|v| v.as_str())
-                    .map(|public_key| RealityOptions {
-                        public_key: public_key.to_string(),
-                        short_id: reality
-                            .get("short_id")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or_default()
-                            .to_string(),
-                    });
+        if let Some(reality) = tls.get("reality")
+            && reality
+                .get("enabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true)
+        {
+            node.tls.reality = reality
+                .get("public_key")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(|public_key| RealityOptions {
+                    public_key: public_key.to_string(),
+                    short_id: reality
+                        .get("short_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string(),
+                });
         }
     }
     if let Some(transport) = outbound.get("transport") {
@@ -673,10 +738,17 @@ pub(crate) fn parse_singbox_outbound(
         node.transport = match transport_type {
             "ws" => {
                 let mut headers = BTreeMap::new();
+                let mut host = None;
                 if let Some(map) = transport.get("headers").and_then(|v| v.as_object()) {
                     for (k, v) in map {
                         if let Some(v) = v.as_str() {
-                            headers.insert(k.clone(), v.to_string());
+                            if k.eq_ignore_ascii_case("host") {
+                                if !v.trim().is_empty() {
+                                    host = Some(v.to_string());
+                                }
+                            } else {
+                                headers.insert(k.clone(), v.to_string());
+                            }
                         }
                     }
                 }
@@ -686,7 +758,7 @@ pub(crate) fn parse_singbox_outbound(
                         .and_then(|v| v.as_str())
                         .unwrap_or("/")
                         .into(),
-                    host: headers.get("Host").cloned(),
+                    host,
                     headers,
                 }
             }
@@ -719,7 +791,20 @@ pub(crate) fn parse_singbox_outbound(
                     .into(),
                 host: transport
                     .get("host")
-                    .and_then(|v| v.as_str())
+                    .and_then(|v| {
+                        v.as_str()
+                            .or_else(|| v.as_array().and_then(|a| a.first()?.as_str()))
+                    })
+                    .or_else(|| {
+                        transport
+                            .get("headers")
+                            .and_then(|h| h.as_object())
+                            .and_then(|m| {
+                                m.iter()
+                                    .find(|(k, _)| k.eq_ignore_ascii_case("host"))
+                                    .and_then(|(_, v)| v.as_str())
+                            })
+                    })
                     .map(str::to_string),
             },
             "quic" => Transport::Quic,
@@ -734,25 +819,102 @@ pub fn parse_singbox_json(value: &serde_json::Value) -> ParsedSubscription {
         format: SourceFormat::SingBoxJson,
         ..Default::default()
     };
-    let outbounds: Vec<_> = ["outbounds", "endpoints"]
-        .into_iter()
-        .filter_map(|key| value.get(key).and_then(|v| v.as_array()))
-        .flatten()
-        .collect();
-    if outbounds.is_empty() {
+    let has_outbounds = ["outbounds", "endpoints"].into_iter().any(|key| {
+        value
+            .get(key)
+            .and_then(|v| v.as_array())
+            .is_some_and(|a| !a.is_empty())
+    });
+    let has_route_or_dns = value.get("route").is_some() || value.get("dns").is_some();
+    if !has_outbounds && !has_route_or_dns {
         parsed
             .warnings
             .push("sing-box JSON 缺少 outbounds 数组".into());
         return parsed;
-    };
-    for outbound in outbounds {
-        match parse_singbox_outbound(outbound) {
-            Some(Ok(node)) => parsed.nodes.push(node),
-            Some(Err(reason)) => parsed.warnings.push(reason),
-            None => {}
+    }
+
+    match crate::config_import::singbox::parse(value) {
+        Ok(config) => {
+            parsed.warnings = config.warnings;
+            let raw_groups_by_tag: BTreeMap<&str, &serde_json::Value> = ["outbounds", "endpoints"]
+                .into_iter()
+                .filter_map(|key| value.get(key).and_then(|v| v.as_array()))
+                .flatten()
+                .filter(|item| {
+                    matches!(
+                        item.get("type").and_then(|v| v.as_str()),
+                        Some("selector" | "urltest")
+                    )
+                })
+                .filter_map(|item| {
+                    item.get("tag")
+                        .and_then(|v| v.as_str())
+                        .map(|tag| (tag, item))
+                })
+                .collect();
+            if let Some(mut profile) = config.profiles.into_iter().next() {
+                let mut node_name_by_id: BTreeMap<String, String> = BTreeMap::new();
+                for node in &mut profile.nodes {
+                    node.source = crate::model::NodeSource::Subscription;
+                    node_name_by_id.insert(node.id.clone(), node.name.clone());
+                }
+                parsed.nodes = profile.nodes;
+
+                for group in profile.groups {
+                    parsed
+                        .group_names_by_id
+                        .insert(group.id.clone(), group.name.clone());
+                    let members: Vec<String> = group
+                        .members
+                        .iter()
+                        .filter_map(|id| node_name_by_id.get(id).cloned())
+                        .collect();
+                    if members.is_empty() {
+                        continue;
+                    }
+                    let default_member = group
+                        .selected
+                        .as_deref()
+                        .and_then(|id| node_name_by_id.get(id).cloned());
+                    let raw_group = raw_groups_by_tag.get(group.name.as_str()).copied();
+                    let has_interval = raw_group
+                        .and_then(|g| g.get("interval"))
+                        .and_then(|v| v.as_str())
+                        .and_then(crate::config_import::parse_duration_secs)
+                        .is_some();
+                    let has_tolerance = raw_group
+                        .and_then(|g| g.get("tolerance"))
+                        .and_then(|v| v.as_u64())
+                        .is_some();
+                    parsed.groups.push(ParsedGroup {
+                        name: group.name,
+                        kind: group.kind,
+                        members,
+                        default_member,
+                        url: group.url,
+                        interval_secs: has_interval.then_some(group.interval_secs),
+                        tolerance_ms: has_tolerance.then_some(group.tolerance_ms),
+                    });
+                }
+
+                parsed.default_group = profile
+                    .default_group
+                    .as_deref()
+                    .and_then(|id| parsed.group_names_by_id.get(id).cloned());
+                parsed.routing = profile.routing;
+                parsed.dns = profile.dns;
+            }
+        }
+        Err(err) => {
+            parsed.warnings.push(err.to_string());
         }
     }
-    if parsed.nodes.is_empty() {
+
+    if !has_outbounds {
+        parsed
+            .warnings
+            .push("sing-box JSON 缺少 outbounds 数组".into());
+    } else if parsed.nodes.is_empty() {
         parsed
             .warnings
             .push("sing-box JSON 中没有可导入的节点".into());
@@ -947,6 +1109,199 @@ proxy-groups:
         let parsed = parse_subscription(json);
         assert_eq!(parsed.format, SourceFormat::SingBoxJson);
         assert_eq!(parsed.nodes.len(), 1);
+        assert_eq!(parsed.groups.len(), 1);
+        assert_eq!(parsed.groups[0].name, "s");
+        assert_eq!(parsed.groups[0].members, vec!["v"]);
+    }
+
+    #[test]
+    fn singbox_json_subscription_parses_groups_routing_dns_and_comments() {
+        let json = r#"
+        // sing-box 1.12+ full subscription feed
+        {
+          "dns": {
+            "servers": [
+              {"type": "local", "tag": "local"},
+              {"type": "https", "tag": "cf", "server": "1.1.1.1", "detour": "Proxy"},
+              {"type": "udp", "tag": "cn", "server": "223.5.5.5", "detour": "direct"},
+              {"type": "fakeip", "tag": "fakeip", "inet4_range": "198.18.0.0/15"},
+              {"type": "hosts", "tag": "hosts", "predefined": {"app.example": ["192.0.2.10"]}}
+            ],
+            "rules": [
+              {"rule_set": ["geosite-cn"], "action": "route", "server": "cn"}
+            ],
+            "final": "cf"
+          },
+          "outbounds": [
+            {
+              "type": "vless",
+              "tag": "HK-01",
+              "server": "hk.example.com",
+              "server_port": 443,
+              "uuid": "11111111-2222-3333-4444-555555555555",
+              "network": "tcp",
+              "tls": {
+                "enabled": true,
+                "server_name": "hk.example.com",
+                "utls": {"enabled": true, "fingerprint": "chrome"},
+                "reality": {"enabled": false, "public_key": "ignored"}
+              },
+              "transport": {
+                "type": "ws",
+                "path": "/ws",
+                "headers": {"host": "cdn.example.com", "X-Custom": "v1"}
+              }
+            },
+            {
+              "type": "hysteria2",
+              "tag": "US-01",
+              "server": "us.example.com",
+              "server_port": 443,
+              "password": "secret",
+              "tls": {"enabled": true, "server_name": "us.example.com"}
+            },
+            {
+              "type": "urltest",
+              "tag": "Auto",
+              "outbounds": ["HK-01", "US-01"],
+              "url": "https://www.gstatic.com/generate_204",
+              "interval": "5m",
+              "tolerance": 80
+            },
+            {
+              "type": "selector",
+              "tag": "Proxy",
+              "outbounds": ["Auto", "HK-01", "US-01"],
+              "default": "US-01"
+            },
+            {"type": "direct", "tag": "direct"}
+          ],
+          "route": {
+            "rule_set": [
+              {
+                "type": "remote",
+                "tag": "custom-ads",
+                "format": "binary",
+                "url": "https://example.com/ads.srs",
+                "download_detour": "Proxy",
+                "update_interval": "12h"
+              }
+            ],
+            "rules": [
+              {"action": "sniff"},
+              {"action": "route-options"},
+              {"ip_is_private": true, "outbound": "direct"},
+              {"rule_set": ["custom-ads"], "action": "reject"},
+              {"domain_suffix": ["work.example"], "outbound": "Auto"}
+            ],
+            "final": "Proxy"
+          }
+        }
+        "#;
+        let parsed = parse_subscription(json);
+        assert_eq!(parsed.format, SourceFormat::SingBoxJson);
+        assert_eq!(parsed.nodes.len(), 2);
+        assert!(!parsed.nodes[0].udp);
+        assert!(parsed.nodes[0].tls.reality.is_none());
+        assert_eq!(parsed.nodes[0].tls.fingerprint.as_deref(), Some("chrome"));
+        assert!(matches!(
+            &parsed.nodes[0].transport,
+            Transport::WebSocket { host: Some(h), headers, .. }
+                if h == "cdn.example.com"
+                    && headers.get("X-Custom").map(String::as_str) == Some("v1")
+                    && !headers.keys().any(|k| k.eq_ignore_ascii_case("host"))
+        ));
+
+        assert_eq!(parsed.groups.len(), 2);
+        let auto = parsed.groups.iter().find(|g| g.name == "Auto").unwrap();
+        assert_eq!(auto.kind, GroupKind::UrlTest);
+        assert_eq!(auto.members, vec!["HK-01", "US-01"]);
+        assert_eq!(auto.interval_secs, Some(300));
+        assert_eq!(auto.tolerance_ms, Some(80));
+        assert_eq!(
+            auto.url.as_deref(),
+            Some("https://www.gstatic.com/generate_204")
+        );
+
+        let proxy = parsed.groups.iter().find(|g| g.name == "Proxy").unwrap();
+        assert_eq!(proxy.kind, GroupKind::Selector);
+        assert_eq!(proxy.default_member.as_deref(), Some("US-01"));
+        assert_eq!(proxy.interval_secs, None);
+        assert_eq!(proxy.tolerance_ms, None);
+        assert_eq!(parsed.default_group.as_deref(), Some("Proxy"));
+
+        assert!(parsed.has_routing());
+        let routing = parsed.routing.as_ref().unwrap();
+        assert_eq!(routing.rule_sets.len(), 1);
+        assert_eq!(routing.rules.len(), 3);
+
+        assert!(parsed.has_dns());
+        let dns = parsed.dns.as_ref().unwrap();
+        assert!(dns.fake_ip);
+        assert_eq!(dns.final_server.as_deref(), Some("cf"));
+        assert!(dns.hosts.contains_key("app.example"));
+    }
+
+    #[test]
+    fn singbox_json_dns_only_and_unsupported_dns_rules_are_handled_safely() {
+        // DNS-only sing-box JSON (with comment mentioning "proxies") still detects as SingBoxJson.
+        let dns_only = r#"
+        // comment mentioning "proxies" must not trigger Clash YAML fallback
+        {
+          "dns": {
+            "servers": [
+              {"type": "local", "tag": "local"},
+              {"type": "https", "tag": "cf", "server": "1.1.1.1"}
+            ],
+            "final": "cf"
+          }
+        }
+        "#;
+        let parsed_dns_only = parse_subscription(dns_only);
+        assert_eq!(parsed_dns_only.format, SourceFormat::SingBoxJson);
+        assert!(parsed_dns_only.has_dns());
+        assert!(parsed_dns_only.nodes.is_empty());
+
+        // Inverted, logical, clash_mode, reject, and undefined/local rule_set DNS rules must be skipped.
+        let feed = r#"
+        {
+          "dns": {
+            "servers": [
+              {"type": "local", "tag": "local"},
+              {"type": "https", "tag": "remote", "server": "1.1.1.1"},
+              {"type": "udp", "tag": "cn", "server": "223.5.5.5", "detour": "direct"}
+            ],
+            "rules": [
+              {"rule_set": ["geosite-cn"], "invert": true, "action": "route", "server": "remote"},
+              {"type": "logical", "mode": "and", "rules": [{"domain_suffix": ["bad.example"]}], "server": "remote"},
+              {"clash_mode": "direct", "domain_suffix": ["mode.example"], "server": "cn"},
+              {"domain_suffix": ["blocked.example"], "action": "reject", "server": "remote"},
+              {"rule_set": ["local-secret"], "action": "route", "server": "cn"},
+              {"rule_set": ["geosite-cn", "valid-remote"], "action": "route", "server": "cn"}
+            ],
+            "final": "remote"
+          },
+          "outbounds": [
+            {"type": "vless", "tag": "N1", "server": "n1.example.com", "server_port": 443, "uuid": "11111111-2222-3333-4444-555555555555"}
+          ],
+          "route": {
+            "rule_set": [
+              {"type": "local", "tag": "local-secret", "format": "binary", "path": "/tmp/secret.srs"},
+              {"type": "remote", "tag": "valid-remote", "format": "binary", "url": "https://example.com/valid.srs"}
+            ]
+          }
+        }
+        "#;
+        let parsed = parse_subscription(feed);
+        let dns = parsed.dns.expect("dns parsed");
+        let remote = dns.servers.iter().find(|s| s.tag == "remote").unwrap();
+        assert!(
+            remote.domains.is_empty(),
+            "inverted/logical/reject rules must not bind to remote"
+        );
+        let cn = dns.servers.iter().find(|s| s.tag == "cn").unwrap();
+        assert_eq!(cn.domains, vec!["geosite:cn", "rule_set:valid-remote"]);
+        assert!(parsed.warnings.iter().any(|w| w.contains("DNS 规则")));
     }
 
     #[test]
