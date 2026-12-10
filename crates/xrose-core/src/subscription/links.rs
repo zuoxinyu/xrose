@@ -9,7 +9,7 @@ use crate::model::{Node, Protocol, RealityOptions, TlsOptions, Transport};
 use crate::util::{decode_base64_any, truthy};
 
 pub fn is_share_link(line: &str) -> bool {
-    const SCHEMES: [&str; 14] = [
+    const SCHEMES: [&str; 17] = [
         "shadowrocket://add/",
         "xrose://vpn/",
         "vmess://",
@@ -17,9 +17,12 @@ pub fn is_share_link(line: &str) -> bool {
         "trojan://",
         "anytls://",
         "ss://",
+        "hysteria://",
         "hysteria2://",
         "hy2://",
         "tuic://",
+        "naive+https://",
+        "naive+quic://",
         "socks://",
         "socks5://",
         "wireguard://",
@@ -86,6 +89,9 @@ pub fn parse_share_link(input: &str) -> Option<Node> {
     if let Some(rest) = line.strip_prefix("ss://") {
         return parse_proxy(Protocol::Shadowsocks, rest);
     }
+    if let Some(rest) = line.strip_prefix("hysteria://") {
+        return parse_hysteria_v1(rest);
+    }
     if let Some(rest) = line
         .strip_prefix("hysteria2://")
         .or_else(|| line.strip_prefix("hy2://"))
@@ -94,6 +100,12 @@ pub fn parse_share_link(input: &str) -> Option<Node> {
     }
     if let Some(rest) = line.strip_prefix("tuic://") {
         return parse_tuic(rest);
+    }
+    if let Some(rest) = line.strip_prefix("naive+https://") {
+        return parse_naive(false, rest);
+    }
+    if let Some(rest) = line.strip_prefix("naive+quic://") {
+        return parse_naive(true, rest);
     }
     if let Some(rest) = line
         .strip_prefix("socks://")
@@ -198,16 +210,27 @@ fn parse_vmess_json(value: Value) -> Option<Node> {
         alpn: split_list(get("alpn")),
         fingerprint: get("fp").filter(|f| !f.is_empty()),
         reality: None,
+        ..Default::default()
     };
     let net = get("net")
         .unwrap_or_else(|| "tcp".into())
         .to_ascii_lowercase();
     node.transport = match net.as_str() {
-        "ws" => Transport::WebSocket {
-            path: path.unwrap_or_else(|| "/".into()),
-            host: host.clone(),
-            headers: BTreeMap::new(),
-        },
+        "ws" => {
+            let (clean_path, max_early_data) =
+                crate::adapters::singbox::extract_ws_early_data(path.as_deref().unwrap_or("/"));
+            Transport::WebSocket {
+                path: if clean_path.is_empty() {
+                    "/".into()
+                } else {
+                    clean_path
+                },
+                host: host.clone(),
+                headers: BTreeMap::new(),
+                max_early_data,
+                early_data_header_name: max_early_data.map(|_| "Sec-WebSocket-Protocol".into()),
+            }
+        }
         "grpc" => Transport::Grpc {
             service_name: path.unwrap_or_default(),
         },
@@ -352,6 +375,7 @@ fn parse_standard_url(scheme: &str, rest: &str) -> Option<Node> {
         alpn: split_list(get("alpn")),
         fingerprint: get("fp").or_else(|| get("fingerprint")),
         reality,
+        ..Default::default()
     };
 
     node.transport = match network
@@ -359,11 +383,28 @@ fn parse_standard_url(scheme: &str, rest: &str) -> Option<Node> {
         .to_ascii_lowercase()
         .as_str()
     {
-        "ws" | "websocket" => Transport::WebSocket {
-            path: path.unwrap_or_else(|| "/".into()),
-            host,
-            headers: BTreeMap::new(),
-        },
+        "ws" | "websocket" => {
+            let (clean_path, extracted_ed) =
+                crate::adapters::singbox::extract_ws_early_data(path.as_deref().unwrap_or("/"));
+            let max_early_data = extracted_ed.or_else(|| {
+                get("ed")
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .filter(|v| *v > 0)
+            });
+            let early_data_header_name =
+                get("edheader").or_else(|| max_early_data.map(|_| "Sec-WebSocket-Protocol".into()));
+            Transport::WebSocket {
+                path: if clean_path.is_empty() {
+                    "/".into()
+                } else {
+                    clean_path
+                },
+                host,
+                headers: BTreeMap::new(),
+                max_early_data,
+                early_data_header_name,
+            }
+        }
         "grpc" => Transport::Grpc {
             service_name: get("serviceName").or(path).unwrap_or_default(),
         },
@@ -471,6 +512,7 @@ fn parse_hysteria2(rest: &str) -> Option<Node> {
         alpn: split_list(params.get("alpn").cloned()),
         fingerprint: None,
         reality: None,
+        ..Default::default()
     };
     Some(node)
 }
@@ -514,6 +556,133 @@ fn parse_tuic(rest: &str) -> Option<Node> {
         alpn: split_list(params.get("alpn").cloned()),
         fingerprint: None,
         reality: None,
+        ..Default::default()
+    };
+    Some(node)
+}
+
+fn parse_hysteria_v1(rest: &str) -> Option<Node> {
+    let url = Url::parse(&format!("hysteria://{rest}")).ok()?;
+    let server = normalize_host(url.host_str()?);
+    let port = url.port().unwrap_or(443);
+    if port == 0 {
+        return None;
+    }
+    let params: BTreeMap<String, String> = url
+        .query_pairs()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    let get = |key: &str| params.get(key).filter(|v| !v.is_empty()).cloned();
+    let mut node = Node::new(
+        fragment_name(&url, &format!("Hysteria {server}")),
+        Protocol::Hysteria,
+        server,
+        port,
+    );
+    let auth = get("auth").or_else(|| match url.password() {
+        Some(pass) if !url.username().is_empty() => Some(format!(
+            "{}:{}",
+            percent_decode(url.username()),
+            percent_decode(pass)
+        )),
+        Some(pass) => Some(percent_decode(pass)),
+        None if !url.username().is_empty() => Some(percent_decode(url.username())),
+        None => None,
+    });
+    node.credentials.password = auth;
+    node.credentials.obfs = get("obfs").filter(|v| v != "none");
+    node.credentials.obfs_password = get("obfsParam")
+        .or_else(|| get("obfs-password"))
+        .or_else(|| get("obfs_password"));
+    if let Some(mport) = get("mport").or_else(|| get("ports")) {
+        node.credentials.server_ports = mport
+            .split(',')
+            .filter_map(crate::model::Credentials::normalize_port_hop)
+            .collect();
+    }
+    node.credentials.hop_interval_secs = get("hop-interval")
+        .or_else(|| get("mportHopInt"))
+        .and_then(|v| v.trim().trim_end_matches('s').parse::<u32>().ok())
+        .filter(|v| *v > 0);
+    node.credentials.up_mbps = get("upmbps")
+        .or_else(|| get("up"))
+        .and_then(|v| parse_bandwidth_mbps(&v));
+    node.credentials.down_mbps = get("downmbps")
+        .or_else(|| get("down"))
+        .and_then(|v| parse_bandwidth_mbps(&v));
+    node.tls = TlsOptions {
+        enabled: true,
+        server_name: get("sni").or_else(|| get("peer")),
+        insecure: get("insecure")
+            .or_else(|| get("allowInsecure"))
+            .is_some_and(|v| truthy(&v)),
+        alpn: split_list(get("alpn")),
+        ..Default::default()
+    };
+    Some(node)
+}
+
+fn parse_naive(quic: bool, rest: &str) -> Option<Node> {
+    let scheme = if quic { "naive+quic" } else { "naive+https" };
+    let url = Url::parse(&format!("{scheme}://{rest}")).ok()?;
+    let server = normalize_host(url.host_str()?);
+    let port = url.port().unwrap_or(443);
+    if port == 0 {
+        return None;
+    }
+    let params: BTreeMap<String, String> = url
+        .query_pairs()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    let get = |key: &str| params.get(key).filter(|v| !v.is_empty()).cloned();
+    let mut node = Node::new(
+        fragment_name(&url, &format!("Naive {server}")),
+        Protocol::Naive,
+        server,
+        port,
+    );
+    if !url.username().is_empty() {
+        node.credentials.username = Some(percent_decode(url.username()));
+    }
+    if let Some(pass) = url.password() {
+        node.credentials.password = Some(percent_decode(pass));
+    }
+    let mut naive = crate::model::NaiveOptions {
+        quic,
+        quic_congestion_control: get("quic-congestion-control")
+            .or_else(|| get("quic_congestion_control")),
+        insecure_concurrency: get("insecure-concurrency")
+            .or_else(|| get("insecure_concurrency"))
+            .and_then(|v| v.parse::<u32>().ok())
+            .filter(|v| *v > 0),
+        ..Default::default()
+    };
+    node.udp_over_tcp = get("udp-over-tcp")
+        .or_else(|| get("udp_over_tcp"))
+        .is_some_and(|v| truthy(&v));
+    if let Some(raw_headers) = get("extra-headers").or_else(|| get("extra_headers")) {
+        for line in raw_headers.lines() {
+            if let Some((k, v)) = line.split_once(':') {
+                let key = k.trim();
+                let val = v.trim();
+                if !key.is_empty() {
+                    naive.extra_headers.insert(key.to_string(), val.to_string());
+                }
+            }
+        }
+    }
+    if naive != Default::default() {
+        node.credentials.naive = Some(naive);
+    }
+    node.tls = TlsOptions {
+        enabled: true,
+        server_name: get("sni").or_else(|| get("peer")),
+        insecure: get("allowInsecure")
+            .or_else(|| get("insecure"))
+            .or_else(|| get("allow_insecure"))
+            .is_some_and(|v| truthy(&v)),
+        alpn: split_list(get("alpn")),
+        ..Default::default()
     };
     Some(node)
 }
@@ -819,5 +988,45 @@ mod tests {
         let tuic = parse_share_link("tuic://11111111-2222-3333-4444-555555555555:pw@example.com:443?congestion_control=bbr#TUIC").unwrap();
         assert_eq!(tuic.protocol, Protocol::Tuic);
         assert_eq!(tuic.credentials.password.as_deref(), Some("pw"));
+    }
+
+    #[test]
+    fn parses_ws_early_data_hysteria_v1_and_naive() {
+        let vless_ed = parse_share_link(
+            "vless://11111111-2222-3333-4444-555555555555@example.com:443?security=tls&type=ws&path=%2Fws%3Fed%3D2048#ED",
+        )
+        .unwrap();
+        assert!(matches!(
+            vless_ed.transport,
+            Transport::WebSocket {
+                ref path,
+                max_early_data: Some(2048),
+                ref early_data_header_name,
+                ..
+            } if path == "/ws" && early_data_header_name.as_deref() == Some("Sec-WebSocket-Protocol")
+        ));
+
+        let hy1 = parse_share_link(
+            "hysteria://example.com:443?protocol=udp&auth=secret1&peer=sni.example.com&insecure=1&upmbps=20&downmbps=100&obfs=xplus&obfsParam=obfssecret#HY1",
+        )
+        .unwrap();
+        assert_eq!(hy1.protocol, Protocol::Hysteria);
+        assert_eq!(hy1.credentials.password.as_deref(), Some("secret1"));
+        assert_eq!(hy1.credentials.obfs.as_deref(), Some("xplus"));
+        assert_eq!(hy1.credentials.obfs_password.as_deref(), Some("obfssecret"));
+        assert_eq!(hy1.credentials.up_mbps, Some(20));
+        assert_eq!(hy1.credentials.down_mbps, Some(100));
+        assert!(hy1.tls.insecure);
+
+        let naive = parse_share_link(
+            "naive+quic://alice:s3cr3t@example.com:443?sni=edge.example.com&allowInsecure=1#NaiveQuic",
+        )
+        .unwrap();
+        assert_eq!(naive.protocol, Protocol::Naive);
+        assert_eq!(naive.credentials.username.as_deref(), Some("alice"));
+        assert_eq!(naive.credentials.password.as_deref(), Some("s3cr3t"));
+        assert_eq!(naive.tls.server_name.as_deref(), Some("edge.example.com"));
+        assert!(naive.tls.insecure);
+        assert!(naive.credentials.naive.as_ref().is_some_and(|n| n.quic));
     }
 }

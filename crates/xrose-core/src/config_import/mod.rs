@@ -1610,4 +1610,115 @@ hosts:
             Some("ipv4_only")
         );
     }
+
+    #[test]
+    fn imports_phase2_shadowtls_fusion_ssh_and_xray_enhancements() {
+        let sb_json = r#"{
+            "outbounds": [
+                {
+                    "type": "shadowtls",
+                    "tag": "stls-helper",
+                    "server": "edge.example.com",
+                    "server_port": 443,
+                    "version": 3,
+                    "password": "stls-secret",
+                    "tls": {
+                        "enabled": true,
+                        "server_name": "edge.example.com",
+                        "ech": {"enabled": true, "config": ["ECH123=="]}
+                    }
+                },
+                {
+                    "type": "shadowsocks",
+                    "tag": "ss-fused",
+                    "method": "2022-blake3-aes-128-gcm",
+                    "password": "ss-secret",
+                    "detour": "stls-helper",
+                    "multiplex": {"enabled": true, "protocol": "h2mux", "padding": true}
+                },
+                {
+                    "type": "ssh",
+                    "tag": "ssh-hop",
+                    "server": "ssh.example.com",
+                    "server_port": 22,
+                    "user": "deploy",
+                    "password": "ssh-pw"
+                }
+            ]
+        }"#;
+        let sb_prepared = prepare(sb_json, Some("p2-sb.json".into())).unwrap();
+        let sb_profile = &sb_prepared.parsed.profiles[0];
+        assert_eq!(sb_profile.nodes.len(), 2);
+        assert!(sb_profile.nodes.iter().all(|n| n.name != "stls-helper"));
+        let fused = sb_profile
+            .nodes
+            .iter()
+            .find(|n| n.name == "ss-fused")
+            .unwrap();
+        assert_eq!(fused.protocol, Protocol::Shadowtls);
+        assert_eq!(fused.server, "edge.example.com");
+        assert_eq!(fused.port, 443);
+        assert_eq!(fused.credentials.password.as_deref(), Some("stls-secret"));
+        let stls = fused.credentials.shadowtls.as_ref().unwrap();
+        assert_eq!(
+            stls.inner_protocol,
+            Some(crate::model::ShadowtlsInnerProtocol::Shadowsocks)
+        );
+        assert_eq!(
+            stls.inner_method.as_deref(),
+            Some("2022-blake3-aes-128-gcm")
+        );
+        assert_eq!(stls.inner_password.as_deref(), Some("ss-secret"));
+        assert_eq!(fused.tls.ech_config.as_deref(), Some("ECH123=="));
+        assert!(fused.multiplex.enabled && fused.multiplex.padding);
+        let ssh = sb_profile
+            .nodes
+            .iter()
+            .find(|n| n.name == "ssh-hop")
+            .unwrap();
+        assert_eq!(ssh.protocol, Protocol::Ssh);
+        assert_eq!(ssh.port, 22);
+        assert_eq!(ssh.credentials.username.as_deref(), Some("deploy"));
+
+        let xray_json = r#"{
+            "outbounds": [
+                {
+                    "protocol": "vless",
+                    "tag": "vless-p2",
+                    "settings": {
+                        "vnext": [{
+                            "address": "vless.example.com",
+                            "port": 443,
+                            "users": [{"id": "11111111-2222-3333-4444-555555555555", "encryption": "none"}]
+                        }]
+                    },
+                    "mux": {"enabled": true, "concurrency": 4},
+                    "streamSettings": {
+                        "network": "ws",
+                        "wsSettings": {"path": "/ws?ed=2048"},
+                        "security": "tls",
+                        "tlsSettings": {
+                            "serverName": "tls.example.com",
+                            "echConfigList": "ECH-XRAY",
+                            "pinnedPeerCertSha256": "deadbeef"
+                        },
+                        "finalmask": {
+                            "tcp": [{"type": "fragment", "settings": {"packets": "tlshello", "length": "100-200", "interval": "10-20"}}],
+                            "udp": [{"type": "noise", "settings": {"reset": 1}}]
+                        }
+                    }
+                }
+            ]
+        }"#;
+        let xray_prepared = prepare(xray_json, Some("p2-xray.json".into())).unwrap();
+        let node = &xray_prepared.parsed.profiles[0].nodes[0];
+        assert!(node.multiplex.enabled && node.multiplex.max_connections == Some(4));
+        assert_eq!(node.tls.ech_config.as_deref(), Some("ECH-XRAY"));
+        assert_eq!(node.tls.cert_sha256, vec!["deadbeef"]);
+        assert!(node.fragment.enabled && node.fragment.udp_noise);
+        assert!(matches!(
+            &node.transport,
+            crate::model::Transport::WebSocket { path, max_early_data: Some(2048), .. } if path == "/ws"
+        ));
+    }
 }

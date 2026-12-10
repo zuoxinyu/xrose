@@ -261,8 +261,17 @@ pub fn parse_clash_yaml(content: &str) -> ParsedSubscription {
 pub(crate) fn parse_clash_proxy(value: &Value) -> std::result::Result<Node, String> {
     let name = yaml_str(value, "name").unwrap_or_else(|| "未命名节点".into());
     let proxy_type = yaml_str(value, "type").unwrap_or_default();
-    let protocol = Protocol::parse(&proxy_type)
-        .ok_or_else(|| format!("节点“{name}”类型 {proxy_type} 不支持"))?;
+    let plugin_name = yaml_str(value, "plugin");
+    let plugin_is_stls = proxy_type.eq_ignore_ascii_case("ss")
+        && plugin_name.as_deref().is_some_and(|p| {
+            p.eq_ignore_ascii_case("shadow-tls") || p.eq_ignore_ascii_case("shadowtls")
+        });
+    let protocol = if plugin_is_stls {
+        Protocol::Shadowtls
+    } else {
+        Protocol::parse(&proxy_type)
+            .ok_or_else(|| format!("节点“{name}”类型 {proxy_type} 不支持"))?
+    };
     let server = yaml_str(value, "server").ok_or_else(|| format!("节点“{name}”缺少 server"))?;
     let port = yaml_u16(value, "port").ok_or_else(|| format!("节点“{name}”缺少 port"))?;
     let mut node = Node::new(name.clone(), protocol, server, port);
@@ -271,19 +280,45 @@ pub(crate) fn parse_clash_proxy(value: &Value) -> std::result::Result<Node, Stri
         node.udp = udp;
     }
 
+    let stls_plugin_opts = plugin_is_stls.then(|| value.get("plugin-opts")).flatten();
     let tls_enabled = yaml_bool(value, "tls").unwrap_or(false)
+        || plugin_is_stls
         || matches!(
             proxy_type.as_str(),
-            "trojan" | "hysteria2" | "tuic" | "anytls"
+            "trojan" | "hysteria" | "hysteria2" | "tuic" | "anytls" | "naive" | "shadowtls"
         );
+    let raw_fp = yaml_str(value, "fingerprint");
+    let cert_sha256 = raw_fp
+        .as_deref()
+        .filter(|s| s.len() >= 32 || s.contains(':'))
+        .map(str::to_string)
+        .or_else(|| yaml_str(value, "cert-sha256"));
+    let utls_fp = yaml_str(value, "client-fingerprint")
+        .or_else(|| raw_fp.filter(|s| s.len() < 32 && !s.contains(':')));
+    let ech_config = value.get("ech-opts").and_then(|ech| {
+        if !yaml_bool(ech, "enable").unwrap_or(true) {
+            return None;
+        }
+        yaml_str(ech, "config").or_else(|| {
+            let lines = yaml_string_list(ech, "config");
+            (!lines.is_empty()).then(|| lines.join("\n"))
+        })
+    });
+    let ca_pem = yaml_str(value, "ca-str")
+        .filter(|s| s.contains("BEGIN CERTIFICATE"))
+        .or_else(|| yaml_str(value, "ca").filter(|s| s.contains("BEGIN CERTIFICATE")));
     node.tls = TlsOptions {
         enabled: tls_enabled,
         server_name: yaml_str(value, "servername")
             .or_else(|| yaml_str(value, "sni"))
-            .or_else(|| yaml_str(value, "server-name")),
+            .or_else(|| yaml_str(value, "server-name"))
+            .or_else(|| stls_plugin_opts.and_then(|o| yaml_str(o, "host"))),
         insecure: yaml_bool(value, "skip-cert-verify").unwrap_or(false),
         alpn: yaml_string_list(value, "alpn"),
-        fingerprint: yaml_str(value, "client-fingerprint"),
+        fingerprint: utls_fp,
+        ech_config,
+        ca_pem,
+        cert_sha256: cert_sha256.into_iter().collect(),
         reality: value.get("reality-opts").and_then(|ro| {
             yaml_str(ro, "public-key").map(|public_key| RealityOptions {
                 public_key,
@@ -293,6 +328,41 @@ pub(crate) fn parse_clash_proxy(value: &Value) -> std::result::Result<Node, Stri
             })
         }),
     };
+
+    if let Some(smux) = value.get("smux")
+        && yaml_bool(smux, "enabled").unwrap_or(false)
+    {
+        let proto = yaml_str(smux, "protocol")
+            .and_then(|s| crate::model::MultiplexProtocol::parse(&s))
+            .unwrap_or_default();
+        let brutal = smux
+            .get("brutal-opts")
+            .filter(|b| yaml_bool(b, "enabled").unwrap_or(false));
+        node.multiplex = crate::model::MultiplexOptions {
+            enabled: true,
+            protocol: proto,
+            max_connections: smux
+                .get("max-connections")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok()),
+            min_streams: smux
+                .get("min-streams")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok()),
+            max_streams: smux
+                .get("max-streams")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok()),
+            padding: yaml_bool(smux, "padding").unwrap_or(false),
+            brutal_up_mbps: brutal
+                .and_then(|b| b.get("up").and_then(Value::as_u64))
+                .and_then(|v| u32::try_from(v).ok()),
+            brutal_down_mbps: brutal
+                .and_then(|b| b.get("down").and_then(Value::as_u64))
+                .and_then(|v| u32::try_from(v).ok()),
+            ..Default::default()
+        };
+    }
 
     match protocol {
         Protocol::Vmess => {
@@ -312,8 +382,59 @@ pub(crate) fn parse_clash_proxy(value: &Value) -> std::result::Result<Node, Stri
         Protocol::Shadowsocks => {
             node.credentials.method = yaml_str(value, "cipher");
             node.credentials.password = yaml_str(value, "password");
-            node.credentials.plugin = yaml_str(value, "plugin");
+            node.credentials.plugin = plugin_name;
             node.udp_over_tcp = yaml_bool(value, "udp-over-tcp").unwrap_or(false);
+        }
+        Protocol::Shadowtls => {
+            if let Some(opts) = stls_plugin_opts {
+                node.credentials.password = yaml_str(opts, "password");
+                node.credentials.shadowtls = Some(crate::model::ShadowtlsOptions {
+                    inner_protocol: Some(crate::model::ShadowtlsInnerProtocol::Shadowsocks),
+                    inner_method: yaml_str(value, "cipher"),
+                    inner_password: yaml_str(value, "password"),
+                    ..Default::default()
+                });
+            } else {
+                node.credentials.password = yaml_str(value, "password");
+                node.credentials.shadowtls = Some(crate::model::ShadowtlsOptions::default());
+            }
+        }
+        Protocol::Hysteria => {
+            node.credentials.password = yaml_str(value, "auth-str")
+                .or_else(|| yaml_str(value, "auth_str"))
+                .or_else(|| yaml_str(value, "auth"));
+            if let Some(obfs) = yaml_str(value, "obfs").filter(|s| !s.is_empty()) {
+                node.credentials.obfs = Some("xplus".into());
+                node.credentials.obfs_password = Some(obfs);
+            }
+            let ports_raw = if let Some(s) = yaml_str(value, "ports") {
+                s.split(',').map(str::to_string).collect::<Vec<_>>()
+            } else {
+                yaml_string_list(value, "ports")
+            };
+            node.credentials.server_ports = ports_raw
+                .iter()
+                .filter_map(|p| crate::model::Credentials::normalize_port_hop(p))
+                .collect();
+            node.credentials.hop_interval_secs = yaml_u16(value, "hop-interval")
+                .map(u32::from)
+                .filter(|v| *v > 0);
+            node.credentials.up_mbps = yaml_str(value, "up")
+                .or_else(|| {
+                    value
+                        .get("up")
+                        .and_then(Value::as_u64)
+                        .map(|n| n.to_string())
+                })
+                .and_then(|s| super::links::parse_bandwidth_mbps(&s));
+            node.credentials.down_mbps = yaml_str(value, "down")
+                .or_else(|| {
+                    value
+                        .get("down")
+                        .and_then(Value::as_u64)
+                        .map(|n| n.to_string())
+                })
+                .and_then(|s| super::links::parse_bandwidth_mbps(&s));
         }
         Protocol::Hysteria2 => {
             node.credentials.password =
@@ -358,6 +479,51 @@ pub(crate) fn parse_clash_proxy(value: &Value) -> std::result::Result<Node, Stri
             node.credentials.password = yaml_str(value, "password");
             node.credentials.congestion_control = yaml_str(value, "congestion-controller");
             node.credentials.udp_relay_mode = yaml_str(value, "udp-relay-mode");
+        }
+        Protocol::Naive => {
+            node.credentials.username = yaml_str(value, "username");
+            node.credentials.password = yaml_str(value, "password");
+            node.credentials.naive = Some(crate::model::NaiveOptions {
+                quic: yaml_bool(value, "quic").unwrap_or(false),
+                ..Default::default()
+            });
+            node.udp_over_tcp = yaml_bool(value, "udp-over-tcp").unwrap_or(false);
+        }
+        Protocol::Ssh => {
+            node.credentials.username =
+                yaml_str(value, "username").or_else(|| yaml_str(value, "user"));
+            node.credentials.password = yaml_str(value, "password");
+            let ssh = crate::model::SshOptions {
+                private_key: yaml_str(value, "private-key"),
+                private_key_passphrase: yaml_str(value, "private-key-passphrase"),
+                host_key: yaml_string_list(value, "host-key"),
+                host_key_algorithms: yaml_string_list(value, "host-key-algorithms"),
+                client_version: yaml_str(value, "client-version"),
+                ..Default::default()
+            };
+            if ssh != Default::default() {
+                node.credentials.ssh = Some(ssh);
+            }
+        }
+        Protocol::Snell => {
+            node.credentials.password =
+                yaml_str(value, "psk").or_else(|| yaml_str(value, "password"));
+            let obfs = value.get("obfs-opts");
+            node.credentials.snell = Some(crate::model::SnellOptions {
+                version: yaml_u16(value, "version").map(|v| v as u8).unwrap_or(4),
+                obfs_mode: obfs.and_then(|o| yaml_str(o, "mode")),
+                obfs_host: obfs.and_then(|o| yaml_str(o, "host")),
+                ..Default::default()
+            });
+        }
+        Protocol::Masque => {
+            node.credentials.masque = Some(crate::model::MasqueOptions {
+                path: yaml_str(value, "path"),
+                version: yaml_u16(value, "version").map(|v| v as u8),
+                disable_version_fallback: yaml_bool(value, "disable-version-fallback")
+                    .unwrap_or(false),
+                ..Default::default()
+            });
         }
         Protocol::Socks => {
             node.credentials.username = yaml_str(value, "username");
@@ -439,9 +605,20 @@ pub(crate) fn parse_clash_proxy(value: &Value) -> std::result::Result<Node, Stri
     let grpc = value.get("grpc-opts");
     node.transport = match network.as_str() {
         "ws" => {
-            let path = ws
+            let raw_path = ws
                 .and_then(|w| yaml_str(w, "path"))
                 .unwrap_or_else(|| "/".into());
+            let (clean_path, extracted_ed) =
+                crate::adapters::singbox::extract_ws_early_data(&raw_path);
+            let max_early_data = ws
+                .and_then(|w| w.get("max-early-data"))
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|v| *v > 0)
+                .or(extracted_ed);
+            let early_data_header_name = ws
+                .and_then(|w| yaml_str(w, "early-data-header-name"))
+                .or_else(|| max_early_data.map(|_| "Sec-WebSocket-Protocol".into()));
             let mut headers = BTreeMap::new();
             let host = ws
                 .and_then(|w| w.get("headers"))
@@ -450,9 +627,15 @@ pub(crate) fn parse_clash_proxy(value: &Value) -> std::result::Result<Node, Stri
                 headers.insert("Host".into(), h.clone());
             }
             Transport::WebSocket {
-                path,
+                path: if clean_path.is_empty() {
+                    "/".into()
+                } else {
+                    clean_path
+                },
                 host,
                 headers,
+                max_early_data,
+                early_data_header_name,
             }
         }
         "grpc" => Transport::Grpc {
@@ -646,7 +829,9 @@ pub(crate) fn parse_singbox_outbound(
     ) {
         return None;
     }
-    let Some(protocol) = Protocol::parse(outbound_type) else {
+    let Some(protocol) = Protocol::parse(outbound_type)
+        .or_else(|| (outbound_type == "masque-client").then_some(Protocol::Masque))
+    else {
         return Some(Err(format!("出站类型 {outbound_type} 不支持")));
     };
     if protocol.is_vpn() {
@@ -767,6 +952,23 @@ pub(crate) fn parse_singbox_outbound(
                 .and_then(|v| u32::try_from(v).ok())
                 .filter(|v| *v > 0);
         }
+        Protocol::Hysteria => {
+            node.credentials.password = string("auth_str").or_else(|| string("auth"));
+            if let Some(obfs) = string("obfs").filter(|s| !s.is_empty()) {
+                node.credentials.obfs = Some("xplus".into());
+                node.credentials.obfs_password = Some(obfs);
+            }
+            node.credentials.up_mbps = outbound
+                .get("up_mbps")
+                .and_then(|v| v.as_u64())
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|v| *v > 0);
+            node.credentials.down_mbps = outbound
+                .get("down_mbps")
+                .and_then(|v| v.as_u64())
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|v| *v > 0);
+        }
         Protocol::Shadowsocks => {
             node.credentials.method = string("method");
             node.credentials.password = string("password");
@@ -780,6 +982,115 @@ pub(crate) fn parse_singbox_outbound(
             node.credentials.congestion_control = string("congestion_control");
             node.credentials.udp_relay_mode = string("udp_relay_mode");
         }
+        Protocol::Shadowtls => {
+            node.credentials.password = string("password");
+            node.credentials.shadowtls = Some(crate::model::ShadowtlsOptions::default());
+        }
+        Protocol::Naive => {
+            node.credentials.username = string("username");
+            node.credentials.password = string("password");
+            let mut extra_headers = BTreeMap::new();
+            if let Some(map) = outbound.get("extra_headers").and_then(|v| v.as_object()) {
+                for (k, v) in map {
+                    if let Some(s) = v.as_str() {
+                        extra_headers.insert(k.clone(), s.to_string());
+                    }
+                }
+            }
+            let naive = crate::model::NaiveOptions {
+                quic: outbound
+                    .get("quic")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                quic_congestion_control: string("quic_congestion_control"),
+                insecure_concurrency: outbound
+                    .get("insecure_concurrency")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|v| u32::try_from(v).ok())
+                    .filter(|v| *v > 0),
+                extra_headers,
+            };
+            if naive != Default::default() {
+                node.credentials.naive = Some(naive);
+            }
+            node.udp_over_tcp = parse_singbox_uot(outbound.get("udp_over_tcp"));
+        }
+        Protocol::Ssh => {
+            node.credentials.username = string("user").or_else(|| string("username"));
+            node.credentials.password = string("password");
+            let list = |key: &str| {
+                outbound
+                    .get(key)
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str().map(str::to_string))
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default()
+            };
+            let ssh = crate::model::SshOptions {
+                private_key: match outbound.get("private_key") {
+                    Some(serde_json::Value::String(s)) => Some(s.clone()),
+                    Some(serde_json::Value::Array(arr)) => {
+                        let lines: Vec<&str> = arr.iter().filter_map(|v| v.as_str()).collect();
+                        (!lines.is_empty()).then(|| lines.join("\n"))
+                    }
+                    _ => None,
+                },
+                private_key_passphrase: string("private_key_passphrase"),
+                host_key: list("host_key"),
+                host_key_algorithms: list("host_key_algorithms"),
+                client_version: string("client_version"),
+            };
+            if ssh != Default::default() {
+                node.credentials.ssh = Some(ssh);
+            }
+        }
+        Protocol::Snell => {
+            node.credentials.password = string("psk").or_else(|| string("password"));
+            let obfs = outbound.get("obfs");
+            node.credentials.snell = Some(crate::model::SnellOptions {
+                version: outbound
+                    .get("version")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|v| u8::try_from(v).ok())
+                    .unwrap_or(4),
+                obfs_mode: obfs
+                    .and_then(|o| o.get("type").or_else(|| o.get("mode")))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                obfs_host: obfs
+                    .and_then(|o| o.get("host"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                ..Default::default()
+            });
+        }
+        Protocol::Masque => {
+            let mut headers = BTreeMap::new();
+            if let Some(map) = outbound.get("headers").and_then(|v| v.as_object()) {
+                for (k, v) in map {
+                    if let Some(s) = v.as_str() {
+                        headers.insert(k.clone(), s.to_string());
+                    }
+                }
+            }
+            let masque = crate::model::MasqueOptions {
+                path: string("path"),
+                version: outbound
+                    .get("version")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|v| u8::try_from(v).ok()),
+                disable_version_fallback: outbound
+                    .get("disable_version_fallback")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                headers,
+                ..Default::default()
+            };
+            node.credentials.masque = Some(masque);
+        }
         Protocol::Socks => {
             node.credentials.username = string("username");
             node.credentials.password = string("password");
@@ -790,6 +1101,9 @@ pub(crate) fn parse_singbox_outbound(
             node.credentials.password = string("password");
         }
         Protocol::Wireguard | Protocol::Openvpn | Protocol::Openconnect | Protocol::Chain => {}
+    }
+    if let Some(mux) = parse_singbox_multiplex(outbound.get("multiplex")) {
+        node.multiplex = mux;
     }
     if let Some(tls) = outbound.get("tls") {
         node.tls.enabled = tls.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
@@ -810,6 +1124,64 @@ pub(crate) fn parse_singbox_outbound(
                     .collect()
             })
             .unwrap_or_default();
+        if let Some(ech) = tls.get("ech")
+            && ech.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true)
+        {
+            node.tls.ech_config = match ech.get("config") {
+                Some(serde_json::Value::String(s)) => {
+                    (!s.trim().is_empty()).then(|| s.trim().to_string())
+                }
+                Some(serde_json::Value::Array(arr)) => {
+                    let lines: Vec<&str> = arr.iter().filter_map(|v| v.as_str()).collect();
+                    (!lines.is_empty()).then(|| lines.join("\n"))
+                }
+                _ => None,
+            };
+        }
+        node.tls.ca_pem = match tls.get("certificate") {
+            Some(serde_json::Value::String(s)) => {
+                (!s.trim().is_empty()).then(|| s.trim().to_string())
+            }
+            Some(serde_json::Value::Array(arr)) => {
+                let lines: Vec<&str> = arr.iter().filter_map(|v| v.as_str()).collect();
+                (!lines.is_empty()).then(|| lines.join("\n"))
+            }
+            _ => None,
+        };
+        node.tls.cert_sha256 = match tls.get("certificate_public_key_sha256") {
+            Some(serde_json::Value::String(s)) if !s.trim().is_empty() => {
+                vec![s.trim().to_string()]
+            }
+            Some(serde_json::Value::Array(arr)) => arr
+                .iter()
+                .filter_map(|v| v.as_str().map(str::trim))
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect(),
+            _ => Vec::new(),
+        };
+        if tls
+            .get("fragment")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+            || tls
+                .get("record_fragment")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        {
+            let record_fragment = tls
+                .get("record_fragment")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            node.fragment = crate::model::FragmentOptions {
+                enabled: tls
+                    .get("fragment")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(record_fragment),
+                record_fragment,
+                ..Default::default()
+            };
+        }
         if let Some(utls) = tls.get("utls")
             && utls
                 .get("enabled")
@@ -865,14 +1237,34 @@ pub(crate) fn parse_singbox_outbound(
                         }
                     }
                 }
-                Transport::WebSocket {
-                    path: transport
+                let (clean_path, extracted_ed) = crate::adapters::singbox::extract_ws_early_data(
+                    transport
                         .get("path")
                         .and_then(|v| v.as_str())
-                        .unwrap_or("/")
-                        .into(),
+                        .unwrap_or("/"),
+                );
+                let max_early_data = transport
+                    .get("max_early_data")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|v| u32::try_from(v).ok())
+                    .filter(|v| *v > 0)
+                    .or(extracted_ed);
+                let early_data_header_name = transport
+                    .get("early_data_header_name")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| max_early_data.map(|_| "Sec-WebSocket-Protocol".into()));
+                Transport::WebSocket {
+                    path: if clean_path.is_empty() {
+                        "/".into()
+                    } else {
+                        clean_path
+                    },
                     host,
                     headers,
+                    max_early_data,
+                    early_data_header_name,
                 }
             }
             "grpc" => Transport::Grpc {
@@ -925,6 +1317,107 @@ pub(crate) fn parse_singbox_outbound(
         };
     }
     Some(Ok(node))
+}
+
+pub(crate) fn parse_fused_singbox_shadowtls(
+    inner: &serde_json::Value,
+    stls: &serde_json::Value,
+) -> Option<std::result::Result<Node, String>> {
+    let inner_type = inner.get("type").and_then(|v| v.as_str())?;
+    let mut node = match parse_singbox_outbound(stls)? {
+        Ok(node) => node,
+        Err(err) => return Some(Err(err)),
+    };
+    if let Some(tag) = inner
+        .get("tag")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        node.name = tag.to_string();
+    }
+    if let Some(mux) = parse_singbox_multiplex(inner.get("multiplex")) {
+        node.multiplex = mux;
+    }
+    let stls_opts = node
+        .credentials
+        .shadowtls
+        .get_or_insert_with(crate::model::ShadowtlsOptions::default);
+    match inner_type {
+        "shadowsocks" => {
+            stls_opts.inner_protocol = Some(crate::model::ShadowtlsInnerProtocol::Shadowsocks);
+            stls_opts.inner_method = inner
+                .get("method")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            stls_opts.inner_password = inner
+                .get("password")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+        }
+        "vmess" => {
+            stls_opts.inner_protocol = Some(crate::model::ShadowtlsInnerProtocol::Vmess);
+            stls_opts.inner_uuid = inner
+                .get("uuid")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            stls_opts.inner_method = inner
+                .get("security")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+        }
+        _ => return None,
+    }
+    Some(Ok(node))
+}
+
+fn parse_singbox_multiplex(
+    value: Option<&serde_json::Value>,
+) -> Option<crate::model::MultiplexOptions> {
+    let mux = value?;
+    if !mux
+        .get("enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let protocol = mux
+        .get("protocol")
+        .and_then(|v| v.as_str())
+        .and_then(crate::model::MultiplexProtocol::parse)
+        .unwrap_or_default();
+    let brutal = mux
+        .get("brutal")
+        .filter(|b| b.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false));
+    Some(crate::model::MultiplexOptions {
+        enabled: true,
+        protocol,
+        max_connections: mux
+            .get("max_connections")
+            .and_then(|v| v.as_u64())
+            .and_then(|v| u32::try_from(v).ok()),
+        min_streams: mux
+            .get("min_streams")
+            .and_then(|v| v.as_u64())
+            .and_then(|v| u32::try_from(v).ok()),
+        max_streams: mux
+            .get("max_streams")
+            .and_then(|v| v.as_u64())
+            .and_then(|v| u32::try_from(v).ok()),
+        padding: mux
+            .get("padding")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        brutal_up_mbps: brutal
+            .and_then(|b| b.get("up_mbps"))
+            .and_then(|v| v.as_u64())
+            .and_then(|v| u32::try_from(v).ok()),
+        brutal_down_mbps: brutal
+            .and_then(|b| b.get("down_mbps"))
+            .and_then(|v| v.as_u64())
+            .and_then(|v| u32::try_from(v).ok()),
+        ..Default::default()
+    })
 }
 
 fn parse_singbox_uot(value: Option<&serde_json::Value>) -> bool {
@@ -1545,5 +2038,147 @@ proxies:
         assert_eq!(sb_parsed.nodes[0].credentials.up_mbps, Some(100));
         assert_eq!(sb_parsed.nodes[0].credentials.down_mbps, Some(300));
         assert!(sb_parsed.nodes[1].udp_over_tcp);
+    }
+
+    #[test]
+    fn phase2_parses_clash_and_singbox_new_protocols_and_features() {
+        let clash = r#"
+proxies:
+  - name: clash-hy1
+    type: hysteria
+    server: hy1.example.com
+    port: 443
+    auth_str: auth-1
+    obfs: xplus-key
+    up: "20 Mbps"
+    down: "100 Mbps"
+    sni: hy1.example.com
+    skip-cert-verify: true
+  - name: clash-snell
+    type: snell
+    server: snell.example.com
+    port: 6160
+    psk: snell-psk
+    version: 4
+    obfs-opts:
+      mode: http
+      host: bing.com
+  - name: clash-ssh
+    type: ssh
+    server: ssh.example.com
+    port: 22
+    username: ops
+    password: secret
+  - name: clash-ss-stls
+    type: ss
+    server: stls.example.com
+    port: 443
+    cipher: aes-128-gcm
+    password: inner-ss-password
+    plugin: shadow-tls
+    plugin-opts:
+      host: stls.example.com
+      password: outer-stls-password
+      version: 3
+  - name: clash-ws-mux
+    type: vless
+    server: ws.example.com
+    port: 443
+    uuid: 11111111-2222-3333-4444-555555555555
+    tls: true
+    client-fingerprint: chrome
+    ech-opts:
+      enable: true
+      config: ECH-CLASH
+    network: ws
+    ws-opts:
+      path: /chat
+      max-early-data: 2048
+      early-data-header-name: Sec-WebSocket-Protocol
+    smux:
+      enabled: true
+      protocol: h2mux
+      max-connections: 4
+      padding: true
+"#;
+        let clash_parsed = parse_subscription(clash);
+        assert_eq!(clash_parsed.nodes.len(), 5);
+        assert_eq!(clash_parsed.nodes[0].protocol, Protocol::Hysteria);
+        assert_eq!(
+            clash_parsed.nodes[0].credentials.password.as_deref(),
+            Some("auth-1")
+        );
+        assert_eq!(clash_parsed.nodes[1].protocol, Protocol::Snell);
+        assert_eq!(clash_parsed.nodes[2].protocol, Protocol::Ssh);
+        assert_eq!(clash_parsed.nodes[2].port, 22);
+        assert_eq!(clash_parsed.nodes[3].protocol, Protocol::Shadowtls);
+        assert_eq!(
+            clash_parsed.nodes[3].credentials.password.as_deref(),
+            Some("outer-stls-password")
+        );
+        assert_eq!(
+            clash_parsed.nodes[3]
+                .credentials
+                .shadowtls
+                .as_ref()
+                .and_then(|s| s.inner_password.as_deref()),
+            Some("inner-ss-password")
+        );
+        let ws_mux = &clash_parsed.nodes[4];
+        assert_eq!(ws_mux.tls.fingerprint.as_deref(), Some("chrome"));
+        assert_eq!(ws_mux.tls.ech_config.as_deref(), Some("ECH-CLASH"));
+        assert!(ws_mux.multiplex.enabled && ws_mux.multiplex.max_connections == Some(4));
+        assert!(matches!(
+            &ws_mux.transport,
+            Transport::WebSocket {
+                max_early_data: Some(2048),
+                ..
+            }
+        ));
+
+        let sb = r#"{
+            "outbounds": [
+                {
+                    "type": "naive",
+                    "tag": "sb-naive",
+                    "server": "naive.example.com",
+                    "server_port": 443,
+                    "username": "alice",
+                    "password": "pw",
+                    "quic": true,
+                    "tls": {
+                        "enabled": true,
+                        "ech": {"enabled": true, "config": ["ECH-SB"]},
+                        "certificate": "-----BEGIN CERTIFICATE-----\nDEMO\n-----END CERTIFICATE-----",
+                        "certificate_public_key_sha256": ["deadbeef"],
+                        "fragment": true
+                    }
+                },
+                {
+                    "type": "masque-client",
+                    "tag": "sb-masque",
+                    "server": "masque.example.com",
+                    "server_port": 443,
+                    "path": "/.well-known/masque/udp/",
+                    "version": 2
+                }
+            ]
+        }"#;
+        let sb_parsed = parse_subscription(sb);
+        assert_eq!(sb_parsed.nodes.len(), 2);
+        assert_eq!(sb_parsed.nodes[0].protocol, Protocol::Naive);
+        assert_eq!(sb_parsed.nodes[0].tls.ech_config.as_deref(), Some("ECH-SB"));
+        assert!(sb_parsed.nodes[0].tls.ca_pem.is_some());
+        assert_eq!(sb_parsed.nodes[0].tls.cert_sha256, vec!["deadbeef"]);
+        assert!(sb_parsed.nodes[0].fragment.enabled);
+        assert_eq!(sb_parsed.nodes[1].protocol, Protocol::Masque);
+        assert_eq!(
+            sb_parsed.nodes[1]
+                .credentials
+                .masque
+                .as_ref()
+                .and_then(|m| m.version),
+            Some(2)
+        );
     }
 }

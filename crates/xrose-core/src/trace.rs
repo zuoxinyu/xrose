@@ -1629,9 +1629,14 @@ fn protocol_uses_lazy_tcp_dial(protocol: Protocol) -> bool {
             | Protocol::Vmess
             | Protocol::Trojan
             | Protocol::Shadowsocks
+            | Protocol::Hysteria
             | Protocol::Hysteria2
             | Protocol::Tuic
             | Protocol::Anytls
+            | Protocol::Shadowtls
+            | Protocol::Naive
+            | Protocol::Snell
+            | Protocol::Masque
             | Protocol::Chain
     )
 }

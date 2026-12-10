@@ -324,6 +324,7 @@ impl CoreAdapter for SingBoxAdapter {
         // --- outbounds ---------------------------------------------------
         let mut outbounds = Vec::new();
         let mut endpoints = Vec::new();
+        let mut bare_shadowtls_ids = std::collections::HashSet::new();
         for node in &model.nodes {
             if !node.enabled || node.is_chain() {
                 continue;
@@ -348,12 +349,47 @@ impl CoreAdapter for SingBoxAdapter {
                 ));
                 continue;
             }
-            match node_outbound(node, &mut warnings) {
-                Ok(value) => {
-                    if node.protocol == Protocol::Wireguard || node.protocol.is_vpn() {
-                        endpoints.push(value);
-                    } else {
-                        outbounds.push(value);
+            if node.protocol == Protocol::Naive
+                && ctx
+                    .core_version
+                    .as_ref()
+                    .is_some_and(|v| v < &semver::Version::new(1, 13, 0))
+            {
+                warnings.push(format!(
+                    "节点“{}”使用 NaiveProxy，需要 sing-box 1.13.0 或更新版本，已跳过，请更新内核",
+                    node.name
+                ));
+                continue;
+            }
+            if node.protocol == Protocol::Masque
+                && ctx
+                    .core_version
+                    .as_ref()
+                    .is_some_and(|v| v < &semver::Version::new(1, 15, 0))
+            {
+                warnings.push(format!(
+                    "节点“{}”使用 MASQUE Client，需要 sing-box 1.15.0 或更新版本，已跳过，请更新内核",
+                    node.name
+                ));
+                continue;
+            }
+            let is_bare_shadowtls = node.protocol == Protocol::Shadowtls
+                && node
+                    .credentials
+                    .shadowtls
+                    .as_ref()
+                    .is_none_or(|s| s.inner_protocol.is_none());
+            match compile_node_entries(node, None, None, &mut warnings) {
+                Ok(entries) => {
+                    for (is_endpoint, value) in entries {
+                        if is_endpoint {
+                            endpoints.push(value);
+                        } else {
+                            outbounds.push(value);
+                        }
+                    }
+                    if is_bare_shadowtls {
+                        bare_shadowtls_ids.insert(node.id.clone());
                     }
                 }
                 Err(err) => warnings.push(format!("节点“{}”编译失败：{err}", node.name)),
@@ -391,17 +427,36 @@ impl CoreAdapter for SingBoxAdapter {
         if model.nodes.iter().any(|n| n.enabled && n.protocol.is_vpn()) {
             warnings.push("OpenVPN / OpenConnect 需要 sing-box 1.14.0 或更新版本".into());
         }
+        if ctx.core_version.is_none()
+            && model
+                .nodes
+                .iter()
+                .any(|n| n.enabled && n.protocol == Protocol::Masque)
+        {
+            warnings.push("MASQUE Client 需要 sing-box 1.15.0 或更新版本".into());
+        }
         // `block` is a legacy special outbound; reject is expressed as a rule action.
         outbounds.push(json!({"type": "direct", "tag": "direct"}));
 
         // Resolve group selections against successfully compiled nodes and chains only.
         let nodes = &effective.nodes;
         for group in &mut effective.groups {
+            for id in &bare_shadowtls_ids {
+                if group.members.contains(id)
+                    && let Some(node) = nodes.iter().find(|n| &n.id == id)
+                {
+                    warnings.push(format!(
+                        "节点“{}”为未配置内层协议的 ShadowTLS 握手跳点，仅可作为代理链前置跳点使用，已从出站组移除",
+                        node.name
+                    ));
+                }
+            }
             group.members.retain(|id| {
-                nodes
-                    .iter()
-                    .find(|n| &n.id == id)
-                    .is_some_and(|n| valid_tags.contains(&n.outbound_tag()))
+                !bare_shadowtls_ids.contains(id)
+                    && nodes
+                        .iter()
+                        .find(|n| &n.id == id)
+                        .is_some_and(|n| valid_tags.contains(&n.outbound_tag()))
             });
             group.repair();
         }
@@ -778,20 +833,19 @@ fn compile_probe_with_inbounds(hops: &[Node], inbounds: Vec<Value>) -> Result<Va
         let mut prev_tag: Option<String> = None;
         let mut final_tag = String::new();
         for (idx, node) in hops.iter().enumerate() {
-            let mut outbound = node_outbound(node, &mut Vec::new())?;
             let tag = if idx == last_idx {
                 node.outbound_tag()
             } else {
                 format!("probe-hop-{idx}")
             };
-            outbound["tag"] = json!(tag);
-            if let Some(detour) = &prev_tag {
-                outbound["detour"] = json!(detour);
-            }
-            if node.protocol == Protocol::Wireguard || node.protocol.is_vpn() {
-                endpoints.push(outbound);
-            } else {
-                outbounds.push(outbound);
+            let entries =
+                compile_node_entries(node, Some(&tag), prev_tag.as_deref(), &mut Vec::new())?;
+            for (is_endpoint, outbound) in entries {
+                if is_endpoint {
+                    endpoints.push(outbound);
+                } else {
+                    outbounds.push(outbound);
+                }
             }
             if idx == last_idx {
                 final_tag = tag.clone();
@@ -995,19 +1049,19 @@ fn compile_singbox_chains(
             let mut compile_err = None;
             let last_idx = trailing_nodes.len() - 1;
             for (idx, hop_node) in trailing_nodes.iter().enumerate() {
-                match node_outbound(hop_node, warnings) {
-                    Ok(mut cloned) => {
-                        let tag = if idx == last_idx {
-                            chain.outbound_tag()
-                        } else {
-                            format!("chain-hop-{}-{}", chain.id, idx + 1)
-                        };
-                        cloned["tag"] = json!(tag);
-                        cloned["detour"] = json!(prev_tag);
-                        if hop_node.protocol == Protocol::Wireguard || hop_node.protocol.is_vpn() {
-                            staged_endpoints.push(cloned);
-                        } else {
-                            staged_outbounds.push(cloned);
+                let tag = if idx == last_idx {
+                    chain.outbound_tag()
+                } else {
+                    format!("chain-hop-{}-{}", chain.id, idx + 1)
+                };
+                match compile_node_entries(hop_node, Some(&tag), Some(&prev_tag), warnings) {
+                    Ok(entries) => {
+                        for (is_endpoint, cloned) in entries {
+                            if is_endpoint {
+                                staged_endpoints.push(cloned);
+                            } else {
+                                staged_outbounds.push(cloned);
+                            }
                         }
                         prev_tag = tag;
                     }
@@ -1048,6 +1102,144 @@ fn compile_singbox_chains(
         }
     }
     filtered_entries
+}
+
+fn compile_node_entries(
+    node: &Node,
+    tag_override: Option<&str>,
+    upstream_detour: Option<&str>,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<(bool, Value)>> {
+    let public_tag = tag_override
+        .map(str::to_owned)
+        .unwrap_or_else(|| node.outbound_tag());
+    if node.protocol == Protocol::Shadowtls {
+        let password = node
+            .credentials
+            .password
+            .as_ref()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| Error::config("ShadowTLS 缺少握手密码"))?;
+        let st = node.credentials.shadowtls.as_ref();
+        let inner_proto = st.and_then(|s| s.inner_protocol);
+        let outer_tag = if inner_proto.is_some() {
+            format!("shadowtls-outer-{public_tag}")
+        } else {
+            public_tag.clone()
+        };
+        let mut tls_val = tls_json(node, warnings).unwrap_or_else(|| json!({"enabled": true}));
+        if tls_val
+            .get("server_name")
+            .and_then(Value::as_str)
+            .is_none_or(|s| s.trim().is_empty())
+        {
+            tls_val["server_name"] = json!(node.server);
+        }
+        let mut outer = json!({
+            "type": "shadowtls",
+            "tag": outer_tag,
+            "server": node.server,
+            "server_port": node.port,
+            "version": 3,
+            "password": password,
+            "tls": tls_val
+        });
+        if let Some(detour) = upstream_detour {
+            outer["detour"] = json!(detour);
+        } else {
+            apply_dialer_fields(&mut outer, node, warnings);
+        }
+        let Some(inner) = inner_proto else {
+            return Ok(vec![(false, outer)]);
+        };
+        let st = st.expect("shadowtls options present");
+        let mut inner_out = match inner {
+            crate::model::ShadowtlsInnerProtocol::Shadowsocks => {
+                let method = st
+                    .inner_method
+                    .as_ref()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| Error::config("ShadowTLS 内层 Shadowsocks 缺少加密方式"))?;
+                let inner_pw = st
+                    .inner_password
+                    .as_ref()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| Error::config("ShadowTLS 内层 Shadowsocks 缺少密码"))?;
+                let mut val = json!({
+                    "type": "shadowsocks",
+                    "tag": public_tag,
+                    "server": node.server,
+                    "server_port": node.port,
+                    "method": method,
+                    "password": inner_pw,
+                    "detour": outer_tag
+                });
+                if node.udp_over_tcp {
+                    val["udp_over_tcp"] = json!({"enabled": true, "version": 2});
+                }
+                val
+            }
+            crate::model::ShadowtlsInnerProtocol::Vmess => {
+                let uuid = st
+                    .inner_uuid
+                    .as_ref()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| Error::config("ShadowTLS 内层 VMess 缺少 uuid"))?;
+                json!({
+                    "type": "vmess",
+                    "tag": public_tag,
+                    "server": node.server,
+                    "server_port": node.port,
+                    "uuid": uuid,
+                    "security": st.inner_method.as_deref().unwrap_or("auto"),
+                    "packet_encoding": "xudp",
+                    "detour": outer_tag
+                })
+            }
+        };
+        let inner_proto_kind = match inner {
+            crate::model::ShadowtlsInnerProtocol::Shadowsocks => Protocol::Shadowsocks,
+            crate::model::ShadowtlsInnerProtocol::Vmess => Protocol::Vmess,
+        };
+        if let Some(mux) = multiplex_json_for(inner_proto_kind, node, warnings) {
+            inner_out["multiplex"] = mux;
+        }
+        return Ok(vec![(false, outer), (false, inner_out)]);
+    }
+
+    let mut value = node_outbound(node, warnings)?;
+    value["tag"] = json!(public_tag);
+    if let Some(detour) = upstream_detour {
+        value["detour"] = json!(detour);
+        strip_detour_dialer_conflicts(&mut value);
+    }
+    Ok(vec![(node.protocol.is_singbox_endpoint(), value)])
+}
+
+fn strip_detour_dialer_conflicts(value: &mut Value) {
+    if let Some(obj) = value.as_object_mut() {
+        obj.remove("tls_fragment");
+        obj.remove("tls_fragment_fallback_delay");
+        obj.remove("tls_record_fragment");
+    }
+}
+
+fn apply_dialer_fields(value: &mut Value, node: &Node, warnings: &mut Vec<String>) {
+    if value.get("detour").is_some() {
+        return;
+    }
+    if node.fragment.udp_noise {
+        warnings.push(format!(
+            "节点“{}”开启了 UDP Noise 干扰包，sing-box 暂不支持，已忽略",
+            node.name
+        ));
+    }
+    if node.fragment.enabled {
+        value["tls_fragment"] = json!(true);
+    }
+    if node.fragment.record_fragment {
+        value["tls_record_fragment"] = json!(true);
+    }
 }
 
 fn node_outbound(node: &Node, warnings: &mut Vec<String>) -> Result<Value> {
@@ -1215,6 +1407,58 @@ fn node_outbound(node: &Node, warnings: &mut Vec<String>) -> Result<Value> {
             }
             value
         }
+        Protocol::Hysteria => {
+            let mut value = json!({
+                "type": "hysteria",
+                "tag": node.outbound_tag(),
+                "server": node.server,
+                "server_port": node.port,
+                "up_mbps": node.credentials.up_mbps.unwrap_or(100),
+                "down_mbps": node.credentials.down_mbps.unwrap_or(100),
+            });
+            if let Some(auth) = node
+                .credentials
+                .password
+                .as_deref()
+                .filter(|s| !s.is_empty())
+            {
+                value["auth_str"] = json!(auth);
+            }
+            if let Some(obfs) = node
+                .credentials
+                .obfs
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    node.credentials
+                        .obfs_password
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                })
+            {
+                value["obfs"] = json!(obfs);
+            }
+            let server_ports: Vec<String> = node
+                .credentials
+                .server_ports
+                .iter()
+                .filter_map(|p| crate::model::Credentials::normalize_port_hop(p))
+                .map(|p| {
+                    if p.contains(':') {
+                        p
+                    } else {
+                        format!("{p}:{p}")
+                    }
+                })
+                .collect();
+            if !server_ports.is_empty() {
+                value["server_ports"] = json!(server_ports);
+                if let Some(hop) = node.credentials.hop_interval_secs.filter(|v| *v > 0) {
+                    value["hop_interval"] = json!(format!("{hop}s"));
+                }
+            }
+            value
+        }
         Protocol::Tuic => {
             let uuid = node
                 .credentials
@@ -1236,6 +1480,190 @@ fn node_outbound(node: &Node, warnings: &mut Vec<String>) -> Result<Value> {
                 "congestion_control": node.credentials.congestion_control.clone().unwrap_or_else(|| "bbr".into()),
                 "udp_relay_mode": node.credentials.udp_relay_mode.clone().unwrap_or_else(|| "native".into())
             })
+        }
+        Protocol::Shadowtls => {
+            let entries = compile_node_entries(node, None, None, warnings)?;
+            return Ok(entries.into_iter().last().expect("shadowtls outbound").1);
+        }
+        Protocol::Naive => {
+            let mut value = json!({
+                "type": "naive",
+                "tag": node.outbound_tag(),
+                "server": node.server,
+                "server_port": node.port
+            });
+            if let Some(user) = node
+                .credentials
+                .username
+                .as_deref()
+                .filter(|s| !s.is_empty())
+            {
+                value["username"] = json!(user);
+            }
+            if let Some(pass) = node
+                .credentials
+                .password
+                .as_deref()
+                .filter(|s| !s.is_empty())
+            {
+                value["password"] = json!(pass);
+            }
+            if let Some(naive) = &node.credentials.naive {
+                if let Some(concurrency) = naive.insecure_concurrency.filter(|v| *v > 0) {
+                    value["insecure_concurrency"] = json!(concurrency);
+                }
+                if !naive.extra_headers.is_empty() {
+                    value["extra_headers"] = json!(naive.extra_headers);
+                }
+                if naive.quic {
+                    value["quic"] = json!(true);
+                    if let Some(cc) = naive
+                        .quic_congestion_control
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                    {
+                        value["quic_congestion_control"] = json!(cc);
+                    }
+                }
+            }
+            if node.udp_over_tcp {
+                value["udp_over_tcp"] = json!({"enabled": true, "version": 2});
+            }
+            value
+        }
+        Protocol::Ssh => {
+            let ssh = node.credentials.ssh.as_ref();
+            let user = node
+                .credentials
+                .username
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("root");
+            let mut value = json!({
+                "type": "ssh",
+                "tag": node.outbound_tag(),
+                "server": node.server,
+                "server_port": node.port,
+                "user": user
+            });
+            if let Some(pass) = node
+                .credentials
+                .password
+                .as_deref()
+                .filter(|s| !s.is_empty())
+            {
+                value["password"] = json!(pass);
+            }
+            if let Some(ssh) = ssh {
+                if let Some(key) = ssh.private_key.as_deref().filter(|s| !s.trim().is_empty()) {
+                    value["private_key"] = json!(key.lines().collect::<Vec<_>>());
+                }
+                if let Some(pass) = ssh
+                    .private_key_passphrase
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                {
+                    value["private_key_passphrase"] = json!(pass);
+                }
+                if !ssh.host_key.is_empty() {
+                    value["host_key"] = json!(ssh.host_key);
+                }
+                if !ssh.host_key_algorithms.is_empty() {
+                    value["host_key_algorithms"] = json!(ssh.host_key_algorithms);
+                }
+                if let Some(cv) = ssh
+                    .client_version
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    value["client_version"] = json!(cv);
+                }
+            }
+            return Ok(value);
+        }
+        Protocol::Snell => {
+            let psk = node
+                .credentials
+                .password
+                .as_ref()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| Error::config("Snell 缺少 PSK"))?;
+            let snell = node.credentials.snell.clone().unwrap_or_default();
+            let mut value = json!({
+                "type": "snell",
+                "tag": node.outbound_tag(),
+                "server": node.server,
+                "server_port": node.port,
+                "psk": psk,
+                "version": snell.version
+            });
+            if snell.version <= 4 {
+                if let Some(mode) = snell
+                    .obfs_mode
+                    .as_deref()
+                    .filter(|m| matches!(*m, "http" | "tls"))
+                {
+                    let mut obfs = json!({"type": mode});
+                    if let Some(host) = snell.obfs_host.as_deref().filter(|s| !s.trim().is_empty())
+                    {
+                        obfs["host"] = json!(host);
+                    }
+                    value["obfs"] = obfs;
+                }
+            } else if let Some(mode) = snell
+                .mode
+                .as_deref()
+                .filter(|m| !m.trim().is_empty() && !m.eq_ignore_ascii_case("default"))
+            {
+                value["mode"] = json!(mode);
+            }
+            if !node.udp {
+                value["network"] = json!("tcp");
+            }
+            return Ok(value);
+        }
+        Protocol::Masque => {
+            let masque = node.credentials.masque.clone().unwrap_or_default();
+            let mut value = json!({
+                "type": "masque-client",
+                "tag": node.outbound_tag(),
+                "server": node.server,
+                "server_port": node.port,
+                "mtu": masque.mtu
+            });
+            if let Some(user) = node
+                .credentials
+                .username
+                .as_deref()
+                .filter(|s| !s.is_empty())
+            {
+                value["username"] = json!(user);
+            }
+            if let Some(pass) = node
+                .credentials
+                .password
+                .as_deref()
+                .filter(|s| !s.is_empty())
+            {
+                value["password"] = json!(pass);
+            }
+            if let Some(path) = masque.path.as_deref().filter(|s| !s.trim().is_empty()) {
+                value["path"] = json!(path);
+            }
+            if let Some(version) = masque.version {
+                value["version"] = json!(version);
+            }
+            if masque.disable_version_fallback {
+                value["disable_version_fallback"] = json!(true);
+            }
+            if !masque.headers.is_empty() {
+                value["headers"] = json!(masque.headers);
+            }
+            if let Some(tls) = tls_json(node, warnings) {
+                value["tls"] = tls;
+            }
+            apply_dialer_fields(&mut value, node, warnings);
+            return Ok(value);
         }
         Protocol::Socks => {
             let mut value = json!({
@@ -1310,17 +1738,124 @@ fn node_outbound(node: &Node, warnings: &mut Vec<String>) -> Result<Value> {
             "AnyTLS 不支持叠加 WebSocket / gRPC 等传输，请使用 TCP",
         ));
     }
+    if let Some(mux) = multiplex_json_for(node.protocol, node, warnings) {
+        outbound["multiplex"] = mux;
+    }
     if let Some(transport) = transport_json(node) {
         outbound["transport"] = transport;
     }
+    apply_dialer_fields(&mut outbound, node, warnings);
     Ok(outbound)
+}
+
+fn multiplex_json_for(
+    protocol: Protocol,
+    node: &Node,
+    warnings: &mut Vec<String>,
+) -> Option<Value> {
+    let mux = &node.multiplex;
+    if !mux.enabled {
+        return None;
+    }
+    if !matches!(
+        protocol,
+        Protocol::Vmess | Protocol::Vless | Protocol::Trojan | Protocol::Shadowsocks
+    ) {
+        warnings.push(format!(
+            "节点“{}”开启了多路复用 (Mux)，协议 {} 不支持，已忽略",
+            node.name,
+            protocol.display_name()
+        ));
+        return None;
+    }
+    if protocol == Protocol::Vless
+        && node
+            .credentials
+            .flow
+            .as_deref()
+            .is_some_and(|f| !f.trim().is_empty())
+    {
+        warnings.push(format!(
+            "节点“{}”启用了 VLESS Flow，sing-box 不支持同时开启多路复用 (Mux)，已忽略",
+            node.name
+        ));
+        return None;
+    }
+    if mux.xudp_concurrency.is_some() {
+        warnings.push(format!(
+            "节点“{}”的 XUDP 并发数为 Xray 专属选项，sing-box 已改用 packet_encoding: xudp",
+            node.name
+        ));
+    }
+    let mut obj = Map::new();
+    obj.insert("enabled".into(), json!(true));
+    obj.insert("protocol".into(), json!(mux.protocol.as_str()));
+    obj.insert("padding".into(), json!(mux.padding));
+    if let Some(ms) = mux.max_streams.filter(|v| *v > 0) {
+        if mux.max_connections.is_some() || mux.min_streams.is_some() {
+            warnings.push(format!(
+                "节点“{}”的 Mux 同时设置了 max_streams 与连接/流下限，sing-box 要求互斥，已保留 max_streams",
+                node.name
+            ));
+        }
+        obj.insert("max_streams".into(), json!(ms));
+    } else {
+        if let Some(mc) = mux.max_connections.filter(|v| *v > 0) {
+            obj.insert("max_connections".into(), json!(mc));
+        }
+        if let Some(mins) = mux.min_streams.filter(|v| *v > 0) {
+            obj.insert("min_streams".into(), json!(mins));
+        }
+    }
+    if let (Some(up), Some(down)) = (
+        mux.brutal_up_mbps.filter(|v| *v > 0),
+        mux.brutal_down_mbps.filter(|v| *v > 0),
+    ) {
+        obj.insert(
+            "brutal".into(),
+            json!({
+                "enabled": true,
+                "up_mbps": up,
+                "down_mbps": down
+            }),
+        );
+    } else if mux.brutal_up_mbps.is_some() || mux.brutal_down_mbps.is_some() {
+        warnings.push(format!(
+            "节点“{}”开启 TCP Brutal 需要同时填写上下行带宽 (Mbps)，已忽略",
+            node.name
+        ));
+    }
+    Some(Value::Object(obj))
+}
+
+fn normalize_singbox_cert_sha256(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let hex_candidate: String = trimmed
+        .chars()
+        .filter(|c| *c != ':' && !c.is_whitespace())
+        .collect();
+    if hex_candidate.len() == 64 && hex_candidate.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if let Ok(bytes) = hex::decode(&hex_candidate) {
+            return Some(crate::util::encode_base64(&bytes));
+        }
+    }
+    Some(trimmed.to_string())
 }
 
 fn tls_json(node: &Node, warnings: &mut Vec<String>) -> Option<Value> {
     let tls = &node.tls;
     let required = matches!(
         node.protocol,
-        Protocol::Hysteria2 | Protocol::Tuic | Protocol::Anytls
+        Protocol::Hysteria2
+            | Protocol::Hysteria
+            | Protocol::Tuic
+            | Protocol::Anytls
+            | Protocol::Shadowtls
+            | Protocol::Naive
+            | Protocol::Masque
     );
     if !tls.enabled && !required && tls.reality.is_none() {
         return None;
@@ -1331,35 +1866,121 @@ fn tls_json(node: &Node, warnings: &mut Vec<String>) -> Option<Value> {
     }
     if !tls.alpn.is_empty() {
         value["alpn"] = json!(tls.alpn);
+    } else if matches!(node.protocol, Protocol::Hysteria2 | Protocol::Hysteria) {
+        value["alpn"] = json!(["h3"]);
     }
-    if let Some(fp) = &tls.fingerprint {
-        value["utls"] = json!({"enabled": true, "fingerprint": fp});
+    let masque_is_h3 = node.protocol == Protocol::Masque
+        && !matches!(
+            node.credentials.masque.as_ref().and_then(|m| m.version),
+            Some(1 | 2)
+        );
+    let forbids_utls = matches!(
+        node.protocol,
+        Protocol::Hysteria2 | Protocol::Hysteria | Protocol::Tuic | Protocol::Naive
+    ) || masque_is_h3;
+    if let Some(fp) = tls.fingerprint.as_deref().filter(|s| !s.trim().is_empty()) {
+        if forbids_utls {
+            warnings.push(format!(
+                "节点“{}”使用的 {} 不支持 uTLS 指纹，已忽略",
+                node.name,
+                node.protocol.display_name()
+            ));
+        } else {
+            value["utls"] = json!({"enabled": true, "fingerprint": fp});
+        }
+    }
+    if let Some(ech) = tls.ech_config.as_deref().filter(|s| !s.trim().is_empty()) {
+        let trimmed = ech.trim();
+        if matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "dns" | "auto" | "query" | "enabled" | "true"
+        ) {
+            value["ech"] = json!({"enabled": true});
+        } else if trimmed.contains("-----BEGIN") {
+            value["ech"] = json!({
+                "enabled": true,
+                "config": trimmed.lines().collect::<Vec<_>>()
+            });
+        } else {
+            value["ech"] = json!({
+                "enabled": true,
+                "config": [
+                    "-----BEGIN ECH CONFIGS-----",
+                    trimmed,
+                    "-----END ECH CONFIGS-----"
+                ]
+            });
+        }
+    }
+    if let Some(ca) = tls.ca_pem.as_deref().filter(|s| !s.trim().is_empty()) {
+        value["certificate"] = json!(ca.trim().lines().collect::<Vec<_>>());
+    }
+    let sha256_pins: Vec<String> = tls
+        .cert_sha256
+        .iter()
+        .filter_map(|v| normalize_singbox_cert_sha256(v))
+        .collect();
+    if !sha256_pins.is_empty() {
+        value["certificate_public_key_sha256"] = json!(sha256_pins);
     }
     if let Some(reality) = &tls.reality {
-        if reality
-            .spider_x
-            .as_deref()
-            .is_some_and(|s| !s.is_empty() && s != "/")
-            || reality
-                .mldsa65_verify
-                .as_deref()
-                .is_some_and(|s| !s.is_empty())
-        {
+        if forbids_utls {
             warnings.push(format!(
-                "节点“{}”包含 Reality spiderX / mldsa65Verify 参数，sing-box 不支持，已忽略",
-                node.name
+                "节点“{}”的 {} 不支持 Reality，已忽略",
+                node.name,
+                node.protocol.display_name()
             ));
+        } else {
+            if reality
+                .spider_x
+                .as_deref()
+                .is_some_and(|s| !s.is_empty() && s != "/")
+                || reality
+                    .mldsa65_verify
+                    .as_deref()
+                    .is_some_and(|s| !s.is_empty())
+            {
+                warnings.push(format!(
+                    "节点“{}”包含 Reality spiderX / mldsa65Verify 参数，sing-box 不支持，已忽略",
+                    node.name
+                ));
+            }
+            if value.get("utls").is_none() {
+                value["utls"] = json!({"enabled": true, "fingerprint": "chrome"});
+            }
+            value["reality"] = json!({
+                "enabled": true,
+                "public_key": reality.public_key,
+                "short_id": reality.short_id
+            });
         }
-        if value.get("utls").is_none() {
-            value["utls"] = json!({"enabled": true, "fingerprint": "chrome"});
-        }
-        value["reality"] = json!({
-            "enabled": true,
-            "public_key": reality.public_key,
-            "short_id": reality.short_id
-        });
     }
     Some(value)
+}
+
+pub(crate) fn extract_ws_early_data(path: &str) -> (String, Option<u32>) {
+    let Some((base, query)) = path.split_once('?') else {
+        return (path.to_string(), None);
+    };
+    let mut kept = Vec::new();
+    let mut ed_value = None;
+    for part in query.split('&').filter(|s| !s.is_empty()) {
+        if let Some((k, v)) = part.split_once('=')
+            && k.eq_ignore_ascii_case("ed")
+            && let Ok(parsed) = v.trim().parse::<u32>()
+            && parsed > 0
+        {
+            ed_value = Some(parsed);
+            continue;
+        }
+        kept.push(part);
+    }
+    let cleaned = if kept.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base}?{}", kept.join("&"))
+    };
+    (cleaned, ed_value)
 }
 
 fn transport_json(node: &Node) -> Option<Value> {
@@ -1369,8 +1990,11 @@ fn transport_json(node: &Node) -> Option<Value> {
             path,
             host,
             headers,
+            max_early_data,
+            early_data_header_name,
         } => {
-            let mut value = json!({"type": "ws", "path": path});
+            let (clean_path, extracted_ed) = extract_ws_early_data(path);
+            let mut value = json!({"type": "ws", "path": clean_path});
             let mut map = Map::new();
             let has_explicit_host = host.as_deref().is_some_and(|h| !h.is_empty());
             if let Some(host) = host.as_deref().filter(|h| !h.is_empty()) {
@@ -1384,6 +2008,15 @@ fn transport_json(node: &Node) -> Option<Value> {
             }
             if !map.is_empty() {
                 value["headers"] = Value::Object(map);
+            }
+            if let Some(ed) = max_early_data.or(extracted_ed).filter(|v| *v > 0) {
+                value["max_early_data"] = json!(ed);
+                value["early_data_header_name"] = json!(
+                    early_data_header_name
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or("Sec-WebSocket-Protocol")
+                );
             }
             Some(value)
         }
@@ -3151,6 +3784,8 @@ mod tests {
                 ("host".into(), "cdn.example.com".into()),
                 ("X-Extra".into(), "ok".into()),
             ]),
+            max_early_data: None,
+            early_data_header_name: None,
         };
         model.add_nodes([node.clone()]);
         model.routing.rules.push(RouteRule::new(
@@ -3461,5 +4096,263 @@ mod tests {
             .find(|r| r["server"] == "cn")
             .unwrap();
         assert!(cn_rule_15.get("ip_is_private").is_none());
+    }
+
+    #[test]
+    fn phase2_singbox_six_protocols_mux_tls_fragment_and_ws_early_data() {
+        use crate::model::{
+            FragmentOptions, MasqueOptions, MultiplexOptions, MultiplexProtocol, NaiveOptions,
+            ShadowtlsInnerProtocol, ShadowtlsOptions, SnellOptions, SshOptions,
+        };
+        let (mut model, settings, mut ctx) = sample();
+        model.nodes.clear();
+        for g in &mut model.groups {
+            g.members.clear();
+            g.selected = None;
+        }
+
+        // 1. VLESS + Mux + ECH/CA/SHA256 + Fragment + WS Early Data
+        let mut ws_vless = Node::new("WS-ED-Mux", Protocol::Vless, "ws.example.com", 443);
+        ws_vless.credentials.uuid = Some("11111111-2222-3333-4444-555555555555".into());
+        ws_vless.tls.enabled = true;
+        ws_vless.tls.ech_config = Some("AQIDBA==".into());
+        ws_vless.tls.ca_pem =
+            Some("-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----".into());
+        ws_vless.tls.cert_sha256 =
+            vec!["000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f".into()];
+        ws_vless.transport = Transport::WebSocket {
+            path: "/ws?foo=1&ed=2048".into(),
+            host: Some("cdn.example.com".into()),
+            headers: std::collections::BTreeMap::new(),
+            max_early_data: Some(2048),
+            early_data_header_name: None,
+        };
+        ws_vless.multiplex = MultiplexOptions {
+            enabled: true,
+            protocol: MultiplexProtocol::Yamux,
+            max_connections: Some(4),
+            max_streams: Some(16),
+            padding: true,
+            brutal_up_mbps: Some(50),
+            brutal_down_mbps: Some(200),
+            ..Default::default()
+        };
+        ws_vless.fragment = FragmentOptions {
+            enabled: true,
+            record_fragment: true,
+            udp_noise: true,
+            ..Default::default()
+        };
+
+        // 2. Embedded ShadowTLS v3 (inner SS) + bare ShadowTLS chain hop
+        let mut st_embedded = Node::new("ST-SS", Protocol::Shadowtls, "st.example.com", 443);
+        st_embedded.credentials.password = Some("st-outer".into());
+        st_embedded.tls.enabled = true;
+        st_embedded.tls.server_name = Some("gateway.example.com".into());
+        st_embedded.credentials.shadowtls = Some(ShadowtlsOptions {
+            inner_protocol: Some(ShadowtlsInnerProtocol::Shadowsocks),
+            inner_method: Some("aes-256-gcm".into()),
+            inner_password: Some("ss-inner".into()),
+            inner_uuid: None,
+        });
+        st_embedded.udp_over_tcp = true;
+
+        let mut st_bare = Node::new("ST-Bare", Protocol::Shadowtls, "bare.example.com", 443);
+        st_bare.credentials.password = Some("bare-pass".into());
+        st_bare.tls.enabled = true;
+        st_bare.credentials.shadowtls = Some(ShadowtlsOptions::default());
+
+        let mut ss_hop = Node::new("SS-Hop", Protocol::Shadowsocks, "bare.example.com", 443);
+        ss_hop.credentials.method = Some("2022-blake3-aes-128-gcm".into());
+        ss_hop.credentials.password = Some("hop-pass".into());
+        ss_hop.fragment.enabled = true;
+
+        let st_chain = Node::new_chain(
+            "ST-Chain",
+            vec![
+                crate::model::ChainHop::Node(st_bare.id.clone()),
+                crate::model::ChainHop::Node(ss_hop.id.clone()),
+            ],
+        );
+
+        // 3. NaiveProxy + SSH + Snell v6 + Hysteria v1 + MASQUE
+        let mut naive = Node::new("Naive", Protocol::Naive, "naive.example.com", 443);
+        naive.credentials.username = Some("user".into());
+        naive.credentials.password = Some("pass".into());
+        naive.tls.enabled = true;
+        naive.tls.fingerprint = Some("chrome".into());
+        naive.udp_over_tcp = true;
+        naive.credentials.naive = Some(NaiveOptions {
+            quic: true,
+            quic_congestion_control: Some("bbr".into()),
+            insecure_concurrency: Some(2),
+            extra_headers: std::collections::BTreeMap::from([("X-N".into(), "1".into())]),
+        });
+
+        let mut ssh = Node::new("SSH", Protocol::Ssh, "ssh.example.com", 22);
+        ssh.credentials.username = Some("ops".into());
+        ssh.credentials.ssh = Some(SshOptions {
+            private_key: Some(
+                "-----BEGIN OPENSSH PRIVATE KEY-----\nAAA\n-----END OPENSSH PRIVATE KEY-----"
+                    .into(),
+            ),
+            host_key: vec!["ssh-ed25519 AAAA".into()],
+            ..Default::default()
+        });
+
+        let mut snell = Node::new("Snell6", Protocol::Snell, "snell.example.com", 443);
+        snell.credentials.password = Some("psk".into());
+        snell.credentials.snell = Some(SnellOptions {
+            version: 6,
+            mode: Some("unshaped".into()),
+            ..Default::default()
+        });
+
+        let mut hy1 = Node::new("Hy1", Protocol::Hysteria, "hy1.example.com", 443);
+        hy1.credentials.password = Some("hy1-pw".into());
+        hy1.credentials.obfs = Some("xplus".into());
+        hy1.credentials.up_mbps = Some(80);
+        hy1.credentials.down_mbps = Some(160);
+        hy1.tls.enabled = true;
+
+        let mut masque = Node::new("MASQUE", Protocol::Masque, "masque.example.com", 443);
+        masque.tls.enabled = true;
+        masque.credentials.masque = Some(MasqueOptions {
+            path: Some("/.well-known/masque/".into()),
+            version: Some(3),
+            disable_version_fallback: true,
+            mtu: 1360,
+            headers: std::collections::BTreeMap::from([("X-M".into(), "1".into())]),
+        });
+
+        model.add_nodes([
+            ws_vless.clone(),
+            st_embedded.clone(),
+            st_bare.clone(),
+            ss_hop.clone(),
+            st_chain.clone(),
+            naive.clone(),
+            ssh.clone(),
+            snell.clone(),
+            hy1.clone(),
+            masque.clone(),
+        ]);
+
+        // Test 1.15.0 compiles everything including MASQUE endpoint.
+        ctx.core_version = Some(semver::Version::new(1, 15, 0));
+        let compiled = SingBoxAdapter.compile(&model, &settings, &ctx).unwrap();
+        let outs = compiled.json["outbounds"].as_array().unwrap();
+        let eps = compiled.json["endpoints"].as_array().unwrap();
+
+        let ws_out = outs
+            .iter()
+            .find(|o| o["tag"] == ws_vless.outbound_tag())
+            .unwrap();
+        assert_eq!(ws_out["transport"]["path"], "/ws?foo=1");
+        assert_eq!(ws_out["transport"]["max_early_data"], 2048);
+        assert_eq!(
+            ws_out["transport"]["early_data_header_name"],
+            "Sec-WebSocket-Protocol"
+        );
+        assert_eq!(ws_out["multiplex"]["enabled"], true);
+        assert_eq!(ws_out["multiplex"]["protocol"], "yamux");
+        assert_eq!(ws_out["multiplex"]["max_streams"], 16);
+        assert!(ws_out["multiplex"].get("max_connections").is_none());
+        assert_eq!(ws_out["multiplex"]["brutal"]["up_mbps"], 50);
+        assert_eq!(ws_out["tls"]["ech"]["enabled"], true);
+        assert_eq!(
+            ws_out["tls"]["ech"]["config"][0],
+            "-----BEGIN ECH CONFIGS-----"
+        );
+        assert_eq!(
+            ws_out["tls"]["certificate"][0],
+            "-----BEGIN CERTIFICATE-----"
+        );
+        assert!(
+            ws_out["tls"]["certificate_public_key_sha256"][0]
+                .as_str()
+                .is_some()
+        );
+        assert_eq!(ws_out["tls_fragment"], true);
+        assert_eq!(ws_out["tls_record_fragment"], true);
+
+        // Embedded ShadowTLS generates outer shadowtls + inner shadowsocks detouring outer.
+        let st_inner = outs
+            .iter()
+            .find(|o| o["tag"] == st_embedded.outbound_tag())
+            .unwrap();
+        assert_eq!(st_inner["type"], "shadowsocks");
+        let st_outer_tag = st_inner["detour"].as_str().unwrap();
+        let st_outer = outs.iter().find(|o| o["tag"] == st_outer_tag).unwrap();
+        assert_eq!(st_outer["type"], "shadowtls");
+        assert_eq!(st_outer["version"], 3);
+
+        // Bare ShadowTLS stays available as chain hop, removed from selector group, and detour hop strips fragment.
+        let chain_out = outs
+            .iter()
+            .find(|o| o["tag"] == st_chain.outbound_tag())
+            .unwrap();
+        assert_eq!(chain_out["detour"], st_bare.outbound_tag());
+        assert!(chain_out.get("tls_fragment").is_none());
+        let default_group = outs.iter().find(|o| o["tag"] == "group-proxy").unwrap();
+        assert!(
+            !default_group["outbounds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v.as_str() == Some(st_bare.outbound_tag().as_str()))
+        );
+
+        let naive_out = outs
+            .iter()
+            .find(|o| o["tag"] == naive.outbound_tag())
+            .unwrap();
+        assert_eq!(naive_out["type"], "naive");
+        assert_eq!(naive_out["quic"], true);
+        assert!(naive_out["tls"].get("utls").is_none());
+
+        let ssh_out = outs
+            .iter()
+            .find(|o| o["tag"] == ssh.outbound_tag())
+            .unwrap();
+        assert_eq!(ssh_out["type"], "ssh");
+        assert_eq!(ssh_out["user"], "ops");
+
+        let snell_out = outs
+            .iter()
+            .find(|o| o["tag"] == snell.outbound_tag())
+            .unwrap();
+        assert_eq!(snell_out["type"], "snell");
+        assert_eq!(snell_out["version"], 6);
+        assert_eq!(snell_out["mode"], "unshaped");
+
+        let hy1_out = outs
+            .iter()
+            .find(|o| o["tag"] == hy1.outbound_tag())
+            .unwrap();
+        assert_eq!(hy1_out["type"], "hysteria");
+        assert_eq!(hy1_out["auth_str"], "hy1-pw");
+
+        let masque_ep = eps
+            .iter()
+            .find(|o| o["tag"] == masque.outbound_tag())
+            .unwrap();
+        assert_eq!(masque_ep["type"], "masque-client");
+        assert_eq!(masque_ep["version"], 3);
+        assert_eq!(masque_ep["disable_version_fallback"], true);
+
+        // 1.14.4 skips MASQUE with explicit upgrade warning; 1.12.9 skips Naive and MASQUE.
+        ctx.core_version = Some(semver::Version::new(1, 14, 4));
+        let v14 = SingBoxAdapter.compile(&model, &settings, &ctx).unwrap();
+        assert!(v14.warnings.iter().any(|w| w.contains("1.15.0")));
+        assert!(
+            v14.json
+                .get("endpoints")
+                .and_then(Value::as_array)
+                .is_none_or(|eps| !eps.iter().any(|e| e["type"] == "masque-client"))
+        );
+        ctx.core_version = Some(semver::Version::new(1, 12, 9));
+        let v12 = SingBoxAdapter.compile(&model, &settings, &ctx).unwrap();
+        assert!(v12.warnings.iter().any(|w| w.contains("1.13.0")));
     }
 }

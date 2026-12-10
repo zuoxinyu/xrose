@@ -1004,7 +1004,7 @@ fn add_node(args: &[String]) -> Result<(), String> {
     }
     if let Some(protocol) = value_arg(args, "--protocol") {
         draft.protocol = Protocol::parse(&protocol).ok_or_else(|| {
-            format!("未知协议：{protocol}（可用 vmess/vless/trojan/anytls/ss/hysteria2/tuic/socks/http/wireguard/openvpn/openconnect）")
+            format!("未知协议：{protocol}（可用 vmess/vless/trojan/anytls/ss/hysteria/hysteria2/tuic/shadowtls/naive/ssh/snell/masque/socks/http/wireguard/openvpn/openconnect）")
         })?;
     }
     draft.port = draft.protocol.default_port();
@@ -1125,8 +1125,9 @@ fn add_node(args: &[String]) -> Result<(), String> {
         if draft.protocol == Protocol::Openvpn {
             draft.openvpn.transport = transport;
         } else {
-            draft.transport = TransportKind::parse(&transport)
-                .ok_or_else(|| format!("未知传输：{transport}（tcp/ws/grpc/h2/httpupgrade）"))?;
+            draft.transport = TransportKind::parse(&transport).ok_or_else(|| {
+                format!("未知传输：{transport}（tcp/ws/grpc/h2/httpupgrade/xhttp/quic/kcp）")
+            })?;
         }
     }
     draft.tls_enabled = !has_flag(args, "--no-tls");

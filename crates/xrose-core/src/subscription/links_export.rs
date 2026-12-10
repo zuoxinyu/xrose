@@ -12,12 +12,18 @@ pub fn node_to_share_link(node: &Node) -> Option<String> {
         Protocol::Trojan => export_standard(node, "trojan"),
         Protocol::Anytls => export_standard(node, "anytls"),
         Protocol::Shadowsocks => export_ss(node),
+        Protocol::Hysteria => export_hysteria_v1(node),
         Protocol::Hysteria2 => export_hysteria2(node),
         Protocol::Tuic => export_tuic(node),
+        Protocol::Naive => export_naive(node),
         Protocol::Socks => export_plain(node, "socks"),
         Protocol::Http => export_plain(node, "http"),
         Protocol::Wireguard => export_wireguard(node),
-        Protocol::Chain => None,
+        Protocol::Shadowtls
+        | Protocol::Ssh
+        | Protocol::Snell
+        | Protocol::Masque
+        | Protocol::Chain => None,
         Protocol::Openvpn | Protocol::Openconnect => {
             let mut portable = node.clone();
             portable.id.clear();
@@ -61,10 +67,24 @@ fn export_wireguard(node: &Node) -> Option<String> {
 
 fn export_vmess(node: &Node) -> Option<String> {
     let uuid = node.credentials.uuid.clone()?;
+    let mut ws_path_buf = None;
     let (net, kind, host, path) = match &node.transport {
         Transport::Tcp => ("tcp", "", "", ""),
-        Transport::WebSocket { path, host, .. } => {
-            ("ws", "", host.as_deref().unwrap_or(""), path.as_str())
+        Transport::WebSocket {
+            path,
+            host,
+            max_early_data,
+            ..
+        } => {
+            let path_str = if let Some(ed) = max_early_data.filter(|v| *v > 0)
+                && !path.contains("ed=")
+            {
+                let sep = if path.contains('?') { '&' } else { '?' };
+                ws_path_buf.insert(format!("{path}{sep}ed={ed}")).as_str()
+            } else {
+                path.as_str()
+            };
+            ("ws", "", host.as_deref().unwrap_or(""), path_str)
         }
         Transport::Grpc { service_name } => ("grpc", "", "", service_name.as_str()),
         Transport::Http2 { path, host } => ("h2", "", host.as_deref().unwrap_or(""), path.as_str()),
@@ -293,6 +313,126 @@ fn export_plain(node: &Node, scheme: &str) -> Option<String> {
     Some(result)
 }
 
+fn export_hysteria_v1(node: &Node) -> Option<String> {
+    let mut params = Vec::new();
+    params.push(("protocol".into(), "udp".into()));
+    if let Some(auth) = node
+        .credentials
+        .password
+        .as_deref()
+        .filter(|s| !s.is_empty())
+    {
+        params.push(("auth".into(), auth.to_string()));
+    }
+    if let Some(sni) = &node.tls.server_name {
+        params.push(("peer".into(), sni.clone()));
+    }
+    if node.tls.insecure {
+        params.push(("insecure".into(), "1".into()));
+    }
+    if !node.tls.alpn.is_empty() {
+        params.push(("alpn".into(), node.tls.alpn.join(",")));
+    }
+    if let Some(obfs) = node.credentials.obfs.as_deref().filter(|s| !s.is_empty()) {
+        params.push(("obfs".into(), obfs.to_string()));
+    }
+    if let Some(obfs_pw) = node
+        .credentials
+        .obfs_password
+        .as_deref()
+        .filter(|s| !s.is_empty())
+    {
+        params.push(("obfsParam".into(), obfs_pw.to_string()));
+    }
+    if !node.credentials.server_ports.is_empty() {
+        let mport = node
+            .credentials
+            .server_ports
+            .iter()
+            .filter_map(|p| crate::model::Credentials::normalize_port_hop(p))
+            .map(|p| p.replace(':', "-"))
+            .collect::<Vec<_>>()
+            .join(",");
+        if !mport.is_empty() {
+            params.push(("mport".into(), mport));
+        }
+    }
+    if let Some(hop) = node.credentials.hop_interval_secs.filter(|v| *v > 0) {
+        params.push(("hop-interval".into(), hop.to_string()));
+    }
+    if let Some(up) = node.credentials.up_mbps.filter(|v| *v > 0) {
+        params.push(("upmbps".into(), up.to_string()));
+    }
+    if let Some(down) = node.credentials.down_mbps.filter(|v| *v > 0) {
+        params.push(("downmbps".into(), down.to_string()));
+    }
+    Some(format!(
+        "hysteria://{}:{}?{}#{}",
+        format_host(&node.server),
+        node.port,
+        encode_query(&params),
+        percent_encode(&node.name)
+    ))
+}
+
+fn export_naive(node: &Node) -> Option<String> {
+    let user = node.credentials.username.as_deref()?;
+    let pass = node.credentials.password.as_deref()?;
+    let naive = node.credentials.naive.as_ref();
+    let scheme = if naive.is_some_and(|n| n.quic) {
+        "naive+quic"
+    } else {
+        "naive+https"
+    };
+    let mut params = Vec::new();
+    if let Some(sni) = &node.tls.server_name {
+        params.push(("sni".into(), sni.clone()));
+    }
+    if node.tls.insecure {
+        params.push(("allowInsecure".into(), "1".into()));
+    }
+    if !node.tls.alpn.is_empty() {
+        params.push(("alpn".into(), node.tls.alpn.join(",")));
+    }
+    if let Some(n) = naive {
+        if let Some(conc) = n.insecure_concurrency.filter(|v| *v > 0) {
+            params.push(("insecure-concurrency".into(), conc.to_string()));
+        }
+        if let Some(cc) = n
+            .quic_congestion_control
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        {
+            params.push(("quic-congestion-control".into(), cc.to_string()));
+        }
+        if !n.extra_headers.is_empty() {
+            let raw = n
+                .extra_headers
+                .iter()
+                .map(|(k, v)| format!("{k}:{v}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            params.push(("extra-headers".into(), raw));
+        }
+    }
+    if node.udp_over_tcp {
+        params.push(("udp-over-tcp".into(), "1".into()));
+    }
+    let query = if params.is_empty() {
+        String::new()
+    } else {
+        format!("?{}", encode_query(&params))
+    };
+    Some(format!(
+        "{scheme}://{}:{}@{}:{}{query}#{}",
+        percent_encode(user),
+        percent_encode(pass),
+        format_host(&node.server),
+        node.port,
+        percent_encode(&node.name)
+    ))
+}
+
 fn push_tls_params(node: &Node, params: &mut Vec<(String, String)>) {
     if let Some(sni) = &node.tls.server_name {
         params.push(("sni".into(), sni.clone()));
@@ -323,9 +463,21 @@ fn push_tls_params(node: &Node, params: &mut Vec<(String, String)>) {
 fn push_transport_params(node: &Node, params: &mut Vec<(String, String)>) {
     match &node.transport {
         Transport::Tcp => params.push(("type".into(), "tcp".into())),
-        Transport::WebSocket { path, host, .. } => {
+        Transport::WebSocket {
+            path,
+            host,
+            max_early_data,
+            ..
+        } => {
             params.push(("type".into(), "ws".into()));
-            params.push(("path".into(), path.clone()));
+            let mut full_path = path.clone();
+            if let Some(ed) = max_early_data.filter(|v| *v > 0)
+                && !full_path.contains("ed=")
+            {
+                let sep = if full_path.contains('?') { '&' } else { '?' };
+                full_path.push_str(&format!("{sep}ed={ed}"));
+            }
+            params.push(("path".into(), full_path));
             if let Some(host) = host {
                 params.push(("host".into(), host.clone()));
             }
@@ -486,6 +638,8 @@ mod tests {
             path: "/ws".into(),
             host: Some("cdn.example.com".into()),
             headers: Default::default(),
+            max_early_data: None,
+            early_data_header_name: None,
         };
         let parsed = roundtrip(node);
         assert_eq!(parsed.name, "test node");
@@ -576,5 +730,73 @@ mod tests {
         assert_eq!(hy2_restored.credentials.hop_interval_secs, Some(25));
         assert_eq!(hy2_restored.credentials.up_mbps, Some(50));
         assert_eq!(hy2_restored.credentials.down_mbps, Some(200));
+
+        let mut ws_ed = Node::new("WS-ED", Protocol::Vless, "ws.example.com", 443);
+        ws_ed.credentials.uuid = Some("33333333-2222-3333-4444-555555555555".into());
+        ws_ed.tls.enabled = true;
+        ws_ed.transport = Transport::WebSocket {
+            path: "/chat".into(),
+            host: Some("cdn.example.com".into()),
+            headers: Default::default(),
+            max_early_data: Some(2048),
+            early_data_header_name: Some("Sec-WebSocket-Protocol".into()),
+        };
+        let ws_ed_link = node_to_share_link(&ws_ed).unwrap();
+        assert!(ws_ed_link.contains("ed%3D2048") || ws_ed_link.contains("ed=2048"));
+        let ws_ed_restored = roundtrip(ws_ed);
+        assert!(matches!(
+            ws_ed_restored.transport,
+            Transport::WebSocket {
+                ref path,
+                max_early_data: Some(2048),
+                ..
+            } if path == "/chat"
+        ));
+
+        let mut hy1 = Node::new("Hy1", Protocol::Hysteria, "hy1.example.com", 443);
+        hy1.credentials.password = Some("auth-token".into());
+        hy1.credentials.obfs = Some("xplus".into());
+        hy1.credentials.obfs_password = Some("obfs-key".into());
+        hy1.credentials.up_mbps = Some(30);
+        hy1.credentials.down_mbps = Some(150);
+        hy1.tls.enabled = true;
+        hy1.tls.server_name = Some("hy1.example.com".into());
+        let hy1_restored = roundtrip(hy1);
+        assert_eq!(
+            hy1_restored.credentials.password.as_deref(),
+            Some("auth-token")
+        );
+        assert_eq!(
+            hy1_restored.credentials.obfs_password.as_deref(),
+            Some("obfs-key")
+        );
+
+        let mut naive = Node::new("NaiveNode", Protocol::Naive, "naive.example.com", 443);
+        naive.credentials.username = Some("bob".into());
+        naive.credentials.password = Some("pw123".into());
+        naive.credentials.naive = Some(crate::model::NaiveOptions {
+            quic: true,
+            ..Default::default()
+        });
+        naive.tls.enabled = true;
+        let naive_restored = roundtrip(naive);
+        assert_eq!(naive_restored.credentials.username.as_deref(), Some("bob"));
+        assert!(
+            naive_restored
+                .credentials
+                .naive
+                .as_ref()
+                .is_some_and(|n| n.quic)
+        );
+
+        for non_export in [
+            Protocol::Shadowtls,
+            Protocol::Ssh,
+            Protocol::Snell,
+            Protocol::Masque,
+        ] {
+            let n = Node::new("NonExport", non_export, "example.com", 443);
+            assert!(node_to_share_link(&n).is_none());
+        }
     }
 }

@@ -15,7 +15,13 @@ pub enum Protocol {
     Anytls,
     Shadowsocks,
     Hysteria2,
+    Hysteria,
     Tuic,
+    Shadowtls,
+    Naive,
+    Ssh,
+    Snell,
+    Masque,
     Socks,
     Http,
     Wireguard,
@@ -25,7 +31,7 @@ pub enum Protocol {
 }
 
 impl Protocol {
-    pub fn all() -> [Protocol; 12] {
+    pub fn all() -> [Protocol; 18] {
         [
             Protocol::Vmess,
             Protocol::Vless,
@@ -33,7 +39,13 @@ impl Protocol {
             Protocol::Anytls,
             Protocol::Shadowsocks,
             Protocol::Hysteria2,
+            Protocol::Hysteria,
             Protocol::Tuic,
+            Protocol::Shadowtls,
+            Protocol::Naive,
+            Protocol::Ssh,
+            Protocol::Snell,
+            Protocol::Masque,
             Protocol::Socks,
             Protocol::Http,
             Protocol::Wireguard,
@@ -42,7 +54,7 @@ impl Protocol {
         ]
     }
 
-    pub fn manual() -> [Protocol; 12] {
+    pub fn manual() -> [Protocol; 18] {
         Self::all()
     }
 
@@ -59,6 +71,14 @@ impl Protocol {
         )
     }
 
+    /// Whether sing-box compiles nodes of this protocol under `endpoints` instead of `outbounds`.
+    pub fn is_singbox_endpoint(&self) -> bool {
+        matches!(
+            self,
+            Self::Wireguard | Self::Openvpn | Self::Openconnect | Self::Masque
+        )
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             Protocol::Vmess => "vmess",
@@ -67,7 +87,13 @@ impl Protocol {
             Protocol::Anytls => "anytls",
             Protocol::Shadowsocks => "ss",
             Protocol::Hysteria2 => "hysteria2",
+            Protocol::Hysteria => "hysteria",
             Protocol::Tuic => "tuic",
+            Protocol::Shadowtls => "shadowtls",
+            Protocol::Naive => "naive",
+            Protocol::Ssh => "ssh",
+            Protocol::Snell => "snell",
+            Protocol::Masque => "masque",
             Protocol::Socks => "socks",
             Protocol::Http => "http",
             Protocol::Wireguard => "wireguard",
@@ -84,7 +110,13 @@ impl Protocol {
             Protocol::Anytls => "AnyTLS",
             Protocol::Shadowsocks => "Shadowsocks",
             Protocol::Hysteria2 => "Hysteria2",
+            Protocol::Hysteria => "Hysteria",
             Protocol::Tuic => "TUIC",
+            Protocol::Shadowtls => "ShadowTLS",
+            Protocol::Naive => "NaiveProxy",
+            Protocol::Ssh => "SSH",
+            Protocol::Snell => "Snell",
+            Protocol::Masque => "MASQUE",
             Protocol::Socks => "SOCKS",
             Protocol::Http => "HTTP",
             Protocol::Wireguard => "WireGuard",
@@ -101,7 +133,13 @@ impl Protocol {
             "anytls" => Some(Protocol::Anytls),
             "ss" | "shadowsocks" => Some(Protocol::Shadowsocks),
             "hysteria2" | "hy2" => Some(Protocol::Hysteria2),
+            "hysteria" | "hy1" | "hysteria1" => Some(Protocol::Hysteria),
             "tuic" => Some(Protocol::Tuic),
+            "shadowtls" | "shadow-tls" => Some(Protocol::Shadowtls),
+            "naive" | "naiveproxy" => Some(Protocol::Naive),
+            "ssh" => Some(Protocol::Ssh),
+            "snell" => Some(Protocol::Snell),
+            "masque" | "masque-client" | "masque_client" => Some(Protocol::Masque),
             "socks" | "socks5" => Some(Protocol::Socks),
             "http" | "https" => Some(Protocol::Http),
             "wireguard" | "wg" => Some(Protocol::Wireguard),
@@ -126,7 +164,16 @@ impl Protocol {
             return core.capabilities().anytls;
         }
         match core {
-            CoreKind::Xray => !matches!(self, Protocol::Tuic),
+            CoreKind::Xray => !matches!(
+                self,
+                Protocol::Tuic
+                    | Protocol::Shadowtls
+                    | Protocol::Naive
+                    | Protocol::Ssh
+                    | Protocol::Snell
+                    | Protocol::Hysteria
+                    | Protocol::Masque
+            ),
             CoreKind::SingBox => true,
         }
     }
@@ -140,6 +187,7 @@ impl Protocol {
             Protocol::Socks => 1080,
             Protocol::Wireguard => 51820,
             Protocol::Openvpn => 1194,
+            Protocol::Ssh => 22,
             _ => 443,
         }
     }
@@ -192,6 +240,233 @@ pub struct TlsOptions {
     /// uTLS fingerprint, e.g. `chrome`.
     pub fingerprint: Option<String>,
     pub reality: Option<RealityOptions>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ech_config: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_pem: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cert_sha256: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MultiplexProtocol {
+    #[default]
+    Smux,
+    Yamux,
+    H2mux,
+}
+
+impl MultiplexProtocol {
+    pub fn all() -> [Self; 3] {
+        [Self::Smux, Self::Yamux, Self::H2mux]
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Smux => "smux",
+            Self::Yamux => "yamux",
+            Self::H2mux => "h2mux",
+        }
+    }
+
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            Self::Smux => "smux",
+            Self::Yamux => "yamux",
+            Self::H2mux => "h2mux",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "smux" => Some(Self::Smux),
+            "yamux" => Some(Self::Yamux),
+            "h2mux" => Some(Self::H2mux),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct MultiplexOptions {
+    pub enabled: bool,
+    pub protocol: MultiplexProtocol,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_connections: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_streams: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_streams: Option<u32>,
+    pub padding: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brutal_up_mbps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brutal_down_mbps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xudp_concurrency: Option<u32>,
+}
+
+impl MultiplexOptions {
+    pub fn is_default(&self) -> bool {
+        !self.enabled
+            && self.protocol == MultiplexProtocol::Smux
+            && self.max_connections.is_none()
+            && self.min_streams.is_none()
+            && self.max_streams.is_none()
+            && !self.padding
+            && self.brutal_up_mbps.is_none()
+            && self.brutal_down_mbps.is_none()
+            && self.xudp_concurrency.is_none()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct FragmentOptions {
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packets: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub length: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval_ms: Option<String>,
+    pub record_fragment: bool,
+    pub udp_noise: bool,
+}
+
+impl FragmentOptions {
+    pub fn is_default(&self) -> bool {
+        !self.enabled
+            && self.packets.is_none()
+            && self.length.is_none()
+            && self.interval_ms.is_none()
+            && !self.record_fragment
+            && !self.udp_noise
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShadowtlsInnerProtocol {
+    Shadowsocks,
+    Vmess,
+}
+
+impl ShadowtlsInnerProtocol {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Shadowsocks => "shadowsocks",
+            Self::Vmess => "vmess",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "ss" | "shadowsocks" => Some(Self::Shadowsocks),
+            "vmess" => Some(Self::Vmess),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct ShadowtlsOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inner_protocol: Option<ShadowtlsInnerProtocol>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inner_method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inner_password: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inner_uuid: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct NaiveOptions {
+    pub quic: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quic_congestion_control: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub insecure_concurrency: Option<u32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra_headers: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct SshOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_key_passphrase: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub host_key: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub host_key_algorithms: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_version: Option<String>,
+}
+
+fn default_snell_version() -> u8 {
+    4
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct SnellOptions {
+    #[serde(default = "default_snell_version")]
+    pub version: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub obfs_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub obfs_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+}
+
+impl Default for SnellOptions {
+    fn default() -> Self {
+        Self {
+            version: default_snell_version(),
+            obfs_mode: None,
+            obfs_host: None,
+            mode: None,
+        }
+    }
+}
+
+fn default_masque_mtu() -> u16 {
+    1360
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct MasqueOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<u8>,
+    pub disable_version_fallback: bool,
+    #[serde(default = "default_masque_mtu")]
+    pub mtu: u16,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+}
+
+impl Default for MasqueOptions {
+    fn default() -> Self {
+        Self {
+            path: None,
+            version: None,
+            disable_version_fallback: false,
+            mtu: default_masque_mtu(),
+            headers: BTreeMap::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -240,6 +515,10 @@ pub enum Transport {
         host: Option<String>,
         #[serde(default)]
         headers: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_early_data: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        early_data_header_name: Option<String>,
     },
     Grpc {
         #[serde(default)]
@@ -338,6 +617,16 @@ pub struct Credentials {
     pub anytls: Option<AnytlsOptions>,
     pub openvpn: Option<OpenVpnOptions>,
     pub openconnect: Option<OpenConnectOptions>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadowtls: Option<ShadowtlsOptions>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub naive: Option<NaiveOptions>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh: Option<SshOptions>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snell: Option<SnellOptions>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub masque: Option<MasqueOptions>,
 }
 
 impl Credentials {
@@ -378,6 +667,7 @@ impl Credentials {
             &self.username,
             &self.method,
             &self.vless_encryption,
+            &self.obfs,
         ]
         .into_iter()
         .flatten()
@@ -391,6 +681,21 @@ impl Credentials {
             secret.push_str(&serde_json::to_string(options).unwrap_or_default());
         }
         if let Some(options) = &self.openconnect {
+            secret.push_str(&serde_json::to_string(options).unwrap_or_default());
+        }
+        if let Some(options) = &self.shadowtls {
+            secret.push_str(&serde_json::to_string(options).unwrap_or_default());
+        }
+        if let Some(options) = &self.naive {
+            secret.push_str(&serde_json::to_string(options).unwrap_or_default());
+        }
+        if let Some(options) = &self.ssh {
+            secret.push_str(&serde_json::to_string(options).unwrap_or_default());
+        }
+        if let Some(options) = &self.snell {
+            secret.push_str(&serde_json::to_string(options).unwrap_or_default());
+        }
+        if let Some(options) = &self.masque {
             secret.push_str(&serde_json::to_string(options).unwrap_or_default());
         }
         crate::util::sha256_bytes(secret.as_bytes())[..16].to_string()
@@ -493,6 +798,10 @@ pub struct Node {
     pub tls: TlsOptions,
     #[serde(default)]
     pub transport: Transport,
+    #[serde(default, skip_serializing_if = "MultiplexOptions::is_default")]
+    pub multiplex: MultiplexOptions,
+    #[serde(default, skip_serializing_if = "FragmentOptions::is_default")]
+    pub fragment: FragmentOptions,
     #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
@@ -528,6 +837,8 @@ impl Node {
             credentials: Credentials::default(),
             tls: TlsOptions::default(),
             transport: Transport::default(),
+            multiplex: MultiplexOptions::default(),
+            fragment: FragmentOptions::default(),
             enabled: true,
             udp: true,
             udp_over_tcp: false,
@@ -549,6 +860,8 @@ impl Node {
             credentials: Credentials::default(),
             tls: TlsOptions::default(),
             transport: Transport::default(),
+            multiplex: MultiplexOptions::default(),
+            fragment: FragmentOptions::default(),
             enabled: true,
             udp: true,
             udp_over_tcp: false,
@@ -568,7 +881,21 @@ impl Node {
     /// underlying transports such as TUIC/Hysteria2 over QUIC or WireGuard over UDP).
     pub fn transport_label(&self) -> &'static str {
         match self.protocol {
-            Protocol::Tuic | Protocol::Hysteria2 => "quic",
+            Protocol::Tuic | Protocol::Hysteria2 | Protocol::Hysteria => "quic",
+            Protocol::Masque => match self.credentials.masque.as_ref().and_then(|m| m.version) {
+                Some(1 | 2) => "tls",
+                _ => "quic",
+            },
+            Protocol::Naive => {
+                if self.credentials.naive.as_ref().is_some_and(|n| n.quic) {
+                    "quic"
+                } else {
+                    "h2"
+                }
+            }
+            Protocol::Shadowtls => "tls",
+            Protocol::Ssh => "ssh",
+            Protocol::Snell => "tcp",
             Protocol::Wireguard => "udp",
             Protocol::Openvpn => {
                 let raw = self
@@ -596,7 +923,19 @@ impl Node {
 
     /// Whether this concrete outbound can forward a UDP datagram to its destination.
     pub(crate) fn can_relay_udp(&self) -> bool {
-        self.udp && self.protocol != Protocol::Http
+        match self.protocol {
+            Protocol::Http | Protocol::Ssh => false,
+            Protocol::Naive => self.udp && self.udp_over_tcp,
+            Protocol::Shadowtls => {
+                self.udp
+                    && self
+                        .credentials
+                        .shadowtls
+                        .as_ref()
+                        .is_some_and(|s| s.inner_protocol.is_some())
+            }
+            _ => self.udp,
+        }
     }
 
     pub fn fingerprint(&self) -> String {
@@ -681,7 +1020,7 @@ pub enum TransportKind {
 }
 
 impl TransportKind {
-    pub fn all() -> [TransportKind; 6] {
+    pub fn all() -> [TransportKind; 7] {
         [
             TransportKind::Tcp,
             TransportKind::WebSocket,
@@ -689,6 +1028,7 @@ impl TransportKind {
             TransportKind::Http2,
             TransportKind::HttpUpgrade,
             TransportKind::Xhttp,
+            TransportKind::Kcp,
         ]
     }
 
@@ -762,8 +1102,22 @@ pub struct NodeDraft {
     pub uuid: String,
     pub password: String,
     pub username: String,
-    /// Shadowsocks cipher, e.g. `aes-256-gcm`.
+    /// Shadowsocks / VMess cipher, e.g. `aes-256-gcm` or `auto`.
     pub method: String,
+    pub alter_id: String,
+    pub plugin: String,
+    pub plugin_opts: String,
+    pub obfs: String,
+    pub obfs_password: String,
+    pub server_ports: String,
+    pub hop_interval_secs: String,
+    pub up_mbps: String,
+    pub down_mbps: String,
+    pub congestion_control: String,
+    pub udp_relay_mode: String,
+    pub anytls_idle_check: String,
+    pub anytls_idle_timeout: String,
+    pub anytls_min_idle: String,
     /// VLESS flow, e.g. `xtls-rprx-vision`.
     pub flow: String,
     /// VLESS client encryption string (`none` or `mlkem768x25519plus...`).
@@ -774,6 +1128,9 @@ pub struct NodeDraft {
     pub alpn: String,
     pub fingerprint: String,
     pub insecure: bool,
+    pub tls_ech_config: String,
+    pub tls_ca_pem: String,
+    pub tls_cert_sha256: String,
     pub reality_public_key: String,
     pub reality_short_id: String,
     pub reality_spider_x: String,
@@ -783,6 +1140,45 @@ pub struct NodeDraft {
     pub transport_path: String,
     pub transport_host: String,
     pub transport_service_name: String,
+    pub ws_max_early_data: String,
+    pub ws_early_data_header: String,
+    pub mux_enabled: bool,
+    pub mux_protocol: MultiplexProtocol,
+    pub mux_max_connections: String,
+    pub mux_min_streams: String,
+    pub mux_max_streams: String,
+    pub mux_padding: bool,
+    pub mux_brutal_up_mbps: String,
+    pub mux_brutal_down_mbps: String,
+    pub mux_xudp_concurrency: String,
+    pub fragment_enabled: bool,
+    pub fragment_packets: String,
+    pub fragment_length: String,
+    pub fragment_interval_ms: String,
+    pub fragment_record: bool,
+    pub fragment_udp_noise: bool,
+    pub shadowtls_inner_protocol: String,
+    pub shadowtls_inner_method: String,
+    pub shadowtls_inner_password: String,
+    pub shadowtls_inner_uuid: String,
+    pub naive_quic: bool,
+    pub naive_congestion_control: String,
+    pub naive_insecure_concurrency: String,
+    pub naive_extra_headers: String,
+    pub ssh_private_key: String,
+    pub ssh_private_key_passphrase: String,
+    pub ssh_host_key: String,
+    pub ssh_host_key_algorithms: String,
+    pub ssh_client_version: String,
+    pub snell_version: u8,
+    pub snell_obfs_mode: String,
+    pub snell_obfs_host: String,
+    pub snell_mode: String,
+    pub masque_path: String,
+    pub masque_version: String,
+    pub masque_disable_version_fallback: bool,
+    pub masque_mtu: String,
+    pub masque_headers: String,
     pub udp: bool,
     pub udp_over_tcp: bool,
     /// Comma separated tags.
@@ -817,6 +1213,20 @@ impl Default for NodeDraft {
             password: String::new(),
             username: String::new(),
             method: String::new(),
+            alter_id: "0".into(),
+            plugin: String::new(),
+            plugin_opts: String::new(),
+            obfs: String::new(),
+            obfs_password: String::new(),
+            server_ports: String::new(),
+            hop_interval_secs: String::new(),
+            up_mbps: String::new(),
+            down_mbps: String::new(),
+            congestion_control: String::new(),
+            udp_relay_mode: String::new(),
+            anytls_idle_check: String::new(),
+            anytls_idle_timeout: String::new(),
+            anytls_min_idle: String::new(),
             flow: String::new(),
             vless_encryption: String::new(),
             tls_enabled: true,
@@ -824,6 +1234,9 @@ impl Default for NodeDraft {
             alpn: String::new(),
             fingerprint: String::new(),
             insecure: false,
+            tls_ech_config: String::new(),
+            tls_ca_pem: String::new(),
+            tls_cert_sha256: String::new(),
             reality_public_key: String::new(),
             reality_short_id: String::new(),
             reality_spider_x: String::new(),
@@ -833,6 +1246,45 @@ impl Default for NodeDraft {
             transport_path: "/".into(),
             transport_host: String::new(),
             transport_service_name: String::new(),
+            ws_max_early_data: String::new(),
+            ws_early_data_header: String::new(),
+            mux_enabled: false,
+            mux_protocol: MultiplexProtocol::Smux,
+            mux_max_connections: String::new(),
+            mux_min_streams: String::new(),
+            mux_max_streams: String::new(),
+            mux_padding: false,
+            mux_brutal_up_mbps: String::new(),
+            mux_brutal_down_mbps: String::new(),
+            mux_xudp_concurrency: String::new(),
+            fragment_enabled: false,
+            fragment_packets: String::new(),
+            fragment_length: String::new(),
+            fragment_interval_ms: String::new(),
+            fragment_record: false,
+            fragment_udp_noise: false,
+            shadowtls_inner_protocol: String::new(),
+            shadowtls_inner_method: String::new(),
+            shadowtls_inner_password: String::new(),
+            shadowtls_inner_uuid: String::new(),
+            naive_quic: false,
+            naive_congestion_control: String::new(),
+            naive_insecure_concurrency: String::new(),
+            naive_extra_headers: String::new(),
+            ssh_private_key: String::new(),
+            ssh_private_key_passphrase: String::new(),
+            ssh_host_key: String::new(),
+            ssh_host_key_algorithms: String::new(),
+            ssh_client_version: String::new(),
+            snell_version: 4,
+            snell_obfs_mode: String::new(),
+            snell_obfs_host: String::new(),
+            snell_mode: String::new(),
+            masque_path: String::new(),
+            masque_version: String::new(),
+            masque_disable_version_fallback: false,
+            masque_mtu: "1360".into(),
+            masque_headers: String::new(),
             udp: true,
             udp_over_tcp: false,
             tags: String::new(),
@@ -859,36 +1311,57 @@ impl Default for NodeDraft {
 
 impl From<&Node> for NodeDraft {
     fn from(node: &Node) -> Self {
-        let (path, host, service_name, xhttp_mode) = match &node.transport {
-            Transport::WebSocket { path, host, .. }
-            | Transport::Http2 { path, host }
-            | Transport::HttpUpgrade { path, host } => (
-                path.clone(),
-                host.clone().unwrap_or_default(),
-                String::new(),
-                XhttpMode::default(),
-            ),
-            Transport::Xhttp {
-                path, host, mode, ..
-            } => (
-                path.clone(),
-                host.clone().unwrap_or_default(),
-                String::new(),
-                *mode,
-            ),
-            Transport::Grpc { service_name } => (
-                "/".into(),
-                String::new(),
-                service_name.clone(),
-                XhttpMode::default(),
-            ),
-            _ => (
-                "/".into(),
-                String::new(),
-                String::new(),
-                XhttpMode::default(),
-            ),
-        };
+        let (path, host, service_name, xhttp_mode, ws_max_early_data, ws_early_data_header) =
+            match &node.transport {
+                Transport::WebSocket {
+                    path,
+                    host,
+                    max_early_data,
+                    early_data_header_name,
+                    ..
+                } => (
+                    path.clone(),
+                    host.clone().unwrap_or_default(),
+                    String::new(),
+                    XhttpMode::default(),
+                    max_early_data.map(|v| v.to_string()).unwrap_or_default(),
+                    early_data_header_name.clone().unwrap_or_default(),
+                ),
+                Transport::Http2 { path, host } | Transport::HttpUpgrade { path, host } => (
+                    path.clone(),
+                    host.clone().unwrap_or_default(),
+                    String::new(),
+                    XhttpMode::default(),
+                    String::new(),
+                    String::new(),
+                ),
+                Transport::Xhttp {
+                    path, host, mode, ..
+                } => (
+                    path.clone(),
+                    host.clone().unwrap_or_default(),
+                    String::new(),
+                    *mode,
+                    String::new(),
+                    String::new(),
+                ),
+                Transport::Grpc { service_name } => (
+                    "/".into(),
+                    String::new(),
+                    service_name.clone(),
+                    XhttpMode::default(),
+                    String::new(),
+                    String::new(),
+                ),
+                _ => (
+                    "/".into(),
+                    String::new(),
+                    String::new(),
+                    XhttpMode::default(),
+                    String::new(),
+                    String::new(),
+                ),
+            };
         let (
             kcp_seed,
             kcp_header_type,
@@ -930,6 +1403,12 @@ impl From<&Node> for NodeDraft {
             ),
         };
         let wg = node.credentials.wireguard.clone().unwrap_or_default();
+        let anytls = node.credentials.anytls.clone().unwrap_or_default();
+        let st = node.credentials.shadowtls.clone().unwrap_or_default();
+        let naive = node.credentials.naive.clone().unwrap_or_default();
+        let ssh = node.credentials.ssh.clone().unwrap_or_default();
+        let snell = node.credentials.snell.clone().unwrap_or_default();
+        let masque = node.credentials.masque.clone().unwrap_or_default();
         Self {
             openvpn: node.credentials.openvpn.clone().unwrap_or_default(),
             openconnect: node.credentials.openconnect.clone().unwrap_or_default(),
@@ -953,6 +1432,39 @@ impl From<&Node> for NodeDraft {
             password: node.credentials.password.clone().unwrap_or_default(),
             username: node.credentials.username.clone().unwrap_or_default(),
             method: node.credentials.method.clone().unwrap_or_default(),
+            alter_id: node.credentials.alter_id.to_string(),
+            plugin: node.credentials.plugin.clone().unwrap_or_default(),
+            plugin_opts: node.credentials.plugin_opts.clone().unwrap_or_default(),
+            obfs: node.credentials.obfs.clone().unwrap_or_default(),
+            obfs_password: node.credentials.obfs_password.clone().unwrap_or_default(),
+            server_ports: node.credentials.server_ports.join(", "),
+            hop_interval_secs: node
+                .credentials
+                .hop_interval_secs
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+            up_mbps: node
+                .credentials
+                .up_mbps
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+            down_mbps: node
+                .credentials
+                .down_mbps
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+            congestion_control: node
+                .credentials
+                .congestion_control
+                .clone()
+                .unwrap_or_default(),
+            udp_relay_mode: node.credentials.udp_relay_mode.clone().unwrap_or_default(),
+            anytls_idle_check: anytls.idle_session_check_interval.unwrap_or_default(),
+            anytls_idle_timeout: anytls.idle_session_timeout.unwrap_or_default(),
+            anytls_min_idle: anytls
+                .min_idle_session
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
             flow: node.credentials.flow.clone().unwrap_or_default(),
             vless_encryption: node
                 .credentials
@@ -964,6 +1476,9 @@ impl From<&Node> for NodeDraft {
             alpn: node.tls.alpn.join(", "),
             fingerprint: node.tls.fingerprint.clone().unwrap_or_default(),
             insecure: node.tls.insecure,
+            tls_ech_config: node.tls.ech_config.clone().unwrap_or_default(),
+            tls_ca_pem: node.tls.ca_pem.clone().unwrap_or_default(),
+            tls_cert_sha256: node.tls.cert_sha256.join(", "),
             reality_public_key: node
                 .tls
                 .reality
@@ -993,6 +1508,75 @@ impl From<&Node> for NodeDraft {
             transport_path: path,
             transport_host: host,
             transport_service_name: service_name,
+            ws_max_early_data,
+            ws_early_data_header,
+            mux_enabled: node.multiplex.enabled,
+            mux_protocol: node.multiplex.protocol,
+            mux_max_connections: node
+                .multiplex
+                .max_connections
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+            mux_min_streams: node
+                .multiplex
+                .min_streams
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+            mux_max_streams: node
+                .multiplex
+                .max_streams
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+            mux_padding: node.multiplex.padding,
+            mux_brutal_up_mbps: node
+                .multiplex
+                .brutal_up_mbps
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+            mux_brutal_down_mbps: node
+                .multiplex
+                .brutal_down_mbps
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+            mux_xudp_concurrency: node
+                .multiplex
+                .xudp_concurrency
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+            fragment_enabled: node.fragment.enabled,
+            fragment_packets: node.fragment.packets.clone().unwrap_or_default(),
+            fragment_length: node.fragment.length.clone().unwrap_or_default(),
+            fragment_interval_ms: node.fragment.interval_ms.clone().unwrap_or_default(),
+            fragment_record: node.fragment.record_fragment,
+            fragment_udp_noise: node.fragment.udp_noise,
+            shadowtls_inner_protocol: st
+                .inner_protocol
+                .map(|p| p.as_str().to_string())
+                .unwrap_or_default(),
+            shadowtls_inner_method: st.inner_method.unwrap_or_default(),
+            shadowtls_inner_password: st.inner_password.unwrap_or_default(),
+            shadowtls_inner_uuid: st.inner_uuid.unwrap_or_default(),
+            naive_quic: naive.quic,
+            naive_congestion_control: naive.quic_congestion_control.unwrap_or_default(),
+            naive_insecure_concurrency: naive
+                .insecure_concurrency
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+            naive_extra_headers: format_header_lines(&naive.extra_headers),
+            ssh_private_key: ssh.private_key.unwrap_or_default(),
+            ssh_private_key_passphrase: ssh.private_key_passphrase.unwrap_or_default(),
+            ssh_host_key: ssh.host_key.join("\n"),
+            ssh_host_key_algorithms: ssh.host_key_algorithms.join(", "),
+            ssh_client_version: ssh.client_version.unwrap_or_default(),
+            snell_version: snell.version,
+            snell_obfs_mode: snell.obfs_mode.unwrap_or_default(),
+            snell_obfs_host: snell.obfs_host.unwrap_or_default(),
+            snell_mode: snell.mode.unwrap_or_default(),
+            masque_path: masque.path.unwrap_or_default(),
+            masque_version: masque.version.map(|v| v.to_string()).unwrap_or_default(),
+            masque_disable_version_fallback: masque.disable_version_fallback,
+            masque_mtu: masque.mtu.to_string(),
+            masque_headers: format_header_lines(&masque.headers),
             udp: node.udp,
             udp_over_tcp: node.udp_over_tcp,
             tags: node.tags.join(", "),
@@ -1027,15 +1611,59 @@ impl NodeDraft {
             credentials.uuid = node.credentials.uuid;
             credentials.password = node.credentials.password;
             credentials.username = node.credentials.username;
-            // VMess ciphers come from share links and are absent from the manual form.
-            if node.protocol != Protocol::Vmess {
-                credentials.method = node.credentials.method;
-            }
+            credentials.method = node.credentials.method;
             credentials.flow = node.credentials.flow;
             credentials.vless_encryption = node.credentials.vless_encryption;
             credentials.wireguard = node.credentials.wireguard;
             credentials.openvpn = node.credentials.openvpn;
             credentials.openconnect = node.credentials.openconnect;
+            match node.protocol {
+                Protocol::Vmess => {
+                    credentials.alter_id = node.credentials.alter_id;
+                }
+                Protocol::Shadowsocks => {
+                    credentials.plugin = node.credentials.plugin;
+                    credentials.plugin_opts = node.credentials.plugin_opts;
+                }
+                Protocol::Hysteria2 => {
+                    credentials.obfs = node.credentials.obfs;
+                    credentials.obfs_password = node.credentials.obfs_password;
+                    credentials.server_ports = node.credentials.server_ports;
+                    credentials.hop_interval_secs = node.credentials.hop_interval_secs;
+                    credentials.up_mbps = node.credentials.up_mbps;
+                    credentials.down_mbps = node.credentials.down_mbps;
+                }
+                Protocol::Hysteria => {
+                    credentials.obfs = node.credentials.obfs;
+                    credentials.server_ports = node.credentials.server_ports;
+                    credentials.hop_interval_secs = node.credentials.hop_interval_secs;
+                    credentials.up_mbps = node.credentials.up_mbps;
+                    credentials.down_mbps = node.credentials.down_mbps;
+                }
+                Protocol::Tuic => {
+                    credentials.congestion_control = node.credentials.congestion_control;
+                    credentials.udp_relay_mode = node.credentials.udp_relay_mode;
+                }
+                Protocol::Anytls => {
+                    credentials.anytls = node.credentials.anytls;
+                }
+                Protocol::Shadowtls => {
+                    credentials.shadowtls = node.credentials.shadowtls;
+                }
+                Protocol::Naive => {
+                    credentials.naive = node.credentials.naive;
+                }
+                Protocol::Ssh => {
+                    credentials.ssh = node.credentials.ssh;
+                }
+                Protocol::Snell => {
+                    credentials.snell = node.credentials.snell;
+                }
+                Protocol::Masque => {
+                    credentials.masque = node.credentials.masque;
+                }
+                _ => {}
+            }
             node.credentials = credentials;
             match (&mut node.transport, &original.transport) {
                 (
@@ -1065,10 +1693,6 @@ impl NodeDraft {
                     *congestion = *old_congestion;
                 }
                 _ => {}
-            }
-            // Imported HTTPS proxies can carry TLS even though the manual proxy form omits it.
-            if original.protocol.is_plain_proxy() {
-                node.tls = original.tls.clone();
             }
         }
         Ok(node)
@@ -1148,8 +1772,11 @@ impl NodeDraft {
         );
         node.source = NodeSource::Manual;
         node.udp = self.udp;
-        node.udp_over_tcp =
-            self.udp_over_tcp && matches!(protocol, Protocol::Shadowsocks | Protocol::Socks);
+        node.udp_over_tcp = self.udp_over_tcp
+            && matches!(
+                protocol,
+                Protocol::Shadowsocks | Protocol::Socks | Protocol::Naive | Protocol::Shadowtls
+            );
         node.tags = split_list(&self.tags);
 
         // --- credentials ------------------------------------------------
@@ -1157,7 +1784,11 @@ impl NodeDraft {
         match protocol {
             Protocol::Vmess | Protocol::Vless => {
                 credentials.uuid = Some(self.require_uuid()?);
-                if protocol == Protocol::Vless {
+                if protocol == Protocol::Vmess {
+                    credentials.method = none_if_empty(&self.method);
+                    credentials.alter_id =
+                        parse_optional_u32(&self.alter_id, "AlterID")?.unwrap_or(0);
+                } else {
                     let flow = self.flow.trim();
                     if !flow.is_empty() {
                         if !Self::VLESS_FLOWS.contains(&flow) {
@@ -1170,8 +1801,59 @@ impl NodeDraft {
                     credentials.vless_encryption = vless_encryption;
                 }
             }
-            Protocol::Trojan | Protocol::Hysteria2 | Protocol::Anytls => {
+            Protocol::Trojan => {
                 credentials.password = Some(self.require_password()?);
+            }
+            Protocol::Hysteria2 => {
+                credentials.password = Some(self.require_password()?);
+                credentials.obfs = none_if_empty(&self.obfs);
+                credentials.obfs_password = none_if_empty(&self.obfs_password);
+                if credentials.obfs_password.is_some() && credentials.obfs.is_none() {
+                    credentials.obfs = Some("salamander".into());
+                }
+                credentials.server_ports = split_list(&self.server_ports)
+                    .iter()
+                    .filter_map(|p| Credentials::normalize_port_hop(p))
+                    .collect();
+                credentials.hop_interval_secs =
+                    parse_optional_positive_u32(&self.hop_interval_secs, "端口跳跃间隔")?;
+                credentials.up_mbps = parse_optional_positive_u32(&self.up_mbps, "上行带宽")?;
+                credentials.down_mbps = parse_optional_positive_u32(&self.down_mbps, "下行带宽")?;
+            }
+            Protocol::Hysteria => {
+                let auth = none_if_empty(&self.password);
+                let obfs = none_if_empty(&self.obfs).or_else(|| none_if_empty(&self.obfs_password));
+                if auth.is_none() && obfs.is_none() {
+                    return Err(crate::error::Error::other(
+                        "Hysteria v1 需要填写认证密钥或混淆密钥",
+                    ));
+                }
+                credentials.password = auth;
+                credentials.obfs = obfs;
+                credentials.server_ports = split_list(&self.server_ports)
+                    .iter()
+                    .filter_map(|p| Credentials::normalize_port_hop(p))
+                    .collect();
+                credentials.hop_interval_secs =
+                    parse_optional_positive_u32(&self.hop_interval_secs, "端口跳跃间隔")?;
+                credentials.up_mbps =
+                    parse_optional_positive_u32(&self.up_mbps, "上行带宽")?.or(Some(100));
+                credentials.down_mbps =
+                    parse_optional_positive_u32(&self.down_mbps, "下行带宽")?.or(Some(100));
+            }
+            Protocol::Anytls => {
+                credentials.password = Some(self.require_password()?);
+                let idle_check = none_if_empty(&self.anytls_idle_check);
+                let idle_timeout = none_if_empty(&self.anytls_idle_timeout);
+                let min_idle =
+                    parse_optional_positive_u32(&self.anytls_min_idle, "AnyTLS 最小空闲会话")?;
+                if idle_check.is_some() || idle_timeout.is_some() || min_idle.is_some() {
+                    credentials.anytls = Some(AnytlsOptions {
+                        idle_session_check_interval: idle_check,
+                        idle_session_timeout: idle_timeout,
+                        min_idle_session: min_idle,
+                    });
+                }
             }
             Protocol::Shadowsocks => {
                 let method = self.method.trim();
@@ -1182,10 +1864,158 @@ impl NodeDraft {
                 }
                 credentials.method = Some(method.to_string());
                 credentials.password = Some(self.require_password()?);
+                credentials.plugin = none_if_empty(&self.plugin);
+                credentials.plugin_opts = none_if_empty(&self.plugin_opts);
             }
             Protocol::Tuic => {
                 credentials.uuid = Some(self.require_uuid()?);
                 credentials.password = Some(self.require_password()?);
+                credentials.congestion_control = none_if_empty(&self.congestion_control);
+                credentials.udp_relay_mode = none_if_empty(&self.udp_relay_mode);
+            }
+            Protocol::Shadowtls => {
+                credentials.password = Some(self.require_password()?);
+                let raw_inner = self.shadowtls_inner_protocol.trim();
+                let inner_protocol =
+                    if raw_inner.is_empty() || raw_inner.eq_ignore_ascii_case("none") {
+                        None
+                    } else {
+                        Some(ShadowtlsInnerProtocol::parse(raw_inner).ok_or_else(|| {
+                            crate::error::Error::other(
+                                "ShadowTLS 内层协议只支持留空、Shadowsocks 或 VMess",
+                            )
+                        })?)
+                    };
+                let (inner_method, inner_password, inner_uuid) = match inner_protocol {
+                    None => (None, None, None),
+                    Some(ShadowtlsInnerProtocol::Shadowsocks) => {
+                        let method =
+                            none_if_empty(&self.shadowtls_inner_method).ok_or_else(|| {
+                                crate::error::Error::other(
+                                    "ShadowTLS 内层 Shadowsocks 需要填写加密方式",
+                                )
+                            })?;
+                        let pass =
+                            none_if_empty(&self.shadowtls_inner_password).ok_or_else(|| {
+                                crate::error::Error::other(
+                                    "ShadowTLS 内层 Shadowsocks 需要填写密码",
+                                )
+                            })?;
+                        (Some(method), Some(pass), None)
+                    }
+                    Some(ShadowtlsInnerProtocol::Vmess) => {
+                        let raw_uuid = self.shadowtls_inner_uuid.trim();
+                        if raw_uuid.is_empty() || uuid::Uuid::parse_str(raw_uuid).is_err() {
+                            return Err(crate::error::Error::other(
+                                "ShadowTLS 内层 VMess 需要填写有效的 UUID",
+                            ));
+                        }
+                        (
+                            none_if_empty(&self.shadowtls_inner_method),
+                            None,
+                            Some(raw_uuid.to_string()),
+                        )
+                    }
+                };
+                credentials.shadowtls = Some(ShadowtlsOptions {
+                    inner_protocol,
+                    inner_method,
+                    inner_password,
+                    inner_uuid,
+                });
+            }
+            Protocol::Naive => {
+                let username = self.username.trim();
+                let password = self.password.trim();
+                if username.is_empty() || password.is_empty() {
+                    return Err(crate::error::Error::other(
+                        "NaiveProxy 需要填写用户名和密码",
+                    ));
+                }
+                credentials.username = Some(username.to_string());
+                credentials.password = Some(password.to_string());
+                credentials.naive = Some(NaiveOptions {
+                    quic: self.naive_quic,
+                    quic_congestion_control: none_if_empty(&self.naive_congestion_control),
+                    insecure_concurrency: parse_optional_positive_u32(
+                        &self.naive_insecure_concurrency,
+                        "NaiveProxy 并发连接数",
+                    )?,
+                    extra_headers: parse_header_lines(&self.naive_extra_headers),
+                });
+            }
+            Protocol::Ssh => {
+                let username = none_if_empty(&self.username).unwrap_or_else(|| "root".into());
+                let password = none_if_empty(&self.password);
+                let private_key = none_if_empty(self.ssh_private_key.trim());
+                if password.is_none() && private_key.is_none() {
+                    return Err(crate::error::Error::other("SSH 需要填写密码或私钥"));
+                }
+                credentials.username = Some(username);
+                credentials.password = password;
+                credentials.ssh = Some(SshOptions {
+                    private_key,
+                    private_key_passphrase: none_if_empty(&self.ssh_private_key_passphrase),
+                    host_key: split_lines_or_commas(&self.ssh_host_key),
+                    host_key_algorithms: split_list(&self.ssh_host_key_algorithms),
+                    client_version: none_if_empty(&self.ssh_client_version),
+                });
+            }
+            Protocol::Snell => {
+                if !matches!(self.snell_version, 4 | 6) {
+                    return Err(crate::error::Error::other("Snell 版本只支持 v4 或 v6"));
+                }
+                credentials.password = Some(self.require_password()?);
+                credentials.snell = Some(SnellOptions {
+                    version: self.snell_version,
+                    obfs_mode: none_if_empty(&self.snell_obfs_mode)
+                        .filter(|m| !m.eq_ignore_ascii_case("none")),
+                    obfs_host: none_if_empty(&self.snell_obfs_host),
+                    mode: none_if_empty(&self.snell_mode)
+                        .filter(|m| !m.eq_ignore_ascii_case("default")),
+                });
+            }
+            Protocol::Masque => {
+                let username = none_if_empty(&self.username);
+                let password = none_if_empty(&self.password);
+                if username.is_some() != password.is_some() {
+                    return Err(crate::error::Error::other(
+                        "MASQUE 用户名与密码需要同时填写，或同时留空",
+                    ));
+                }
+                let version = match self.masque_version.trim() {
+                    "" => None,
+                    "1" => Some(1),
+                    "2" => Some(2),
+                    "3" => Some(3),
+                    _ => {
+                        return Err(crate::error::Error::other(
+                            "MASQUE HTTP 版本只支持留空（默认）、1、2 或 3",
+                        ));
+                    }
+                };
+                let mtu: u16 = if self.masque_mtu.trim().is_empty() {
+                    1360
+                } else {
+                    self.masque_mtu
+                        .trim()
+                        .parse()
+                        .map_err(|_| crate::error::Error::other("MASQUE MTU 必须是整数"))?
+                };
+                if mtu < 1280 {
+                    return Err(crate::error::Error::other(
+                        "MASQUE MTU 必须在 1280–65535 之间",
+                    ));
+                }
+                credentials.username = username;
+                credentials.password = password;
+                credentials.masque = Some(MasqueOptions {
+                    path: none_if_empty(&self.masque_path),
+                    version,
+                    disable_version_fallback: self.masque_disable_version_fallback,
+                    mtu,
+                    headers: parse_header_lines(&self.masque_headers),
+                });
             }
             Protocol::Socks | Protocol::Http => {
                 let username = self.username.trim();
@@ -1252,22 +2082,36 @@ impl NodeDraft {
         let reality_spider_x = none_if_empty(self.reality_spider_x.trim());
         let reality_mldsa65_verify = none_if_empty(self.reality_mldsa65_verify.trim());
         let mut tls = TlsOptions::default();
-        if !protocol.is_plain_proxy() && protocol != Protocol::Wireguard {
-            // Hysteria2/TUIC/AnyTLS require TLS; Reality also implies TLS.
+        if !matches!(
+            protocol,
+            Protocol::Shadowsocks
+                | Protocol::Socks
+                | Protocol::Wireguard
+                | Protocol::Ssh
+                | Protocol::Snell
+        ) {
+            // Protocols that mandate TLS; Reality also implies TLS.
             tls.enabled = self.tls_enabled
                 || matches!(
                     protocol,
                     Protocol::Hysteria2
+                        | Protocol::Hysteria
                         | Protocol::Tuic
                         | Protocol::Anytls
                         | Protocol::Openvpn
                         | Protocol::Openconnect
+                        | Protocol::Shadowtls
+                        | Protocol::Naive
+                        | Protocol::Masque
                 )
                 || !reality_key.is_empty();
             tls.server_name = none_if_empty(self.sni.trim());
             tls.insecure = self.insecure;
             tls.alpn = split_list(&self.alpn);
             tls.fingerprint = none_if_empty(self.fingerprint.trim());
+            tls.ech_config = none_if_empty(self.tls_ech_config.trim());
+            tls.ca_pem = none_if_empty(self.tls_ca_pem.trim());
+            tls.cert_sha256 = split_list(&self.tls_cert_sha256);
             if !reality_key.is_empty()
                 || !reality_short.is_empty()
                 || reality_spider_x.is_some()
@@ -1299,6 +2143,11 @@ impl NodeDraft {
                 path,
                 host,
                 headers: BTreeMap::new(),
+                max_early_data: parse_optional_positive_u32(
+                    &self.ws_max_early_data,
+                    "WebSocket Early Data 字节数",
+                )?,
+                early_data_header_name: none_if_empty(&self.ws_early_data_header),
             },
             TransportKind::Grpc => {
                 if service_name.is_empty() {
@@ -1335,18 +2184,57 @@ impl NodeDraft {
         if matches!(
             protocol,
             Protocol::Hysteria2
+                | Protocol::Hysteria
                 | Protocol::Tuic
                 | Protocol::Anytls
                 | Protocol::Wireguard
                 | Protocol::Openvpn
                 | Protocol::Openconnect
+                | Protocol::Shadowtls
+                | Protocol::Naive
+                | Protocol::Ssh
+                | Protocol::Snell
+                | Protocol::Masque
         ) && !matches!(transport, Transport::Tcp)
         {
             return Err(crate::error::Error::other(
-                "Hysteria2 / TUIC / AnyTLS / WireGuard / OpenVPN / OpenConnect 使用自有传输层，不能叠加 WebSocket / gRPC 等传输",
+                "Hysteria / Hysteria2 / TUIC / AnyTLS / WireGuard / VPN / ShadowTLS / Naive / SSH / Snell / MASQUE 使用自有传输层，不能叠加 WebSocket / gRPC 等传输",
             ));
         }
         node.transport = transport;
+
+        // --- multiplex & fragment ----------------------------------------
+        node.multiplex = MultiplexOptions {
+            enabled: self.mux_enabled,
+            protocol: self.mux_protocol,
+            max_connections: parse_optional_positive_u32(
+                &self.mux_max_connections,
+                "Mux 最大连接数",
+            )?,
+            min_streams: parse_optional_positive_u32(&self.mux_min_streams, "Mux 最小流数")?,
+            max_streams: parse_optional_positive_u32(&self.mux_max_streams, "Mux 最大流数")?,
+            padding: self.mux_padding,
+            brutal_up_mbps: parse_optional_positive_u32(
+                &self.mux_brutal_up_mbps,
+                "Mux Brutal 上行带宽",
+            )?,
+            brutal_down_mbps: parse_optional_positive_u32(
+                &self.mux_brutal_down_mbps,
+                "Mux Brutal 下行带宽",
+            )?,
+            xudp_concurrency: parse_optional_positive_u32(
+                &self.mux_xudp_concurrency,
+                "XUDP 并发数",
+            )?,
+        };
+        node.fragment = FragmentOptions {
+            enabled: self.fragment_enabled,
+            packets: none_if_empty(&self.fragment_packets),
+            length: none_if_empty(&self.fragment_length),
+            interval_ms: none_if_empty(&self.fragment_interval_ms),
+            record_fragment: self.fragment_record,
+            udp_noise: self.fragment_udp_noise,
+        };
 
         if protocol.is_vpn() {
             if node.tls.reality.is_some()
@@ -1416,6 +2304,41 @@ impl NodeDraft {
         }
         Ok(password.to_string())
     }
+}
+
+pub(crate) fn parse_header_lines(raw: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            let k = k.trim();
+            let v = v.trim();
+            if !k.is_empty() && !v.is_empty() {
+                map.insert(k.to_string(), v.to_string());
+            }
+        }
+    }
+    map
+}
+
+pub(crate) fn format_header_lines(headers: &BTreeMap<String, String>) -> String {
+    headers
+        .iter()
+        .map(|(k, v)| format!("{k}: {v}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn split_lines_or_commas(value: &str) -> Vec<String> {
+    value
+        .split(['\n', '\r', ',', ';'])
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 fn parse_optional_u32(raw: &str, label: &str) -> crate::error::Result<Option<u32>> {
@@ -1700,6 +2623,8 @@ mod tests {
                 path: "/custom".into(),
                 host: Some("cdn.example.com".into()),
                 headers: BTreeMap::from([("X-Test".into(), "fixture".into())]),
+                max_early_data: Some(2048),
+                early_data_header_name: Some("Sec-WebSocket-Protocol".into()),
             },
             Transport::Grpc {
                 service_name: "proxy".into(),
@@ -1739,12 +2664,35 @@ mod tests {
             node.tls.server_name = Some("tls.example.com".into());
             node.tls.alpn = vec!["h2".into(), "http/1.1".into()];
             node.tls.fingerprint = Some("chrome".into());
+            node.tls.ech_config = Some("fixture-ech-base64".into());
+            node.tls.ca_pem =
+                Some("-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----".into());
+            node.tls.cert_sha256 = vec!["deadbeef".into()];
             node.tls.reality = Some(RealityOptions {
                 public_key: "fixture-key".into(),
                 short_id: "abcd".into(),
                 spider_x: Some("/spider".into()),
                 mldsa65_verify: Some("pqv-fixture".into()),
             });
+            node.multiplex = MultiplexOptions {
+                enabled: true,
+                protocol: MultiplexProtocol::Yamux,
+                max_connections: Some(4),
+                min_streams: Some(2),
+                max_streams: Some(16),
+                padding: true,
+                brutal_up_mbps: Some(50),
+                brutal_down_mbps: Some(200),
+                xudp_concurrency: Some(8),
+            };
+            node.fragment = FragmentOptions {
+                enabled: true,
+                packets: Some("tlshello".into()),
+                length: Some("10-50".into()),
+                interval_ms: Some("10-20".into()),
+                record_fragment: true,
+                udp_noise: true,
+            };
             node.tags = vec!["tag with spaces".into(), "other".into()];
             node.source = NodeSource::Subscription;
             node.subscription_id = Some("fixture-subscription".into());
@@ -2045,6 +2993,9 @@ mod tests {
         let hy2 = Node::new("HK-Hy2", Protocol::Hysteria2, "203.0.113.11", 443);
         assert_eq!(hy2.transport_label(), "quic");
 
+        let hy1 = Node::new("HK-Hy1", Protocol::Hysteria, "203.0.113.17", 443);
+        assert_eq!(hy1.transport_label(), "quic");
+
         let wg = Node::new("WG", Protocol::Wireguard, "203.0.113.12", 51820);
         assert_eq!(wg.transport_label(), "udp");
 
@@ -2064,10 +3015,161 @@ mod tests {
             path: "/ws".into(),
             host: None,
             headers: BTreeMap::new(),
+            max_early_data: None,
+            early_data_header_name: None,
         };
         assert_eq!(vmess.transport_label(), "ws");
 
         let anytls = Node::new("AnyTLS", Protocol::Anytls, "203.0.113.16", 443);
         assert_eq!(anytls.transport_label(), "tcp");
+
+        let masque = Node::new("Masque", Protocol::Masque, "203.0.113.18", 443);
+        assert_eq!(masque.transport_label(), "quic");
+    }
+
+    #[test]
+    fn phase2_six_protocols_validate_and_roundtrip_via_draft() {
+        assert_eq!(Protocol::all().len(), 18);
+        assert!(Protocol::Masque.is_singbox_endpoint());
+        assert!(!Protocol::Naive.is_singbox_endpoint());
+        for p in [
+            Protocol::Shadowtls,
+            Protocol::Naive,
+            Protocol::Ssh,
+            Protocol::Snell,
+            Protocol::Hysteria,
+            Protocol::Masque,
+        ] {
+            assert!(p.supported_by(CoreKind::SingBox));
+            assert!(!p.supported_by(CoreKind::Xray));
+            assert_eq!(Protocol::parse(p.as_str()), Some(p));
+        }
+
+        let shadowtls = NodeDraft {
+            protocol: Protocol::Shadowtls,
+            server: "st.example.com".into(),
+            port: 443,
+            password: "outer-secret".into(),
+            sni: "cdn.example.com".into(),
+            shadowtls_inner_protocol: "shadowsocks".into(),
+            shadowtls_inner_method: "aes-256-gcm".into(),
+            shadowtls_inner_password: "inner-secret".into(),
+            udp_over_tcp: true,
+            ..Default::default()
+        };
+        let node = shadowtls.into_node(CoreKind::SingBox).unwrap();
+        assert!(node.tls.enabled);
+        assert!(node.udp_over_tcp);
+        assert_eq!(
+            NodeDraft::from(&node)
+                .apply_to(&node, CoreKind::SingBox)
+                .unwrap(),
+            node
+        );
+
+        let naive = NodeDraft {
+            protocol: Protocol::Naive,
+            server: "naive.example.com".into(),
+            port: 443,
+            username: "alice".into(),
+            password: "fixture-password".into(),
+            naive_quic: true,
+            naive_congestion_control: "bbr".into(),
+            naive_insecure_concurrency: "4".into(),
+            naive_extra_headers: "X-Custom: ok".into(),
+            udp_over_tcp: true,
+            ..Default::default()
+        };
+        let node = naive.into_node(CoreKind::SingBox).unwrap();
+        assert_eq!(node.transport_label(), "quic");
+        assert_eq!(
+            NodeDraft::from(&node)
+                .apply_to(&node, CoreKind::SingBox)
+                .unwrap(),
+            node
+        );
+
+        let ssh = NodeDraft {
+            protocol: Protocol::Ssh,
+            server: "ssh.example.com".into(),
+            port: 22,
+            username: "deploy".into(),
+            ssh_private_key:
+                "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----"
+                    .into(),
+            ssh_private_key_passphrase: "pass".into(),
+            ssh_host_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA".into(),
+            ssh_host_key_algorithms: "ssh-ed25519".into(),
+            ssh_client_version: "SSH-2.0-OpenSSH_9.0".into(),
+            ..Default::default()
+        };
+        let node = ssh.into_node(CoreKind::SingBox).unwrap();
+        assert!(!node.tls.enabled);
+        assert_eq!(
+            NodeDraft::from(&node)
+                .apply_to(&node, CoreKind::SingBox)
+                .unwrap(),
+            node
+        );
+
+        let snell = NodeDraft {
+            protocol: Protocol::Snell,
+            server: "snell.example.com".into(),
+            port: 8443,
+            password: "psk-fixture".into(),
+            snell_version: 6,
+            snell_mode: "unshaped".into(),
+            ..Default::default()
+        };
+        let node = snell.into_node(CoreKind::SingBox).unwrap();
+        assert!(!node.tls.enabled);
+        assert_eq!(
+            NodeDraft::from(&node)
+                .apply_to(&node, CoreKind::SingBox)
+                .unwrap(),
+            node
+        );
+
+        let hy1 = NodeDraft {
+            protocol: Protocol::Hysteria,
+            server: "hy1.example.com".into(),
+            port: 443,
+            password: "hy1-auth".into(),
+            obfs: "xplus-key".into(),
+            server_ports: "20000-20010".into(),
+            hop_interval_secs: "30".into(),
+            ..Default::default()
+        };
+        let node = hy1.into_node(CoreKind::SingBox).unwrap();
+        assert_eq!(node.credentials.up_mbps, Some(100));
+        assert_eq!(node.credentials.down_mbps, Some(100));
+        assert_eq!(
+            NodeDraft::from(&node)
+                .apply_to(&node, CoreKind::SingBox)
+                .unwrap(),
+            node
+        );
+
+        let masque = NodeDraft {
+            protocol: Protocol::Masque,
+            server: "masque.example.com".into(),
+            port: 443,
+            username: "u".into(),
+            password: "p".into(),
+            masque_path: "/.well-known/masque/udp/{target_host}/{target_port}/".into(),
+            masque_version: "3".into(),
+            masque_disable_version_fallback: true,
+            masque_mtu: "1360".into(),
+            masque_headers: "User-Agent: xrose".into(),
+            ..Default::default()
+        };
+        let node = masque.into_node(CoreKind::SingBox).unwrap();
+        assert!(node.tls.enabled);
+        assert_eq!(
+            NodeDraft::from(&node)
+                .apply_to(&node, CoreKind::SingBox)
+                .unwrap(),
+            node
+        );
     }
 }

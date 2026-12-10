@@ -210,14 +210,28 @@ impl CoreAdapter for XrayAdapter {
                 ));
                 continue;
             }
-            match node_outbound(node, ctx.core_version.as_ref(), &mut warnings) {
-                Ok(value) => outbounds.push(value),
+            match compile_xray_node_outbounds(
+                node,
+                None,
+                None,
+                ctx.core_version.as_ref(),
+                &mut warnings,
+            ) {
+                Ok((value, frag_opt)) => {
+                    outbounds.push(value);
+                    if let Some(frag) = frag_opt {
+                        outbounds.push(frag);
+                    }
+                }
                 Err(err) => warnings.push(format!("节点“{}”编译失败：{err}", node.name)),
             }
         }
         let mut valid_tags: std::collections::HashSet<String> = outbounds
             .iter()
-            .filter_map(|o| o["tag"].as_str().map(str::to_owned))
+            .filter_map(|o| {
+                let tag = o["tag"].as_str()?;
+                (!tag.starts_with("frag-")).then(|| tag.to_owned())
+            })
             .collect();
         compile_xray_chains(
             model,
@@ -905,7 +919,13 @@ fn compile_probe_with_inbounds(hops: &[Node], inbounds: Vec<Value>) -> Result<Va
     let outbounds = if hops.is_empty() {
         vec![json!({"protocol": "freedom", "tag": "direct", "settings": {}})]
     } else if hops.len() == 1 {
-        vec![node_outbound(&hops[0], None, &mut Vec::new())?]
+        let (outbound, frag_opt) =
+            compile_xray_node_outbounds(&hops[0], None, None, None, &mut Vec::new())?;
+        let mut built = vec![outbound];
+        if let Some(frag) = frag_opt {
+            built.push(frag);
+        }
+        built
     } else {
         // Place the landing hop at outbounds[0] (Xray's default routing target)
         // and the entry hop at outbounds.last() (where bind_probe_interface binds).
@@ -913,15 +933,20 @@ fn compile_probe_with_inbounds(hops: &[Node], inbounds: Vec<Value>) -> Result<Va
         let mut built = Vec::with_capacity(hops.len());
         let mut prev_tag: Option<String> = None;
         for (idx, node) in hops.iter().enumerate() {
-            let mut outbound = node_outbound(node, None, &mut Vec::new())?;
             let tag = if idx == last_idx {
                 node.outbound_tag()
             } else {
                 format!("probe-hop-{idx}")
             };
-            outbound["tag"] = json!(tag);
-            if let Some(proxy_tag) = &prev_tag {
-                set_xray_dialer_proxy(&mut outbound, proxy_tag);
+            let (outbound, frag_opt) = compile_xray_node_outbounds(
+                node,
+                Some(&tag),
+                prev_tag.as_deref(),
+                None,
+                &mut Vec::new(),
+            )?;
+            if let Some(frag) = frag_opt {
+                built.push(frag);
             }
             built.push(outbound);
             prev_tag = Some(tag);
@@ -1076,16 +1101,23 @@ fn compile_xray_chains(
             let mut compile_err = None;
             let last_idx = trailing_nodes.len() - 1;
             for (idx, hop_node) in trailing_nodes.iter().enumerate() {
-                match node_outbound(hop_node, core_version, warnings) {
-                    Ok(mut cloned) => {
-                        let tag = if idx == last_idx {
-                            chain.outbound_tag()
-                        } else {
-                            format!("chain-hop-{}-{}", chain.id, idx + 1)
-                        };
-                        cloned["tag"] = json!(tag);
-                        set_xray_dialer_proxy(&mut cloned, &prev_tag);
+                let tag = if idx == last_idx {
+                    chain.outbound_tag()
+                } else {
+                    format!("chain-hop-{}-{}", chain.id, idx + 1)
+                };
+                match compile_xray_node_outbounds(
+                    hop_node,
+                    Some(&tag),
+                    Some(&prev_tag),
+                    core_version,
+                    warnings,
+                ) {
+                    Ok((cloned, frag_opt)) => {
                         staged.push(cloned);
+                        if let Some(frag) = frag_opt {
+                            staged.push(frag);
+                        }
                         prev_tag = tag;
                     }
                     Err(err) => {
@@ -1155,6 +1187,60 @@ fn is_private_or_local_host(host: &str) -> bool {
         }
         Err(_) => false,
     }
+}
+
+fn compile_xray_node_outbounds(
+    node: &Node,
+    tag_override: Option<&str>,
+    upstream_detour: Option<&str>,
+    core_version: Option<&semver::Version>,
+    warnings: &mut Vec<String>,
+) -> Result<(Value, Option<Value>)> {
+    let public_tag = tag_override
+        .map(str::to_owned)
+        .unwrap_or_else(|| node.outbound_tag());
+    let mut outbound = node_outbound(node, core_version, warnings)?;
+    outbound["tag"] = json!(public_tag);
+
+    let legacy_fragment = is_xray_before(core_version, 26, 0, 0)
+        && (node.fragment.enabled || node.fragment.record_fragment);
+    if legacy_fragment {
+        if node.protocol == Protocol::Hysteria2 {
+            warnings.push(format!(
+                "节点“{}”使用 Hysteria2 (UDP/QUIC)，已忽略 TCP 分片",
+                node.name
+            ));
+            if let Some(proxy_tag) = upstream_detour {
+                set_xray_dialer_proxy(&mut outbound, proxy_tag);
+            }
+            return Ok((outbound, None));
+        }
+        let frag_tag = format!("frag-{public_tag}");
+        let mut frag_outbound = json!({
+            "tag": frag_tag,
+            "protocol": "freedom",
+            "settings": {
+                "fragment": {
+                    "packets": node.fragment.packets.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or("tlshello"),
+                    "length": node.fragment.length.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or("10-50"),
+                    "interval": node.fragment.interval_ms.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or("10-20")
+                }
+            },
+            "streamSettings": {
+                "sockopt": {}
+            }
+        });
+        set_xray_dialer_proxy(&mut outbound, &frag_tag);
+        if let Some(proxy_tag) = upstream_detour {
+            set_xray_dialer_proxy(&mut frag_outbound, proxy_tag);
+        }
+        return Ok((outbound, Some(frag_outbound)));
+    }
+
+    if let Some(proxy_tag) = upstream_detour {
+        set_xray_dialer_proxy(&mut outbound, proxy_tag);
+    }
+    Ok((outbound, None))
 }
 
 fn node_outbound(
@@ -1297,6 +1383,12 @@ fn node_outbound(
                 .as_ref()
                 .ok_or_else(|| Error::config("WireGuard 缺少密钥和地址配置"))?;
             wg.validate()?;
+            if node.multiplex.enabled {
+                warnings.push(format!(
+                    "节点“{}”使用 WireGuard，不支持多路复用 (Mux)，已忽略",
+                    node.name
+                ));
+            }
             return Ok(
                 json!({"tag":node.outbound_tag(),"protocol":"wireguard","settings":{
                 "secretKey":wg.private_key,"address":wg.addresses,"mtu":wg.mtu,"reserved":wg.reserved,"noKernelTun":true,
@@ -1345,6 +1437,7 @@ fn node_outbound(
             if let Some(fp) = node.tls.fingerprint.as_deref().filter(|s| !s.is_empty()) {
                 tls["fingerprint"] = json!(fp);
             }
+            apply_xray_tls_enhancements(&mut tls, &node.tls);
             stream.insert("tlsSettings".into(), tls);
 
             let mut finalmask = Map::new();
@@ -1376,6 +1469,15 @@ fn node_outbound(
                     }
                 }));
             }
+            if node.fragment.udp_noise && !is_xray_before(core_version, 26, 0, 0) {
+                udp_masks.push(xray_udp_noise_mask(&node.fragment));
+            }
+            if node.fragment.enabled || node.fragment.record_fragment {
+                warnings.push(format!(
+                    "节点“{}”使用 Hysteria2 (UDP/QUIC)，已忽略 TCP 分片",
+                    node.name
+                ));
+            }
             if !udp_masks.is_empty() {
                 finalmask.insert("udp".into(), json!(udp_masks));
             }
@@ -1393,10 +1495,25 @@ fn node_outbound(
             if !finalmask.is_empty() {
                 stream.insert("finalmask".into(), Value::Object(finalmask));
             }
+            if node.multiplex.enabled {
+                warnings.push(format!(
+                    "节点“{}”使用 Hysteria2，不支持多路复用 (Mux)，已忽略",
+                    node.name
+                ));
+            }
             outbound["streamSettings"] = Value::Object(stream);
             return Ok(outbound);
         }
-        Protocol::Tuic | Protocol::Anytls | Protocol::Openvpn | Protocol::Openconnect => {
+        Protocol::Tuic
+        | Protocol::Anytls
+        | Protocol::Openvpn
+        | Protocol::Openconnect
+        | Protocol::Shadowtls
+        | Protocol::Naive
+        | Protocol::Ssh
+        | Protocol::Snell
+        | Protocol::Hysteria
+        | Protocol::Masque => {
             return Err(Error::other(format!(
                 "{} 仅 sing-box 支持",
                 node.protocol.display_name()
@@ -1405,14 +1522,146 @@ fn node_outbound(
         Protocol::Chain => return Err(Error::config("代理链不能直接作为单跳出站编译")),
     };
 
+    apply_xray_mux(&mut outbound, node, warnings);
+    let has_finalmask =
+        node.fragment.enabled || node.fragment.record_fragment || node.fragment.udp_noise;
     if !node.protocol.is_plain_proxy()
         || node.tls.enabled
         || node.tls.reality.is_some()
         || node.transport != Transport::Tcp
+        || has_finalmask
     {
-        outbound["streamSettings"] = stream_settings(node, core_version)?;
+        outbound["streamSettings"] = stream_settings(node, core_version, warnings)?;
     }
     Ok(outbound)
+}
+
+fn apply_xray_mux(outbound: &mut Value, node: &Node, warnings: &mut Vec<String>) {
+    let mux = &node.multiplex;
+    if !mux.enabled {
+        return;
+    }
+    if !matches!(
+        node.protocol,
+        Protocol::Vmess
+            | Protocol::Vless
+            | Protocol::Trojan
+            | Protocol::Shadowsocks
+            | Protocol::Socks
+            | Protocol::Http
+    ) {
+        warnings.push(format!(
+            "节点“{}”开启了多路复用 (Mux)，协议 {} 不支持，已忽略",
+            node.name,
+            node.protocol.display_name()
+        ));
+        return;
+    }
+    if mux.padding || mux.brutal_up_mbps.is_some() || mux.brutal_down_mbps.is_some() {
+        warnings.push(format!(
+            "节点“{}”的 Mux Padding / TCP Brutal 参数仅 sing-box 支持，Xray 已忽略",
+            node.name
+        ));
+    }
+    let has_vless_flow = node.protocol == Protocol::Vless
+        && node
+            .credentials
+            .flow
+            .as_deref()
+            .is_some_and(|f| !f.trim().is_empty());
+    if has_vless_flow {
+        if let Some(xudp) = mux.xudp_concurrency.filter(|v| *v > 0) {
+            warnings.push(format!(
+                "节点“{}”启用了 VLESS Flow，Xray 已将 TCP Mux 设为 -1 并启用 xudpConcurrency ({xudp})",
+                node.name
+            ));
+            outbound["mux"] = json!({
+                "enabled": true,
+                "concurrency": -1,
+                "xudpConcurrency": xudp,
+                "xudpProxyUDP443": "reject"
+            });
+        } else {
+            warnings.push(format!(
+                "节点“{}”启用了 VLESS Flow，Xray 不支持同时开启 TCP Mux，已忽略",
+                node.name
+            ));
+        }
+        return;
+    }
+    let concurrency = mux
+        .max_connections
+        .or(mux.max_streams)
+        .unwrap_or(8)
+        .clamp(1, 1024);
+    let mut obj = json!({
+        "enabled": true,
+        "concurrency": concurrency
+    });
+    if let Some(xudp) = mux.xudp_concurrency.filter(|v| *v > 0) {
+        obj["xudpConcurrency"] = json!(xudp);
+        obj["xudpProxyUDP443"] = json!("reject");
+    }
+    outbound["mux"] = obj;
+}
+
+fn apply_xray_tls_enhancements(tls_obj: &mut Value, tls: &crate::model::TlsOptions) {
+    if let Some(ech) = tls.ech_config.as_deref().filter(|s| !s.trim().is_empty()) {
+        tls_obj["echConfigList"] = json!(ech.trim());
+    }
+    if let Some(ca) = tls.ca_pem.as_deref().filter(|s| !s.trim().is_empty()) {
+        tls_obj["certificates"] = json!([{
+            "usage": "verify",
+            "certificate": ca.trim().lines().collect::<Vec<_>>()
+        }]);
+    }
+    let pins: Vec<String> = tls
+        .cert_sha256
+        .iter()
+        .filter_map(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let hex_candidate: String = trimmed
+                .chars()
+                .filter(|c| *c != ':' && !c.is_whitespace())
+                .collect();
+            if hex_candidate.len() == 64 && hex_candidate.bytes().all(|b| b.is_ascii_hexdigit()) {
+                Some(hex_candidate.to_ascii_lowercase())
+            } else if let Some(bytes) = crate::util::decode_base64_any(trimmed) {
+                Some(hex::encode(bytes))
+            } else {
+                Some(trimmed.to_string())
+            }
+        })
+        .collect();
+    if !pins.is_empty() {
+        tls_obj["pinnedPeerCertSha256"] = json!(pins.join(","));
+    }
+}
+
+fn xray_udp_noise_mask(frag: &crate::model::FragmentOptions) -> Value {
+    let rand_len = frag
+        .length
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("10-50");
+    let delay = frag
+        .interval_ms
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("10-20");
+    json!({
+        "type": "noise",
+        "settings": {
+            "reset": 0,
+            "noise": [{
+                "rand": rand_len,
+                "delay": delay
+            }]
+        }
+    })
 }
 
 fn auth_users(cred: &crate::model::Credentials) -> Value {
@@ -1423,17 +1672,43 @@ fn auth_users(cred: &crate::model::Credentials) -> Value {
     }
 }
 
-fn stream_settings(node: &Node, core_version: Option<&semver::Version>) -> Result<Value> {
+fn stream_settings(
+    node: &Node,
+    core_version: Option<&semver::Version>,
+    warnings: &mut Vec<String>,
+) -> Result<Value> {
     let mut stream = Map::new();
-    let mut kcp_finalmask_udp: Option<Vec<Value>> = None;
+    let mut finalmask_udp: Vec<Value> = Vec::new();
+    let mut finalmask_tcp: Vec<Value> = Vec::new();
     let (network, settings) = match &node.transport {
         Transport::Tcp => ("tcp", Value::Null),
         Transport::WebSocket {
             path,
             host,
             headers,
+            max_early_data,
+            early_data_header_name,
         } => {
-            let mut value = json!({"path": path});
+            let (clean_path, extracted_ed) = super::singbox::extract_ws_early_data(path);
+            let effective_path =
+                if let Some(ed) = max_early_data.or(extracted_ed).filter(|v| *v > 0) {
+                    if clean_path.contains('?') {
+                        format!("{clean_path}&ed={ed}")
+                    } else {
+                        format!("{clean_path}?ed={ed}")
+                    }
+                } else {
+                    path.clone()
+                };
+            if let Some(header) = early_data_header_name.as_deref().filter(|s| {
+                !s.trim().is_empty() && !s.eq_ignore_ascii_case("Sec-WebSocket-Protocol")
+            }) {
+                warnings.push(format!(
+                    "节点“{}”配置了自定义 Early Data 请求头“{header}”，Xray 仅支持 Sec-WebSocket-Protocol (?ed=)",
+                    node.name
+                ));
+            }
+            let mut value = json!({"path": effective_path});
             if let Some(host) = host {
                 if !host.is_empty() {
                     value["headers"] = json!({"Host": host});
@@ -1550,10 +1825,10 @@ fn stream_settings(node: &Node, core_version: Option<&semver::Version>) -> Resul
                 if let Some(seed_val) = sd {
                     settings.insert("seed".into(), json!(seed_val));
                 }
-                kcp_finalmask_udp = Some(vec![json!({
+                finalmask_udp.push(json!({
                     "type": "mkcp-legacy",
                     "settings": Value::Object(settings)
-                })]);
+                }));
             }
             ("kcp", Value::Object(map))
         }
@@ -1594,10 +1869,40 @@ fn stream_settings(node: &Node, core_version: Option<&semver::Version>) -> Resul
         if let Some(fp) = &node.tls.fingerprint {
             tls["fingerprint"] = json!(fp);
         }
+        apply_xray_tls_enhancements(&mut tls, &node.tls);
         stream.insert("tlsSettings".into(), tls);
     }
-    if let Some(udp_masks) = kcp_finalmask_udp {
-        stream.insert("finalmask".into(), json!({"udp": udp_masks}));
+
+    if !is_xray_before(core_version, 26, 0, 0) {
+        if node.fragment.enabled || node.fragment.record_fragment {
+            finalmask_tcp.push(json!({
+                "type": "fragment",
+                "settings": {
+                    "packets": node.fragment.packets.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or("tlshello"),
+                    "length": node.fragment.length.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or("10-50"),
+                    "delay": node.fragment.interval_ms.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or("10-20")
+                }
+            }));
+        }
+        if node.fragment.udp_noise {
+            finalmask_udp.push(xray_udp_noise_mask(&node.fragment));
+        }
+    } else if node.fragment.udp_noise {
+        warnings.push(format!(
+            "节点“{}”开启了 UDP Noise 干扰包，需要 Xray 26.0.0 或更新版本，已忽略",
+            node.name
+        ));
+    }
+
+    let mut finalmask = Map::new();
+    if !finalmask_tcp.is_empty() {
+        finalmask.insert("tcp".into(), json!(finalmask_tcp));
+    }
+    if !finalmask_udp.is_empty() {
+        finalmask.insert("udp".into(), json!(finalmask_udp));
+    }
+    if !finalmask.is_empty() {
+        stream.insert("finalmask".into(), Value::Object(finalmask));
     }
     Ok(Value::Object(stream))
 }
@@ -2505,5 +2810,170 @@ mod tests {
                 .iter()
                 .any(|w| w.contains("PlainPublic") && w.contains("26.9.9+"))
         );
+    }
+
+    #[test]
+    fn phase2_xray_mux_tls_finalmask_legacy_fragment_ws_ed_and_exclusions() {
+        use crate::model::{FragmentOptions, MultiplexOptions, MultiplexProtocol};
+        let (mut model, settings, mut ctx) = sample();
+        model.nodes.clear();
+        for g in &mut model.groups {
+            g.members.clear();
+            g.selected = None;
+        }
+
+        // 1. Standard VLESS + Mux + XUDP + ECH/CA/SHA256 + Fragment/Noise + WS ED
+        let mut ws_vless = Node::new("Xray-WS-Mux", Protocol::Vless, "ws.example.com", 443);
+        ws_vless.credentials.uuid = Some("11111111-2222-3333-4444-555555555555".into());
+        ws_vless.tls.enabled = true;
+        ws_vless.tls.ech_config = Some("AQIDBA==".into());
+        ws_vless.tls.ca_pem =
+            Some("-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----".into());
+        ws_vless.tls.cert_sha256 = vec![crate::util::encode_base64(&[0xab; 32])];
+        ws_vless.transport = Transport::WebSocket {
+            path: "/ws".into(),
+            host: Some("cdn.example.com".into()),
+            headers: std::collections::BTreeMap::new(),
+            max_early_data: Some(2048),
+            early_data_header_name: Some("X-Custom-ED".into()),
+        };
+        ws_vless.multiplex = MultiplexOptions {
+            enabled: true,
+            protocol: MultiplexProtocol::Smux,
+            max_connections: Some(6),
+            padding: true,
+            xudp_concurrency: Some(8),
+            ..Default::default()
+        };
+        ws_vless.fragment = FragmentOptions {
+            enabled: true,
+            packets: Some("1-3".into()),
+            length: Some("20-40".into()),
+            interval_ms: Some("5-15".into()),
+            record_fragment: false,
+            udp_noise: true,
+        };
+
+        // 2. Vision VLESS with xudp_concurrency sets concurrency = -1
+        let mut vision = Node::new("Vision-XUDP", Protocol::Vless, "v.example.com", 443);
+        vision.credentials.uuid = Some("22222222-2222-3333-4444-555555555555".into());
+        vision.credentials.flow = Some("xtls-rprx-vision".into());
+        vision.tls.enabled = true;
+        vision.multiplex = MultiplexOptions {
+            enabled: true,
+            xudp_concurrency: Some(16),
+            ..Default::default()
+        };
+
+        // 3. mKCP + udp_noise merges into finalmask.udp
+        let mut kcp_noise = Node::new("KCP-Noise", Protocol::Vmess, "k.example.com", 20000);
+        kcp_noise.credentials.uuid = Some("33333333-2222-3333-4444-555555555555".into());
+        kcp_noise.transport = Transport::Kcp {
+            seed: Some("seed1".into()),
+            header_type: Some("dtls".into()),
+            header_domain: None,
+            mtu: None,
+            tti: None,
+            uplink_capacity: None,
+            downlink_capacity: None,
+            congestion: None,
+        };
+        kcp_noise.fragment.udp_noise = true;
+
+        // 4. sing-box-only protocols skipped on Xray with warning
+        let mut naive = Node::new("Naive-Skip", Protocol::Naive, "naive.example.com", 443);
+        naive.credentials.username = Some("u".into());
+        naive.credentials.password = Some("p".into());
+        naive.tls.enabled = true;
+
+        model.add_nodes([
+            ws_vless.clone(),
+            vision.clone(),
+            kcp_noise.clone(),
+            naive.clone(),
+        ]);
+
+        ctx.core_version = Some(semver::Version::new(26, 2, 0));
+        let v26 = XrayAdapter.compile(&model, &settings, &ctx).unwrap();
+        let outs = v26.json["outbounds"].as_array().unwrap();
+
+        let ws_out = outs
+            .iter()
+            .find(|o| o["tag"] == ws_vless.outbound_tag())
+            .unwrap();
+        assert_eq!(ws_out["mux"]["enabled"], true);
+        assert_eq!(ws_out["mux"]["concurrency"], 6);
+        assert_eq!(ws_out["mux"]["xudpConcurrency"], 8);
+        assert_eq!(
+            ws_out["streamSettings"]["wsSettings"]["path"],
+            "/ws?ed=2048"
+        );
+        assert_eq!(
+            ws_out["streamSettings"]["tlsSettings"]["echConfigList"],
+            "AQIDBA=="
+        );
+        assert!(
+            ws_out["streamSettings"]["tlsSettings"]["certificates"][0]["certificate"].is_array()
+        );
+        assert_eq!(
+            ws_out["streamSettings"]["tlsSettings"]["pinnedPeerCertSha256"],
+            "ab".repeat(32)
+        );
+        assert_eq!(
+            ws_out["streamSettings"]["finalmask"]["tcp"][0]["type"],
+            "fragment"
+        );
+        assert_eq!(
+            ws_out["streamSettings"]["finalmask"]["tcp"][0]["settings"]["delay"],
+            "5-15"
+        );
+        assert_eq!(
+            ws_out["streamSettings"]["finalmask"]["udp"][0]["type"],
+            "noise"
+        );
+        assert!(
+            v26.warnings
+                .iter()
+                .any(|w| w.contains("X-Custom-ED") || w.contains("Early Data"))
+        );
+        assert!(v26.warnings.iter().any(|w| w.contains("NaiveProxy")));
+
+        let vision_out = outs
+            .iter()
+            .find(|o| o["tag"] == vision.outbound_tag())
+            .unwrap();
+        assert_eq!(vision_out["mux"]["concurrency"], -1);
+        assert_eq!(vision_out["mux"]["xudpConcurrency"], 16);
+
+        let kcp_out = outs
+            .iter()
+            .find(|o| o["tag"] == kcp_noise.outbound_tag())
+            .unwrap();
+        let udp_masks = kcp_out["streamSettings"]["finalmask"]["udp"]
+            .as_array()
+            .unwrap();
+        assert_eq!(udp_masks[0]["type"], "mkcp-legacy");
+        assert_eq!(udp_masks[1]["type"], "noise");
+
+        // Legacy < 26.0.0 uses freedom frag- outbound + sockopt.dialerProxy
+        ctx.core_version = Some(semver::Version::new(25, 12, 8));
+        let v25 = XrayAdapter.compile(&model, &settings, &ctx).unwrap();
+        let outs_25 = v25.json["outbounds"].as_array().unwrap();
+        let ws_25 = outs_25
+            .iter()
+            .find(|o| o["tag"] == ws_vless.outbound_tag())
+            .unwrap();
+        let expected_frag_tag = format!("frag-{}", ws_vless.outbound_tag());
+        assert_eq!(
+            ws_25["streamSettings"]["sockopt"]["dialerProxy"],
+            expected_frag_tag
+        );
+        let frag_out = outs_25
+            .iter()
+            .find(|o| o["tag"] == expected_frag_tag)
+            .unwrap();
+        assert_eq!(frag_out["protocol"], "freedom");
+        assert_eq!(frag_out["settings"]["fragment"]["packets"], "1-3");
+        assert_eq!(frag_out["settings"]["fragment"]["interval"], "5-15");
     }
 }

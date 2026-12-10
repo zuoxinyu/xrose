@@ -123,6 +123,9 @@ impl Matchers {
         push("port", &self.ports);
         push("src-port", &self.source_ports);
         push("process", &self.process_names);
+        push("path", &self.process_paths);
+        push("inbound", &self.inbound_tags);
+        push("protocol", &self.protocols);
         push("rule-set", &self.rule_sets);
         if let Some(net) = self.network {
             parts.push(format!("net:{}", net.as_str()));

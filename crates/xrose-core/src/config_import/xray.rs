@@ -353,6 +353,25 @@ fn parse_xray_outbound(
     if let Some(stream) = outbound.get("streamSettings") {
         parse_xray_stream(stream, tag, &mut node, warnings);
     }
+    if let Some(mux) = outbound.get("mux")
+        && mux.get("enabled").and_then(Value::as_bool).unwrap_or(false)
+    {
+        let concurrency = mux.get("concurrency").and_then(Value::as_i64);
+        let xudp_concurrency = mux.get("xudpConcurrency").and_then(Value::as_i64);
+        let max_connections = concurrency
+            .filter(|v| *v > 0)
+            .and_then(|v| u32::try_from(v).ok())
+            .or_else(|| {
+                xudp_concurrency
+                    .filter(|v| *v > 0)
+                    .and_then(|v| u32::try_from(v).ok())
+            });
+        node.multiplex = crate::model::MultiplexOptions {
+            enabled: true,
+            max_connections,
+            ..Default::default()
+        };
+    }
 
     Ok(node)
 }
@@ -420,6 +439,37 @@ fn parse_xray_stream(stream: &Value, tag: &str, node: &mut Node, warnings: &mut 
     let mut mask_kcp_domain: Option<String> = None;
     let mut mask_kcp_seed: Option<String> = None;
     if let Some(finalmask) = stream.get("finalmask") {
+        if let Some(tcp_list) = finalmask.get("tcp").and_then(Value::as_array) {
+            for mask in tcp_list {
+                let kind = mask
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                if kind == "fragment" {
+                    let settings = mask.get("settings");
+                    node.fragment.enabled = true;
+                    node.fragment.packets = settings
+                        .and_then(|s| s.get("packets"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    node.fragment.length = settings
+                        .and_then(|s| s.get("length"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    node.fragment.interval_ms = settings
+                        .and_then(|s| s.get("interval"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                }
+            }
+        }
         if let Some(udp_list) = finalmask.get("udp").and_then(Value::as_array) {
             for mask in udp_list {
                 let kind = mask
@@ -451,6 +501,9 @@ fn parse_xray_stream(stream: &Value, tag: &str, node: &mut Node, warnings: &mut 
                             .and_then(|s| s.get("password"))
                             .and_then(Value::as_str)
                             .map(str::to_string);
+                    }
+                    "noise" => {
+                        node.fragment.udp_noise = true;
                     }
                     "mkcp-legacy" => {
                         mask_kcp_header = mask_kcp_header.or_else(|| {
@@ -525,11 +578,18 @@ fn parse_xray_stream(stream: &Value, tag: &str, node: &mut Node, warnings: &mut 
         "hysteria" if node.protocol == Protocol::Hysteria2 => Transport::Tcp,
         "ws" => {
             let ws = stream.get("wsSettings");
-            let path = ws
+            let raw_path = ws
                 .and_then(|s| s.get("path"))
                 .and_then(Value::as_str)
-                .unwrap_or("/")
-                .to_string();
+                .unwrap_or("/");
+            let (clean_path, extracted_ed) =
+                crate::adapters::singbox::extract_ws_early_data(raw_path);
+            let max_early_data = extracted_ed.or_else(|| {
+                ws.and_then(|s| s.get("ed"))
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .filter(|v| *v > 0)
+            });
             let mut headers = BTreeMap::new();
             if let Some(map) = ws.and_then(|s| s.get("headers")).and_then(Value::as_object) {
                 for (k, v) in map {
@@ -545,9 +605,15 @@ fn parse_xray_stream(stream: &Value, tag: &str, node: &mut Node, warnings: &mut 
                 .or_else(|| headers.get("Host").cloned())
                 .or_else(|| headers.get("host").cloned());
             Transport::WebSocket {
-                path,
+                path: if clean_path.is_empty() {
+                    "/".into()
+                } else {
+                    clean_path
+                },
                 host,
                 headers,
+                max_early_data,
+                early_data_header_name: max_early_data.map(|_| "Sec-WebSocket-Protocol".into()),
             }
         }
         "grpc" => Transport::Grpc {
@@ -710,6 +776,36 @@ fn parse_xray_stream(stream: &Value, tag: &str, node: &mut Node, warnings: &mut 
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                     .map(str::to_string);
+                node.tls.ech_config = tls
+                    .get("echConfigList")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                if let Some(sha) = tls
+                    .get("pinnedPeerCertSha256")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    node.tls.cert_sha256.push(sha.to_string());
+                }
+                if let Some(certs) = tls.get("certificates").and_then(Value::as_array) {
+                    let pem: Vec<String> = certs
+                        .iter()
+                        .filter(|c| {
+                            c.get("usage")
+                                .and_then(Value::as_str)
+                                .is_none_or(|u| u.eq_ignore_ascii_case("verify"))
+                        })
+                        .filter_map(|c| c.get("certificate").and_then(Value::as_array))
+                        .flat_map(|lines| lines.iter().filter_map(Value::as_str))
+                        .map(str::to_string)
+                        .collect();
+                    if !pem.is_empty() {
+                        node.tls.ca_pem = Some(pem.join("\n"));
+                    }
+                }
             }
         }
         "reality" => {

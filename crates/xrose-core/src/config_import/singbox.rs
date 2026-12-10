@@ -29,11 +29,65 @@ pub(crate) fn parse(root: &Value) -> Result<ParsedConfig> {
     let mut raw_groups: Vec<&Value> = Vec::new();
     let mut raw_group_members: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
+    let mut shadowtls_by_tag: BTreeMap<String, &Value> = BTreeMap::new();
+    let mut consumed_shadowtls: BTreeSet<String> = BTreeSet::new();
+    for key in ["outbounds", "endpoints"] {
+        if let Some(items) = root.get(key).and_then(Value::as_array) {
+            for item in items {
+                let kind = item.get("type").and_then(Value::as_str).unwrap_or_default();
+                let tag = item.get("tag").and_then(Value::as_str).unwrap_or_default();
+                if kind == "shadowtls" && !tag.is_empty() {
+                    shadowtls_by_tag.insert(tag.to_string(), item);
+                }
+            }
+        }
+    }
+    for key in ["outbounds", "endpoints"] {
+        if let Some(items) = root.get(key).and_then(Value::as_array) {
+            for item in items {
+                let kind = item.get("type").and_then(Value::as_str).unwrap_or_default();
+                if matches!(kind, "shadowsocks" | "vmess")
+                    && let Some(detour) = item.get("detour").and_then(Value::as_str)
+                    && shadowtls_by_tag.contains_key(detour)
+                {
+                    consumed_shadowtls.insert(detour.to_string());
+                }
+            }
+        }
+    }
+
     for key in ["outbounds", "endpoints"] {
         let Some(items) = root.get(key).and_then(Value::as_array) else {
             continue;
         };
         for item in items {
+            let kind = item.get("type").and_then(Value::as_str).unwrap_or_default();
+            let tag = item.get("tag").and_then(Value::as_str).unwrap_or_default();
+            if kind == "shadowtls" && consumed_shadowtls.contains(tag) {
+                continue;
+            }
+            if matches!(kind, "shadowsocks" | "vmess")
+                && let Some(detour) = item.get("detour").and_then(Value::as_str)
+                && let Some(stls) = shadowtls_by_tag.get(detour)
+            {
+                match crate::subscription::parse::parse_fused_singbox_shadowtls(item, stls) {
+                    Some(Ok(mut node)) => {
+                        node.source = NodeSource::Import;
+                        if !tag.is_empty() {
+                            node_tags
+                                .entry(tag.to_string())
+                                .or_insert_with(|| node.id.clone());
+                        }
+                        nodes.push(node);
+                        continue;
+                    }
+                    Some(Err(err)) => {
+                        warnings.push(format!("出站“{tag}”已跳过：{err}"));
+                        continue;
+                    }
+                    None => {}
+                }
+            }
             let Some(kind) = item.get("type").and_then(Value::as_str) else {
                 continue;
             };

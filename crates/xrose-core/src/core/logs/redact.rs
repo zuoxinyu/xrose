@@ -129,6 +129,7 @@ impl RedactionRules {
         let credentials = &node.credentials;
         for value in [
             &credentials.password,
+            &credentials.obfs,
             &credentials.obfs_password,
             &credentials.username,
         ]
@@ -143,6 +144,41 @@ impl RedactionRules {
                 self.add(&uuid.simple().to_string(), Literal::Uuid);
             }
             self.secret(value);
+        }
+        if let Some(st) = &credentials.shadowtls {
+            if let Some(pass) = &st.inner_password {
+                self.secret(pass);
+            }
+            if let Some(uuid_str) = &st.inner_uuid {
+                if let Ok(uuid) = uuid::Uuid::parse_str(uuid_str) {
+                    self.add(&uuid.hyphenated().to_string(), Literal::Uuid);
+                    self.add(&uuid.simple().to_string(), Literal::Uuid);
+                }
+                self.secret(uuid_str);
+            }
+        }
+        if let Some(ssh) = &credentials.ssh {
+            if let Some(pass) = &ssh.private_key_passphrase {
+                self.secret(pass);
+            }
+            if let Some(pem) = &ssh.private_key {
+                for line in pem.lines().filter(|line| !line.starts_with('-')) {
+                    self.secret(line);
+                }
+            }
+        }
+        for (key, value) in credentials
+            .naive
+            .iter()
+            .flat_map(|n| n.extra_headers.iter())
+            .chain(credentials.masque.iter().flat_map(|m| m.headers.iter()))
+        {
+            if matches!(
+                key.to_ascii_lowercase().as_str(),
+                "authorization" | "proxy-authorization" | "cookie" | "x-api-key"
+            ) {
+                self.secret(value);
+            }
         }
         if let Some(wg) = &credentials.wireguard {
             for key in [&wg.private_key, &wg.pre_shared_key, &wg.public_key] {
@@ -457,5 +493,44 @@ mod tests {
         let rules = RedactionRules::default().build().unwrap();
         assert_eq!(rules.message(&raw), "Authorization: Bearer *** failed");
         assert_eq!(redact_mcp_tokens(&raw), "Authorization: Bearer *** failed");
+    }
+
+    #[test]
+    fn redacts_ssh_shadowtls_and_hysteria_secrets() {
+        let mut rules = RedactionRules::default();
+        let mut ssh = Node::new("ssh", Protocol::Ssh, "ssh.example", 22);
+        ssh.credentials.username = Some("ops".into());
+        ssh.credentials.ssh = Some(crate::model::SshOptions {
+            private_key: Some(
+                "-----BEGIN OPENSSH PRIVATE KEY-----\nSUPERSECRETKEYBODY\n-----END OPENSSH PRIVATE KEY-----".into(),
+            ),
+            private_key_passphrase: Some("keypass-fixture".into()),
+            ..Default::default()
+        });
+        rules.node(&ssh);
+
+        let mut st = Node::new("st", Protocol::Shadowtls, "st.example", 443);
+        st.credentials.password = Some("st-outer-pass".into());
+        st.credentials.shadowtls = Some(crate::model::ShadowtlsOptions {
+            inner_protocol: Some(crate::model::ShadowtlsInnerProtocol::Shadowsocks),
+            inner_method: Some("aes-256-gcm".into()),
+            inner_password: Some("ss-inner-pass".into()),
+            inner_uuid: None,
+        });
+        rules.node(&st);
+
+        let mut hy = Node::new("hy1", Protocol::Hysteria, "hy1.example", 443);
+        hy.credentials.obfs = Some("hy-xplus-obfs".into());
+        rules.node(&hy);
+
+        let redactor = rules.build().unwrap();
+        let redacted = redactor.message(
+            "ssh user=ops key=SUPERSECRETKEYBODY pass=keypass-fixture outer=st-outer-pass inner=ss-inner-pass obfs=hy-xplus-obfs",
+        );
+        assert!(!redacted.contains("SUPERSECRETKEYBODY"));
+        assert!(!redacted.contains("keypass-fixture"));
+        assert!(!redacted.contains("st-outer-pass"));
+        assert!(!redacted.contains("ss-inner-pass"));
+        assert!(!redacted.contains("hy-xplus-obfs"));
     }
 }
