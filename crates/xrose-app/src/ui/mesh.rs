@@ -22,8 +22,10 @@ use gpui_kit::component::{ActiveTheme, Icon, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use xrose_core::mesh::{
-    EasyTierOptions, ExitRoutingMode, MeshPeer, MeshPhase, MeshProfile, MeshProfileView,
-    MeshProvider, MeshRuntimeView, MeshSecret, TailscaleOptions, TailscaleSshServerOptions,
+    EasyTierAcl, EasyTierAclAction, EasyTierAclChainType, EasyTierAclGroup, EasyTierAclGroupView,
+    EasyTierAclProtocol, EasyTierAclRule, EasyTierOptions, EasyTierSecureMode, EasyTierVpnPortal,
+    ExitRoutingMode, MeshPeer, MeshPhase, MeshProfile, MeshProfileView, MeshProvider,
+    MeshRuntimeView, MeshSecret, TailscaleOptions, TailscaleSshServerOptions,
 };
 use xrose_core::service::ToastLevel;
 use xrose_core::settings::Language;
@@ -83,6 +85,32 @@ pub(crate) struct MeshForm {
     advanced_open: bool,
     easytier: EasyTierOptions,
     mtu: Entity<InputState>,
+    et_listeners: Entity<InputState>,
+    et_mapped_listeners: Entity<InputState>,
+    et_relay_whitelist: Entity<InputState>,
+    et_relay_bps_limit: Entity<InputState>,
+    et_magic_dns_zone: Entity<InputState>,
+    et_portal_listen: Entity<InputState>,
+    et_portal_cidr: Entity<InputState>,
+    et_secure_has_key: bool,
+    et_secure_clear_key: bool,
+    et_secure_public_key: Option<String>,
+    et_secure_private_key: Entity<InputState>,
+    et_peer_pubkeys: Entity<InputState>,
+    et_acl_groups: Entity<InputState>,
+    et_saved_acl_groups: Vec<EasyTierAclGroupView>,
+    et_acl_rules: Vec<EasyTierAclRule>,
+    et_rule_name: Entity<InputState>,
+    et_rule_chain: EasyTierAclChainType,
+    et_rule_action: EasyTierAclAction,
+    et_rule_proto: EasyTierAclProtocol,
+    et_rule_stateful: bool,
+    et_rule_priority: Entity<InputState>,
+    et_rule_ports: Entity<InputState>,
+    et_rule_src_ips: Entity<InputState>,
+    et_rule_dst_ips: Entity<InputState>,
+    et_rule_src_groups: Entity<InputState>,
+    et_rule_dst_groups: Entity<InputState>,
     tailscale: TailscaleSshServerOptions,
     ts_ephemeral: bool,
     has_saved_auth_key: bool,
@@ -105,6 +133,7 @@ pub(crate) struct MeshForm {
     secret: Entity<InputState>,
     peers: Entity<InputState>,
     address: Entity<InputState>,
+    ipv6: Entity<InputState>,
     subnets: Entity<InputState>,
     control: Entity<InputState>,
     exit_node: Entity<InputState>,
@@ -125,6 +154,32 @@ impl MeshForm {
             advanced_open: false,
             easytier: Default::default(),
             mtu: super::text_input(window, cx, "400–1380"),
+            et_listeners: super::text_input(window, cx, "tcp://0.0.0.0:11010, wg://0.0.0.0:11011"),
+            et_mapped_listeners: super::text_input(window, cx, "tcp://203.0.113.10:11010"),
+            et_relay_whitelist: super::text_input(window, cx, "office-* homelab"),
+            et_relay_bps_limit: super::text_input(window, cx, "留空不限速 (KiB/s)"),
+            et_magic_dns_zone: super::text_input(window, cx, "et.net"),
+            et_portal_listen: super::text_input(window, cx, "0.0.0.0:22022"),
+            et_portal_cidr: super::text_input(window, cx, "10.14.14.0/24"),
+            et_secure_has_key: false,
+            et_secure_clear_key: false,
+            et_secure_public_key: None,
+            et_secure_private_key: cx.new(|cx| InputState::new(window, cx).masked(true)),
+            et_peer_pubkeys: super::text_input(window, cx, "tcp://192.0.2.1:11010=<Base64公钥>"),
+            et_acl_groups: super::text_input(window, cx, "*admins:secret, guests:secret"),
+            et_saved_acl_groups: Vec::new(),
+            et_acl_rules: Vec::new(),
+            et_rule_name: super::text_input(window, cx, "allow-ssh"),
+            et_rule_chain: EasyTierAclChainType::Inbound,
+            et_rule_action: EasyTierAclAction::Allow,
+            et_rule_proto: EasyTierAclProtocol::Any,
+            et_rule_stateful: false,
+            et_rule_priority: super::text_input(window, cx, "100"),
+            et_rule_ports: super::text_input(window, cx, "22, 8000-8080"),
+            et_rule_src_ips: super::text_input(window, cx, "10.126.126.0/24"),
+            et_rule_dst_ips: super::text_input(window, cx, "192.168.50.0/24"),
+            et_rule_src_groups: super::text_input(window, cx, "admins"),
+            et_rule_dst_groups: super::text_input(window, cx, "servers"),
             tailscale: Default::default(),
             ts_ephemeral: false,
             has_saved_auth_key: false,
@@ -147,6 +202,7 @@ impl MeshForm {
             secret: cx.new(|cx| InputState::new(window, cx).masked(true)),
             peers: super::text_input(window, cx, "tcp://192.0.2.1:11010"),
             address: super::text_input(window, cx, "10.126.126.2/24"),
+            ipv6: super::text_input(window, cx, "fd00:126::2/64"),
             subnets: super::text_input(window, cx, "192.168.50.0/24"),
             control: super::text_input(window, cx, "https://controlplane.tailscale.com"),
             exit_node: super::text_input(window, cx, "peer-host / 10.126.126.1"),
@@ -161,10 +217,131 @@ impl MeshForm {
         }
     }
 
+    pub(super) fn clear_sensitive(&mut self, window: &mut Window, cx: &mut Context<AppView>) {
+        for input in [
+            &self.secret,
+            &self.ts_auth_key,
+            &self.ts_control_proxy,
+            &self.et_secure_private_key,
+            &self.et_acl_groups,
+            &self.et_rule_name,
+            &self.et_rule_priority,
+            &self.et_rule_ports,
+            &self.et_rule_src_ips,
+            &self.et_rule_dst_ips,
+            &self.et_rule_src_groups,
+            &self.et_rule_dst_groups,
+        ] {
+            input.update(cx, |s, cx| s.set_value("", window, cx));
+        }
+        self.et_secure_public_key = None;
+        self.et_saved_acl_groups.clear();
+        self.error = None;
+    }
+
+    pub(super) fn append_acl_rule(&mut self, window: &mut Window, cx: &mut Context<AppView>) {
+        let value = |input: &Entity<InputState>| input.read(cx).value().trim().to_string();
+        let priority_raw = value(&self.et_rule_priority);
+        let priority = if priority_raw.is_empty() {
+            100
+        } else {
+            match priority_raw.parse::<u16>() {
+                Ok(p) => p,
+                Err(_) => {
+                    self.error = Some("ACL 规则优先级须为 0–65535 整数".into());
+                    return;
+                }
+            }
+        };
+        let rule = EasyTierAclRule {
+            name: value(&self.et_rule_name),
+            chain: self.et_rule_chain,
+            action: self.et_rule_action,
+            priority,
+            enabled: true,
+            stateful: self.et_rule_stateful,
+            protocol: self.et_rule_proto,
+            ports: parse_list_tokens(&value(&self.et_rule_ports)),
+            source_ports: Vec::new(),
+            source_ips: parse_list_tokens(&value(&self.et_rule_src_ips)),
+            destination_ips: parse_list_tokens(&value(&self.et_rule_dst_ips)),
+            source_groups: parse_list_tokens(&value(&self.et_rule_src_groups)),
+            destination_groups: parse_list_tokens(&value(&self.et_rule_dst_groups)),
+            rate_limit: 0,
+            burst_limit: 0,
+        };
+        let preview = EasyTierAcl {
+            rules: vec![rule.clone()],
+            ..Default::default()
+        };
+        if let Err(err) = preview.validate() {
+            self.error = Some(err.to_string());
+            return;
+        }
+        self.et_acl_rules.push(rule);
+        for input in [
+            &self.et_rule_name,
+            &self.et_rule_ports,
+            &self.et_rule_src_ips,
+            &self.et_rule_dst_ips,
+            &self.et_rule_src_groups,
+            &self.et_rule_dst_groups,
+        ] {
+            input.update(cx, |s, cx| s.set_value("", window, cx));
+        }
+        self.et_rule_priority
+            .update(cx, |s, cx| s.set_value("100", window, cx));
+        self.error = None;
+    }
+
     fn load(&mut self, profile: MeshProfileView, window: &mut Window, cx: &mut Context<AppView>) {
         self.service_forwards = profile.service_forwards.clone();
         self.advanced_open = false;
-        self.easytier = profile.easytier;
+        self.et_secure_has_key = profile.easytier.secure_mode.has_private_key;
+        self.et_secure_clear_key = false;
+        self.et_secure_public_key = profile.easytier.secure_mode.public_key.clone();
+        self.et_saved_acl_groups = profile.easytier.acl.groups.clone();
+        self.et_acl_rules = profile.easytier.acl.rules.clone();
+        self.easytier = EasyTierOptions {
+            p2p: profile.easytier.p2p,
+            p2p_only: profile.easytier.p2p_only,
+            request_p2p: profile.easytier.request_p2p,
+            latency_first: profile.easytier.latency_first,
+            ipv6_transport: profile.easytier.ipv6_transport,
+            tcp_acceleration: profile.easytier.tcp_acceleration,
+            data_compression: profile.easytier.data_compression,
+            encryption_algorithm: profile.easytier.encryption_algorithm,
+            disable_encryption: profile.easytier.disable_encryption,
+            mtu: profile.easytier.mtu,
+            listeners: profile.easytier.listeners.clone(),
+            mapped_listeners: profile.easytier.mapped_listeners.clone(),
+            relay_network_whitelist: profile.easytier.relay_network_whitelist.clone(),
+            foreign_relay_bps_limit: profile.easytier.foreign_relay_bps_limit,
+            magic_dns: profile.easytier.magic_dns,
+            magic_dns_zone: profile.easytier.magic_dns_zone.clone(),
+            vpn_portal: profile.easytier.vpn_portal.clone(),
+            secure_mode: EasyTierSecureMode {
+                enabled: profile.easytier.secure_mode.enabled,
+                private_key: MeshSecret::default(),
+                clear_private_key: false,
+            },
+            peer_public_keys: profile.easytier.peer_public_keys.clone(),
+            acl: EasyTierAcl {
+                default_inbound: profile.easytier.acl.default_inbound,
+                default_outbound: profile.easytier.acl.default_outbound,
+                default_forward: profile.easytier.acl.default_forward,
+                groups: Vec::new(),
+                rules: profile.easytier.acl.rules.clone(),
+            },
+            device: profile.easytier.device.clone(),
+        };
+        self.et_rule_name
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.et_rule_chain = EasyTierAclChainType::Inbound;
+        self.et_rule_action = EasyTierAclAction::Allow;
+        self.et_rule_proto = EasyTierAclProtocol::Any;
+        self.et_rule_stateful = false;
+
         self.tailscale = profile.tailscale.ssh_server.clone();
         self.ts_ephemeral = profile.tailscale.ephemeral;
         self.has_saved_auth_key = profile.tailscale.has_auth_key;
@@ -182,6 +359,49 @@ impl MeshForm {
                 &self.mtu,
                 self.easytier.mtu.map(|n| n.to_string()).unwrap_or_default(),
             ),
+            (&self.et_listeners, self.easytier.listeners.join(", ")),
+            (
+                &self.et_mapped_listeners,
+                self.easytier.mapped_listeners.join(", "),
+            ),
+            (
+                &self.et_relay_whitelist,
+                self.easytier.relay_network_whitelist.join(", "),
+            ),
+            (
+                &self.et_relay_bps_limit,
+                self.easytier
+                    .foreign_relay_bps_limit
+                    .map(|bps| bps.div_ceil(1024).to_string())
+                    .unwrap_or_default(),
+            ),
+            (
+                &self.et_magic_dns_zone,
+                self.easytier.magic_dns_zone.clone(),
+            ),
+            (
+                &self.et_portal_listen,
+                self.easytier.vpn_portal.wireguard_listen.clone(),
+            ),
+            (
+                &self.et_portal_cidr,
+                self.easytier.vpn_portal.client_cidr.clone(),
+            ),
+            (&self.et_secure_private_key, String::new()),
+            (
+                &self.et_peer_pubkeys,
+                format_peer_public_keys(&self.easytier.peer_public_keys),
+            ),
+            (
+                &self.et_acl_groups,
+                format_acl_groups(&self.et_saved_acl_groups),
+            ),
+            (&self.et_rule_priority, "100".into()),
+            (&self.et_rule_ports, String::new()),
+            (&self.et_rule_src_ips, String::new()),
+            (&self.et_rule_dst_ips, String::new()),
+            (&self.et_rule_src_groups, String::new()),
+            (&self.et_rule_dst_groups, String::new()),
             (&self.ts_auth_key, String::new()),
             (&self.ts_tags, profile.tailscale.advertise_tags.join(", ")),
             (&self.ts_taildrop_dir, profile.tailscale.taildrop_directory),
@@ -212,6 +432,7 @@ impl MeshForm {
             (&self.secret, String::new()),
             (&self.peers, profile.peers.join(", ")),
             (&self.address, profile.ipv4),
+            (&self.ipv6, profile.ipv6),
             (&self.subnets, profile.remote_subnets.join(", ")),
             (&self.control, profile.control_url),
             (&self.exit_node, profile.exit_node),
@@ -240,13 +461,7 @@ impl MeshForm {
 
     fn profile(&self, cx: &Context<AppView>) -> xrose_core::Result<MeshProfile> {
         let value = |input: &Entity<InputState>| input.read(cx).value().trim().to_string();
-        let list = |input: &Entity<InputState>| -> Vec<String> {
-            value(input)
-                .split(|c: char| c == ',' || c.is_whitespace())
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .collect()
-        };
+        let list = |input: &Entity<InputState>| parse_list_tokens(&value(input));
         let easytier = if self.provider == MeshProvider::EasyTier {
             let mut options = self.easytier.clone();
             let mtu = value(&self.mtu);
@@ -256,6 +471,39 @@ impl MeshForm {
                 Some(mtu.parse().map_err(|_| {
                     xrose_core::Error::config("EasyTier MTU 必须为 400–1380，或留空使用默认值")
                 })?)
+            };
+            options.listeners = list(&self.et_listeners);
+            options.mapped_listeners = list(&self.et_mapped_listeners);
+            options.relay_network_whitelist = list(&self.et_relay_whitelist);
+            options.foreign_relay_bps_limit =
+                parse_relay_kib_limit(&value(&self.et_relay_bps_limit))?;
+            options.magic_dns_zone = value(&self.et_magic_dns_zone);
+            options.vpn_portal = EasyTierVpnPortal {
+                enabled: self.easytier.vpn_portal.enabled,
+                wireguard_listen: value(&self.et_portal_listen),
+                client_cidr: value(&self.et_portal_cidr),
+            };
+            let priv_raw = self
+                .et_secure_private_key
+                .read(cx)
+                .value()
+                .trim()
+                .to_string();
+            options.secure_mode = EasyTierSecureMode {
+                enabled: self.easytier.secure_mode.enabled,
+                private_key: MeshSecret(priv_raw.clone()),
+                clear_private_key: self.et_secure_clear_key && priv_raw.is_empty(),
+            };
+            options.peer_public_keys = parse_peer_public_keys(&value(&self.et_peer_pubkeys))?;
+            options.acl = EasyTierAcl {
+                default_inbound: self.easytier.acl.default_inbound,
+                default_outbound: self.easytier.acl.default_outbound,
+                default_forward: self.easytier.acl.default_forward,
+                groups: parse_acl_groups(
+                    &self.et_acl_groups.read(cx).value(),
+                    &self.et_saved_acl_groups,
+                )?,
+                rules: self.et_acl_rules.clone(),
             };
             options
         } else {
@@ -308,6 +556,11 @@ impl MeshForm {
             network_secret: MeshSecret(self.secret.read(cx).value().to_string()),
             peers: list(&self.peers),
             ipv4: value(&self.address),
+            ipv6: if self.provider == MeshProvider::EasyTier {
+                value(&self.ipv6)
+            } else {
+                String::new()
+            },
             remote_subnets: list(&self.subnets),
             control_url: value(&self.control),
             auto_connect: false,
@@ -331,6 +584,140 @@ impl MeshForm {
             service_forwards: self.service_forwards.clone(),
         })
     }
+}
+
+pub(super) fn parse_list_tokens(raw: &str) -> Vec<String> {
+    raw.split(|c: char| c == ',' || c.is_whitespace())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+pub(super) fn parse_relay_kib_limit(raw: &str) -> xrose_core::Result<Option<u64>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let kib = trimmed
+        .parse::<u64>()
+        .ok()
+        .and_then(|v| (v > 0).then(|| v.checked_mul(1024)).flatten())
+        .ok_or_else(|| {
+            xrose_core::Error::config("EasyTier 跨网中继限速必须是大于 0 的整数（KiB/s）")
+        })?;
+    Ok(Some(kib))
+}
+
+pub(super) fn format_peer_public_keys(map: &std::collections::BTreeMap<String, String>) -> String {
+    map.iter()
+        .map(|(uri, key)| format!("{uri}={key}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+pub(super) fn parse_peer_public_keys(
+    raw: &str,
+) -> xrose_core::Result<std::collections::BTreeMap<String, String>> {
+    let mut map = std::collections::BTreeMap::new();
+    for token in parse_list_tokens(raw) {
+        let Some((uri, key)) = token.split_once('=') else {
+            return Err(xrose_core::Error::config(
+                "对端公钥格式应为 入口地址=Base64公钥",
+            ));
+        };
+        let uri = uri.trim();
+        let key = key.trim();
+        if uri.is_empty() || key.is_empty() {
+            return Err(xrose_core::Error::config(
+                "对端公钥中的入口地址与公钥均不能为空",
+            ));
+        }
+        map.insert(uri.to_string(), key.to_string());
+    }
+    Ok(map)
+}
+
+pub(super) fn format_acl_groups(groups: &[EasyTierAclGroupView]) -> String {
+    groups
+        .iter()
+        .map(|g| {
+            let prefix = if g.member { "*" } else { "" };
+            format!("{prefix}{}", g.name)
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+pub(super) fn parse_acl_groups(
+    raw: &str,
+    saved: &[EasyTierAclGroupView],
+) -> xrose_core::Result<Vec<EasyTierAclGroup>> {
+    let mut groups = Vec::new();
+    for token in parse_list_tokens(raw) {
+        let (member, rest) = match token.strip_prefix('*') {
+            Some(r) => (true, r),
+            None => (false, token.as_str()),
+        };
+        let (name, secret) = match rest.split_once(':') {
+            Some((n, s)) => (n.trim(), s),
+            None => (rest.trim(), ""),
+        };
+        if name.is_empty() {
+            return Err(xrose_core::Error::config(
+                "ACL 分组格式无效，应为 *分组名:密钥 或 分组名:密钥",
+            ));
+        }
+        let has_saved_secret = saved.iter().any(|g| g.name == name && g.has_secret);
+        if secret.is_empty() && !has_saved_secret {
+            return Err(xrose_core::Error::config(
+                "新 ACL 分组必须填写密钥，格式为 *分组名:密钥 或 分组名:密钥",
+            ));
+        }
+        groups.push(EasyTierAclGroup {
+            name: name.to_string(),
+            secret: MeshSecret(secret.to_string()),
+            member,
+        });
+    }
+    Ok(groups)
+}
+
+pub(super) fn mask_wireguard_config_preview(cfg: &str, hide_ips: bool) -> String {
+    cfg.lines()
+        .map(|line| {
+            let trimmed = line.trim();
+            if let Some((_, _)) = trimmed.split_once("PrivateKey = ") {
+                return "PrivateKey = ••••••••".to_string();
+            }
+            if !hide_ips {
+                return line.to_string();
+            }
+            if let Some(addr) = trimmed.strip_prefix("Address = ") {
+                return format!("Address = {}", xrose_core::privacy::mask_ip_or_cidr(addr));
+            }
+            if let Some(allowed) = trimmed.strip_prefix("AllowedIPs = ") {
+                let masked = allowed
+                    .split(',')
+                    .map(|item| xrose_core::privacy::mask_ip_or_cidr(item.trim()))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return format!("AllowedIPs = {masked}");
+            }
+            if let Some(rest) = trimmed.strip_prefix("Endpoint = ") {
+                let (endpoint, comment) = match rest.split_once('#') {
+                    Some((ep, c)) => (ep.trim(), format!(" #{c}")),
+                    None => (rest.trim(), String::new()),
+                };
+                return format!(
+                    "Endpoint = {}{comment}",
+                    xrose_core::privacy::mask_mesh_endpoint(endpoint, &[], true)
+                );
+            }
+            line.to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -682,6 +1069,162 @@ impl AppView {
         cx.notify();
     }
 
+    pub(super) fn open_vpn_portal_dialog(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let profile_name = self
+            .snapshot
+            .mesh
+            .profiles
+            .iter()
+            .find(|p| p.id == id)
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| "EasyTier".into());
+        let config = match self.service.mesh_vpn_portal_client_config(id) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                self.service.toast(ToastLevel::Error, err.to_string());
+                return;
+            }
+        };
+        self.vpn_portal_modal = Some((profile_name, config));
+        let view = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, window, cx| {
+            let Some(view) = view.upgrade() else {
+                return dialog;
+            };
+            view.update(cx, |this, cx| {
+                let p = palette(cx);
+                let close_view = cx.entity().downgrade();
+                let close_btn_view = cx.entity().downgrade();
+                let (name, raw_cfg) = this.vpn_portal_modal.clone().unwrap_or_default();
+                let preview = mask_wireguard_config_preview(&raw_cfg, this.hide_ips);
+                let wildcard_endpoint = raw_cfg.lines().any(|line| {
+                    line.contains("Endpoint = 0.0.0.0:") || line.contains("Endpoint = [::]:")
+                });
+                let body = if raw_cfg.is_empty() {
+                    div().text_sm().text_color(p.muted_fg).child(this.tr(
+                        "未加载到门户配置。",
+                        "WireGuard portal configuration is unavailable.",
+                    ))
+                } else {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .min_w(px(0.))
+                        .pb_1()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.fg)
+                                .child(name),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_start()
+                                .gap_2()
+                                .p_2p5()
+                                .rounded_md()
+                                .bg(p.warning.opacity(0.1))
+                                .text_xs()
+                                .text_color(p.warn_text)
+                                .child(Icon::new(IconName::Info).size(px(14.)).flex_shrink_0())
+                                .child(div().flex_1().min_w(px(0.)).whitespace_normal().child(
+                                    this.tr(
+                                        "配置包含客户端 WireGuard 私钥，请仅提供给受信任设备；下方预览已隐藏私钥。",
+                                        "This config contains the client WireGuard private key. Share only with trusted devices; the private key is masked below.",
+                                    ),
+                                )),
+                        )
+                        .when(wildcard_endpoint, |d| {
+                            d.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.warn_text)
+                                    .whitespace_normal()
+                                    .child(this.tr(
+                                        "当前门户监听地址为通配符，导入客户端前请将 Endpoint 替换为服务端可达 IP 或域名。",
+                                        "Portal listen address uses a wildcard; replace Endpoint with a reachable server IP or domain before importing.",
+                                    )),
+                            )
+                        })
+                        .child(
+                            div()
+                                .p_3()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(p.border)
+                                .bg(p.detail_surface(false))
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_xs()
+                                .text_color(p.fg)
+                                .whitespace_normal()
+                                .child(SelectableText::new("wg-portal-config-preview", preview)),
+                        )
+                };
+                let copy_cfg = raw_cfg;
+                let copy_msg = this.tr(
+                    "已复制 WireGuard 客户端配置",
+                    "WireGuard client config copied",
+                );
+                let service = this.service.clone();
+                super::dialogs::dialog_shell(
+                    dialog,
+                    this.tr("WireGuard 门户客户端配置", "WireGuard portal client config"),
+                    super::theme::DIALOG_WIDE,
+                    &p,
+                )
+                .on_close(move |_, _, cx| {
+                    let _ = close_view.update(cx, |this, _| {
+                        this.vpn_portal_modal = None;
+                    });
+                })
+                .child(super::dialogs::dialog_scroll_body(
+                    "wg-portal-config-scroll",
+                    px(480.).min(window.viewport_size().height * 0.62),
+                    body,
+                ))
+                .footer(super::dialogs::dialog_footer(
+                    &p,
+                    None,
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            Button::new("wg-portal-copy")
+                                .primary()
+                                .label(this.tr("复制配置", "Copy configuration"))
+                                .disabled(copy_cfg.is_empty())
+                                .on_click(move |_, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        copy_cfg.clone(),
+                                    ));
+                                    service.toast(ToastLevel::Success, copy_msg.clone());
+                                }),
+                        )
+                        .child(
+                            Button::new("wg-portal-close")
+                                .label(this.tr("关闭", "Close"))
+                                .on_click(move |_, window, cx| {
+                                    let _ = close_btn_view.update(cx, |this, _| {
+                                        this.vpn_portal_modal = None;
+                                    });
+                                    window.close_dialog(cx);
+                                }),
+                        ),
+                ))
+            })
+        });
+    }
+
     fn mesh_dialog(&mut self, dialog: Dialog, window: &Window, cx: &mut Context<Self>) -> Dialog {
         let p = palette(cx);
         let busy = self.snapshot.busy.iter().any(|key| key == "mesh");
@@ -847,6 +1390,16 @@ impl AppView {
                         self.tr("留空自动分配。", "Leave blank for automatic assignment."),
                         &self.mesh_form.address,
                         FieldWidth::Medium,
+                    ))
+                    .child(dialog_field_with_desc(
+                        &p,
+                        self.tr("虚拟 IPv6（可选）", "Virtual IPv6 (optional)"),
+                        self.tr(
+                            "仅支持静态 IPv6 CIDR（例如 fd00:126::2/64）。",
+                            "Static IPv6 CIDR (for example, fd00:126::2/64).",
+                        ),
+                        &self.mesh_form.ipv6,
+                        FieldWidth::Medium,
                     ));
             } else {
                 form = form.child(dialog_field_with_desc(
@@ -968,14 +1521,7 @@ impl AppView {
             .overlay_closable(false)
             .on_close(move |_, window, cx| {
                 let _ = view.update(cx, |this, cx| {
-                    for input in [
-                        &this.mesh_form.secret,
-                        &this.mesh_form.ts_auth_key,
-                        &this.mesh_form.ts_control_proxy,
-                    ] {
-                        input.update(cx, |s, cx| s.set_value("", window, cx));
-                    }
-                    this.mesh_form.error = None;
+                    this.mesh_form.clear_sensitive(window, cx);
                     cx.notify();
                 });
             })
@@ -1001,14 +1547,7 @@ impl AppView {
                         Button::new("mesh-cancel")
                             .label(self.tr("取消", "Cancel"))
                             .on_click(cx.listener(|this, _, window, cx| {
-                                for input in [
-                                    &this.mesh_form.secret,
-                                    &this.mesh_form.ts_auth_key,
-                                    &this.mesh_form.ts_control_proxy,
-                                ] {
-                                    input.update(cx, |s, cx| s.set_value("", window, cx));
-                                }
-                                this.mesh_form.error = None;
+                                this.mesh_form.clear_sensitive(window, cx);
                                 window.close_dialog(cx);
                             })),
                     )
@@ -1025,14 +1564,7 @@ impl AppView {
                                     )
                                 }) {
                                     Ok(_) => {
-                                        for input in [
-                                            &this.mesh_form.secret,
-                                            &this.mesh_form.ts_auth_key,
-                                            &this.mesh_form.ts_control_proxy,
-                                        ] {
-                                            input.update(cx, |s, cx| s.set_value("", window, cx));
-                                        }
-                                        this.mesh_form.error = None;
+                                        this.mesh_form.clear_sensitive(window, cx);
                                         window.close_dialog(cx);
                                         this.sync(cx);
                                     }
@@ -1914,6 +2446,26 @@ impl AppView {
                                         })),
                                 )
                             })
+                            .when_some(
+                                (provider == MeshProvider::EasyTier
+                                    && profile.easytier.vpn_portal.enabled)
+                                    .then(|| id.clone()),
+                                |d, portal_id| {
+                                    d.child(
+                                        Button::new(SharedString::from(format!(
+                                            "mesh-portal-{portal_id}"
+                                        )))
+                                        .compact()
+                                        .outline()
+                                        .label(tr(lang, "WG 门户", "WG Portal"))
+                                        .on_click(
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.open_vpn_portal_dialog(&portal_id, window, cx);
+                                            }),
+                                        ),
+                                    )
+                                },
+                            )
                             .child(
                                 more_button(
                                     SharedString::from(format!("mesh-menu-{id}")),
@@ -2255,5 +2807,74 @@ mod card_tab_tests {
             peer_connection_badge(&relay_peer, Language::Zh, true, &[]),
             Some(("中继 · hkg".into(), false))
         );
+    }
+
+    #[test]
+    fn easytier_peer_pubkey_map_and_acl_group_secret_preserving_parsing() {
+        use super::{
+            format_acl_groups, format_peer_public_keys, parse_acl_groups, parse_peer_public_keys,
+        };
+        use xrose_core::mesh::EasyTierAclGroupView;
+
+        let mut map = std::collections::BTreeMap::new();
+        map.insert(
+            "tcp://192.0.2.1:11010".into(),
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
+        );
+        let formatted = format_peer_public_keys(&map);
+        assert_eq!(
+            formatted,
+            "tcp://192.0.2.1:11010=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+        );
+        assert_eq!(parse_peer_public_keys(&formatted).unwrap(), map);
+        assert!(parse_peer_public_keys("tcp://192.0.2.1:11010").is_err());
+
+        let saved = vec![
+            EasyTierAclGroupView {
+                name: "admins".into(),
+                has_secret: true,
+                member: true,
+            },
+            EasyTierAclGroupView {
+                name: "guests".into(),
+                has_secret: true,
+                member: false,
+            },
+        ];
+        assert_eq!(format_acl_groups(&saved), "*admins, guests");
+
+        let edited = parse_acl_groups("*admins, guests, ops:new-group-secret", &saved).unwrap();
+        assert_eq!(edited.len(), 3);
+        assert!(edited[0].member && edited[0].name == "admins" && edited[0].secret.0.is_empty());
+        assert!(!edited[1].member && edited[1].name == "guests" && edited[1].secret.0.is_empty());
+        assert!(
+            !edited[2].member
+                && edited[2].name == "ops"
+                && edited[2].secret.0 == "new-group-secret"
+        );
+
+        assert!(parse_acl_groups("*brandnew", &saved).is_err());
+    }
+
+    #[test]
+    fn wireguard_portal_preview_always_masks_private_key_and_respects_hide_ips() {
+        use super::mask_wireguard_config_preview;
+
+        let sample = "[Interface]\nPrivateKey = fake-wg-client-secret-key\nAddress = 10.14.14.2/32\n\n[Peer]\nPublicKey = fake-wg-server-pubkey\nAllowedIPs = 10.14.14.0/24, 10.126.126.0/24\nEndpoint = 203.0.113.15:22022\nPersistentKeepalive = 25\n";
+
+        let normal = mask_wireguard_config_preview(sample, false);
+        assert!(normal.contains("PrivateKey = ••••••••"));
+        assert!(!normal.contains("fake-wg-client-secret-key"));
+        assert!(normal.contains("Address = 10.14.14.2/32"));
+        assert!(normal.contains("Endpoint = 203.0.113.15:22022"));
+        assert!(normal.contains("PublicKey = fake-wg-server-pubkey"));
+
+        let masked = mask_wireguard_config_preview(sample, true);
+        assert!(masked.contains("PrivateKey = ••••••••"));
+        assert!(!masked.contains("10.14.14.2"));
+        assert!(masked.contains("10.*.*.*/32"));
+        assert!(!masked.contains("203.0.113.15"));
+        assert!(masked.contains("203.*.*.*:22022"));
+        assert!(masked.contains("AllowedIPs = 10.*.*.*/24, 10.*.*.*/24"));
     }
 }

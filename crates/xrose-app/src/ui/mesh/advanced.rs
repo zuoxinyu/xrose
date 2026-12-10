@@ -1,8 +1,12 @@
 //! Advanced settings for the embedded mesh backends.
 use super::*;
+use gpui_base::SelectableText;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::switch::Switch;
-use xrose_core::mesh::{P2pPolicy, TailscaleSshServerOptions, TcpAcceleration};
+use xrose_core::mesh::{
+    EasyTierAclAction, EasyTierAclChainType, EasyTierAclProtocol, EasyTierCompression,
+    EasyTierEncryption, P2pPolicy, TailscaleSshServerOptions, TcpAcceleration,
+};
 
 impl AppView {
     pub(super) fn easytier_advanced_settings(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
@@ -36,6 +40,97 @@ impl AppView {
             TcpAcceleration::Kcp,
             TcpAcceleration::Quic,
         ];
+        let compressions = [EasyTierCompression::None, EasyTierCompression::Zstd];
+        let encryptions = [
+            EasyTierEncryption::AesGcm,
+            EasyTierEncryption::Aes256Gcm,
+            EasyTierEncryption::ChaCha20,
+            EasyTierEncryption::Xor,
+        ];
+        let acl_actions = [EasyTierAclAction::Allow, EasyTierAclAction::Drop];
+        let acl_chains = [
+            EasyTierAclChainType::Inbound,
+            EasyTierAclChainType::Outbound,
+            EasyTierAclChainType::Forward,
+        ];
+        let acl_protos = [
+            EasyTierAclProtocol::Any,
+            EasyTierAclProtocol::Tcp,
+            EasyTierAclProtocol::Udp,
+            EasyTierAclProtocol::Icmp,
+            EasyTierAclProtocol::Icmpv6,
+        ];
+
+        let secure_key_saved = self.mesh_form.editing
+            && self.mesh_form.et_secure_has_key
+            && !self.mesh_form.et_secure_clear_key;
+        let secure_key_label = if secure_key_saved {
+            self.tr(
+                "本机 X25519 私钥（留空保留）",
+                "Local X25519 key (blank to keep)",
+            )
+        } else {
+            self.tr(
+                "本机 X25519 私钥（可选）",
+                "Local X25519 private key (optional)",
+            )
+        };
+        let secure_key_desc = if self.mesh_form.et_secure_clear_key {
+            self.tr(
+                "保存时将清除已保存的私钥；启用安全模式且留空时将重新自动生成。",
+                "Saved key will be cleared on save; a new key is generated if enabled and blank.",
+            )
+        } else {
+            self.tr(
+                "32 字节 Base64 私钥；启用安全模式时留空可自动生成。",
+                "32-byte Base64 private key; leave blank to auto-generate when enabled.",
+            )
+        };
+        let secure_key_control = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .child(Input::new(&self.mesh_form.et_secure_private_key).mask_toggle()),
+            )
+            .when(secure_key_saved, |d| {
+                d.child(
+                    Button::new("et-clear-secure-key")
+                        .ghost()
+                        .compact()
+                        .label(self.tr("清除已存密钥", "Clear saved"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.mesh_form.et_secure_clear_key = true;
+                            this.mesh_form
+                                .et_secure_private_key
+                                .update(cx, |s, cx| s.set_value("", window, cx));
+                            cx.notify();
+                        })),
+                )
+            });
+
+        let acl_rules = self.mesh_form.et_acl_rules.clone();
+        let chain_label = |chain: EasyTierAclChainType| match chain {
+            EasyTierAclChainType::Inbound => self.tr("入站", "Inbound"),
+            EasyTierAclChainType::Outbound => self.tr("出站", "Outbound"),
+            EasyTierAclChainType::Forward => self.tr("转发", "Forward"),
+        };
+        let action_label = |action: EasyTierAclAction| match action {
+            EasyTierAclAction::Allow => self.tr("允许", "Allow"),
+            EasyTierAclAction::Drop => self.tr("丢弃", "Drop"),
+        };
+        let proto_label = |proto: EasyTierAclProtocol| match proto {
+            EasyTierAclProtocol::Any => self.tr("全部", "Any"),
+            EasyTierAclProtocol::Tcp => "TCP".into(),
+            EasyTierAclProtocol::Udp => "UDP".into(),
+            EasyTierAclProtocol::Icmp => "ICMP".into(),
+            EasyTierAclProtocol::Icmpv6 => "ICMPv6".into(),
+        };
+
         div()
             .flex()
             .flex_col()
@@ -60,9 +155,37 @@ impl AppView {
                             .label(self.tr("恢复高级设置默认值", "Reset advanced settings"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.mesh_form.easytier = EasyTierOptions::default();
+                                this.mesh_form.et_secure_clear_key =
+                                    this.mesh_form.et_secure_has_key;
+                                this.mesh_form.et_acl_rules.clear();
+                                this.mesh_form.et_rule_chain = EasyTierAclChainType::Inbound;
+                                this.mesh_form.et_rule_action = EasyTierAclAction::Allow;
+                                this.mesh_form.et_rule_proto = EasyTierAclProtocol::Any;
+                                this.mesh_form.et_rule_stateful = false;
+                                for input in [
+                                    &this.mesh_form.mtu,
+                                    &this.mesh_form.et_listeners,
+                                    &this.mesh_form.et_mapped_listeners,
+                                    &this.mesh_form.et_relay_whitelist,
+                                    &this.mesh_form.et_relay_bps_limit,
+                                    &this.mesh_form.et_magic_dns_zone,
+                                    &this.mesh_form.et_portal_listen,
+                                    &this.mesh_form.et_portal_cidr,
+                                    &this.mesh_form.et_secure_private_key,
+                                    &this.mesh_form.et_peer_pubkeys,
+                                    &this.mesh_form.et_acl_groups,
+                                    &this.mesh_form.et_rule_name,
+                                    &this.mesh_form.et_rule_ports,
+                                    &this.mesh_form.et_rule_src_ips,
+                                    &this.mesh_form.et_rule_dst_ips,
+                                    &this.mesh_form.et_rule_src_groups,
+                                    &this.mesh_form.et_rule_dst_groups,
+                                ] {
+                                    input.update(cx, |s, cx| s.set_value("", window, cx));
+                                }
                                 this.mesh_form
-                                    .mtu
-                                    .update(cx, |s, cx| s.set_value("", window, cx));
+                                    .et_rule_priority
+                                    .update(cx, |s, cx| s.set_value("100", window, cx));
                                 this.mesh_form.error = None;
                                 cx.notify();
                             })),
@@ -135,7 +258,7 @@ impl AppView {
             .child(divider(p))
             .child(dialog_section_heading(
                 p,
-                self.tr("传输与代理", "Transport and proxy"),
+                self.tr("传输、压缩与加密", "Transport, compression & encryption"),
             ))
             .child(dialog_control_row(
                 p,
@@ -151,6 +274,49 @@ impl AppView {
                 .small()
                 .on_change(cx.listener(move |this, index: &usize, _, cx| {
                     this.mesh_form.easytier.tcp_acceleration = acceleration[*index];
+                    cx.notify();
+                })),
+            ))
+            .child(dialog_control_row(
+                p,
+                self.tr("数据压缩算法", "Data compression"),
+                self.tr(
+                    "开启 Zstd 可降低隧道带宽占用（需对端版本兼容）。",
+                    "Zstd compression reduces tunnel bandwidth usage.",
+                ),
+                ChoiceGroup::new(
+                    "et-compression",
+                    vec![self.tr("关闭", "Off"), "Zstd".into()],
+                    compressions
+                        .iter()
+                        .position(|v| v == &options.data_compression),
+                )
+                .small()
+                .on_change(cx.listener(move |this, index: &usize, _, cx| {
+                    this.mesh_form.easytier.data_compression = compressions[*index];
+                    cx.notify();
+                })),
+            ))
+            .child(dialog_control_row(
+                p,
+                self.tr("隧道加密算法", "Encryption cipher"),
+                "",
+                ChoiceGroup::new(
+                    "et-encryption",
+                    vec![
+                        "AES-GCM".into(),
+                        "AES-256-GCM".into(),
+                        "ChaCha20".into(),
+                        "XOR".into(),
+                    ],
+                    encryptions
+                        .iter()
+                        .position(|v| v == &options.encryption_algorithm),
+                )
+                .small()
+                .disabled(options.disable_encryption)
+                .on_change(cx.listener(move |this, index: &usize, _, cx| {
+                    this.mesh_form.easytier.encryption_algorithm = encryptions[*index];
                     cx.notify();
                 })),
             ))
@@ -202,6 +368,510 @@ impl AppView {
                 &self.mesh_form.mtu,
                 FieldWidth::Compact,
             ))
+            .child(divider(p))
+            .child(dialog_section_heading(
+                p,
+                self.tr("监听与中继", "Listeners and relay"),
+            ))
+            .child(dialog_field_with_desc(
+                p,
+                self.tr("本地监听地址（可选）", "Listeners (optional)"),
+                self.tr(
+                    "逗号分隔 URL，支持 tcp / udp / quic / ws / wss / wg / faketcp；留空不监听。",
+                    "Comma-separated URLs (tcp/udp/quic/ws/wss/wg/faketcp); blank disables listening.",
+                ),
+                &self.mesh_form.et_listeners,
+                FieldWidth::Full,
+            ))
+            .child(dialog_field_with_desc(
+                p,
+                self.tr("公网映射监听（可选）", "Mapped listeners (optional)"),
+                self.tr(
+                    "向对端宣告的公网可达地址（须先配置本地监听地址）。",
+                    "Public URLs announced to peers (requires local listeners).",
+                ),
+                &self.mesh_form.et_mapped_listeners,
+                FieldWidth::Full,
+            ))
+            .child(dialog_field_with_desc(
+                p,
+                self.tr("中继网络白名单（可选）", "Relay network whitelist"),
+                self.tr(
+                    "空格或逗号分隔通配符（例如 office-* homelab）；留空禁用。",
+                    "Wildcard network names allowed for relaying (for example, office-*).",
+                ),
+                &self.mesh_form.et_relay_whitelist,
+                FieldWidth::Full,
+            ))
+            .child(dialog_field_with_desc(
+                p,
+                self.tr("跨网中继限速（KiB/s）", "Foreign relay limit (KiB/s)"),
+                self.tr(
+                    "限制为其他网络中继流量的速率；留空不限速。",
+                    "Maximum throughput relayed for foreign networks; leave blank for unlimited.",
+                ),
+                &self.mesh_form.et_relay_bps_limit,
+                FieldWidth::Compact,
+            ))
+            .child(option!(
+                device.disable_relay_data,
+                "禁止中继转发数据",
+                "Disable relay data forwarding",
+                "禁止本机替其他节点转发组网数据流量。",
+                "Prevent this node from relaying data traffic for other peers."
+            ))
+            .child(divider(p))
+            .child(dialog_section_heading(
+                p,
+                self.tr("MagicDNS 与 VPN 门户", "MagicDNS and VPN portal"),
+            ))
+            .child(option!(
+                magic_dns,
+                "启用 MagicDNS",
+                "Enable MagicDNS",
+                "本地解析本网络设备名称，仅作用于下方指定域名后缀。",
+                "Resolve local EasyTier peer hostnames within the configured suffix."
+            ))
+            .when(options.magic_dns, |d| {
+                d.child(dialog_field_with_desc(
+                    p,
+                    self.tr("MagicDNS 域名后缀", "MagicDNS zone suffix"),
+                    self.tr("留空默认使用 et.net。", "Defaults to et.net when blank."),
+                    &self.mesh_form.et_magic_dns_zone,
+                    FieldWidth::Medium,
+                ))
+            })
+            .child(option!(
+                vpn_portal.enabled,
+                "启用 WireGuard VPN 门户",
+                "Enable WireGuard VPN portal",
+                "允许外部标准 WireGuard 客户端接入此 EasyTier 网络。",
+                "Allow standard WireGuard clients to join this EasyTier network."
+            ))
+            .when(options.vpn_portal.enabled, |d| {
+                d.child(dialog_field_with_desc(
+                    p,
+                    self.tr("WireGuard 门户监听", "WireGuard portal listen"),
+                    self.tr(
+                        "格式：IP:端口（例如 0.0.0.0:22022）。",
+                        "Listen socket address (for example, 0.0.0.0:22022).",
+                    ),
+                    &self.mesh_form.et_portal_listen,
+                    FieldWidth::Medium,
+                ))
+                .child(dialog_field_with_desc(
+                    p,
+                    self.tr("门户客户端网段", "Portal client CIDR"),
+                    self.tr(
+                        "为接入的 WireGuard 客户端分配地址（/8–/30 IPv4 CIDR，不可与组网网段重叠）。",
+                        "IPv4 CIDR (/8–/30) assigned to portal WireGuard clients.",
+                    ),
+                    &self.mesh_form.et_portal_cidr,
+                    FieldWidth::Medium,
+                ))
+            })
+            .child(divider(p))
+            .child(dialog_section_heading(
+                p,
+                self.tr("安全模式 (X25519)", "Secure mode (X25519)"),
+            ))
+            .child(option!(
+                secure_mode.enabled,
+                "启用 X25519 安全模式",
+                "Enable X25519 secure mode",
+                "校验节点 X25519 密钥身份并防伪造。",
+                "Authenticate peer X25519 keys for tunnel handshakes."
+            ))
+            .when_some(
+                self.mesh_form
+                    .et_secure_public_key
+                    .clone()
+                    .filter(|_| options.secure_mode.enabled && !self.mesh_form.et_secure_clear_key),
+                |d, pubkey| {
+                    let copy_pk = pubkey.clone();
+                    let copy_notice = self.tr("已复制本机 X25519 公钥", "X25519 public key copied");
+                    let pk_row = div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .px_2p5()
+                                .py_1p5()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(p.border)
+                                .bg(p.detail_surface(false))
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_xs()
+                                .text_color(p.fg)
+                                .child(SelectableText::new("et-secure-pubkey", pubkey)),
+                        )
+                        .child(
+                            Button::new("et-copy-secure-pubkey")
+                                .compact()
+                                .ghost()
+                                .icon(IconName::Copy)
+                                .label(self.tr("复制公钥", "Copy public key"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(copy_pk.clone()));
+                                    this.service
+                                        .toast(ToastLevel::Success, copy_notice.clone());
+                                })),
+                        );
+                    d.child(dialog_form_row(
+                        p,
+                        self.tr("本机 X25519 公钥", "Local X25519 public key"),
+                        self.tr(
+                            "可在其他节点的“对端节点公钥”中绑定此公钥。",
+                            "Peers can pin this key in their peer public key list.",
+                        ),
+                        pk_row,
+                        FieldWidth::Full.into(),
+                    ))
+                },
+            )
+            .when(options.secure_mode.enabled, |d| {
+                d.child(dialog_form_row(
+                    p,
+                    secure_key_label,
+                    secure_key_desc,
+                    secure_key_control,
+                    FieldWidth::Full.into(),
+                ))
+            })
+            .child(dialog_field_with_desc(
+                p,
+                self.tr("对端节点公钥绑定（可选）", "Peer public keys (optional)"),
+                self.tr(
+                    "格式：入口地址=Base64公钥，多个用逗号分隔。",
+                    "Comma-separated peer_uri=base64_public_key entries.",
+                ),
+                &self.mesh_form.et_peer_pubkeys,
+                FieldWidth::Full,
+            ))
+            .child(divider(p))
+            .child(dialog_section_heading(
+                p,
+                self.tr("访问控制 (ACL v1)", "Access control (ACL v1)"),
+            ))
+            .child(dialog_control_row(
+                p,
+                self.tr("入站默认策略", "Default inbound"),
+                "",
+                ChoiceGroup::new(
+                    "et-acl-in",
+                    vec![self.tr("允许", "Allow"), self.tr("丢弃", "Drop")],
+                    acl_actions
+                        .iter()
+                        .position(|v| v == &options.acl.default_inbound),
+                )
+                .small()
+                .on_change(cx.listener(move |this, index: &usize, _, cx| {
+                    this.mesh_form.easytier.acl.default_inbound = acl_actions[*index];
+                    cx.notify();
+                })),
+            ))
+            .child(dialog_control_row(
+                p,
+                self.tr("出站默认策略", "Default outbound"),
+                "",
+                ChoiceGroup::new(
+                    "et-acl-out",
+                    vec![self.tr("允许", "Allow"), self.tr("丢弃", "Drop")],
+                    acl_actions
+                        .iter()
+                        .position(|v| v == &options.acl.default_outbound),
+                )
+                .small()
+                .on_change(cx.listener(move |this, index: &usize, _, cx| {
+                    this.mesh_form.easytier.acl.default_outbound = acl_actions[*index];
+                    cx.notify();
+                })),
+            ))
+            .child(dialog_control_row(
+                p,
+                self.tr("转发默认策略", "Default forward"),
+                "",
+                ChoiceGroup::new(
+                    "et-acl-fwd",
+                    vec![self.tr("允许", "Allow"), self.tr("丢弃", "Drop")],
+                    acl_actions
+                        .iter()
+                        .position(|v| v == &options.acl.default_forward),
+                )
+                .small()
+                .on_change(cx.listener(move |this, index: &usize, _, cx| {
+                    this.mesh_form.easytier.acl.default_forward = acl_actions[*index];
+                    cx.notify();
+                })),
+            ))
+            .child(dialog_field_with_desc(
+                p,
+                self.tr("ACL 分组定义（可选）", "ACL groups (optional)"),
+                self.tr(
+                    "格式：*分组名:密钥（* 表示本机加入该分组）；编辑已存分组可省略 :密钥。",
+                    "Format: *name:secret (* joins the group). Existing secrets may omit :secret on edit.",
+                ),
+                &self.mesh_form.et_acl_groups,
+                FieldWidth::Full,
+            ))
+            .when(!acl_rules.is_empty(), |d| {
+                d.child(
+                    div().flex().flex_col().gap_1p5().children(
+                        acl_rules.into_iter().enumerate().map(|(index, rule)| {
+                            let mut parts = vec![
+                                chain_label(rule.chain).to_string(),
+                                action_label(rule.action).to_string(),
+                                proto_label(rule.protocol).to_string(),
+                                format!("P{}", rule.priority),
+                            ];
+                            if !rule.ports.is_empty() {
+                                parts.push(format!("port {}", rule.ports.join(",")));
+                            }
+                            if !rule.source_ips.is_empty() {
+                                parts.push(format!("src {}", rule.source_ips.join(",")));
+                            }
+                            if !rule.destination_ips.is_empty() {
+                                parts.push(format!("dst {}", rule.destination_ips.join(",")));
+                            }
+                            if !rule.source_groups.is_empty() {
+                                parts.push(format!("srcGrp {}", rule.source_groups.join(",")));
+                            }
+                            if !rule.destination_groups.is_empty() {
+                                parts.push(format!("dstGrp {}", rule.destination_groups.join(",")));
+                            }
+                            if rule.stateful {
+                                parts.push("stateful".into());
+                            }
+                            let title = if rule.name.is_empty() {
+                                format!("#{}", index + 1)
+                            } else {
+                                rule.name.clone()
+                            };
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .px_3()
+                                .py_1p5()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(p.border)
+                                .bg(p.detail_surface(false))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .flex()
+                                        .flex_col()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(p.fg)
+                                                .truncate()
+                                                .child(title),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(p.muted_fg)
+                                                .truncate()
+                                                .child(parts.join(" · ")),
+                                        ),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "et-acl-rule-del-{index}"
+                                    )))
+                                    .ghost()
+                                    .compact()
+                                    .label(self.tr("删除", "Delete"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if index < this.mesh_form.et_acl_rules.len() {
+                                            this.mesh_form.et_acl_rules.remove(index);
+                                            cx.notify();
+                                        }
+                                    })),
+                                )
+                        }),
+                    ),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_3()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(p.border)
+                    .bg(p.detail_surface(false))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                ChoiceGroup::new(
+                                    "et-rule-chain",
+                                    vec![
+                                        self.tr("入站", "Inbound"),
+                                        self.tr("出站", "Outbound"),
+                                        self.tr("转发", "Forward"),
+                                    ],
+                                    acl_chains
+                                        .iter()
+                                        .position(|v| v == &self.mesh_form.et_rule_chain),
+                                )
+                                .small()
+                                .on_change(cx.listener(move |this, idx: &usize, _, cx| {
+                                    this.mesh_form.et_rule_chain = acl_chains[*idx];
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                ChoiceGroup::new(
+                                    "et-rule-action",
+                                    vec![self.tr("允许", "Allow"), self.tr("丢弃", "Drop")],
+                                    acl_actions
+                                        .iter()
+                                        .position(|v| v == &self.mesh_form.et_rule_action),
+                                )
+                                .small()
+                                .on_change(cx.listener(move |this, idx: &usize, _, cx| {
+                                    this.mesh_form.et_rule_action = acl_actions[*idx];
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                ChoiceGroup::new(
+                                    "et-rule-proto",
+                                    vec![
+                                        self.tr("全部", "Any"),
+                                        "TCP".into(),
+                                        "UDP".into(),
+                                        "ICMP".into(),
+                                        "ICMPv6".into(),
+                                    ],
+                                    acl_protos
+                                        .iter()
+                                        .position(|v| v == &self.mesh_form.et_rule_proto),
+                                )
+                                .small()
+                                .on_change(cx.listener(move |this, idx: &usize, _, cx| {
+                                    this.mesh_form.et_rule_proto = acl_protos[*idx];
+                                    cx.notify();
+                                })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .grid()
+                            .grid_cols(2)
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(inline_field_label(p, self.tr("规则名称", "Rule name")))
+                                    .child(Input::new(&self.mesh_form.et_rule_name)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(inline_field_label(p, self.tr("优先级", "Priority")))
+                                    .child(Input::new(&self.mesh_form.et_rule_priority)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(inline_field_label(p, self.tr("目标端口", "Ports")))
+                                    .child(Input::new(&self.mesh_form.et_rule_ports)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(inline_field_label(p, self.tr("源 IP/CIDR", "Source IPs")))
+                                    .child(Input::new(&self.mesh_form.et_rule_src_ips)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(inline_field_label(p, self.tr("目标 IP/CIDR", "Dest IPs")))
+                                    .child(Input::new(&self.mesh_form.et_rule_dst_ips)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(inline_field_label(p, self.tr("源分组", "Source groups")))
+                                    .child(Input::new(&self.mesh_form.et_rule_src_groups)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(inline_field_label(p, self.tr("目标分组", "Dest groups")))
+                                    .child(Input::new(&self.mesh_form.et_rule_dst_groups)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        Switch::new("et-rule-stateful")
+                                            .checked(self.mesh_form.et_rule_stateful)
+                                            .on_change(cx.listener(|this, v, _, cx| {
+                                                this.mesh_form.et_rule_stateful = *v;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.muted_fg)
+                                            .child(self.tr("有状态跟踪", "Stateful")),
+                                    ),
+                            )
+                            .child(
+                                Button::new("et-acl-rule-add")
+                                    .compact()
+                                    .outline()
+                                    .label(self.tr("添加规则", "Add rule"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.mesh_form.append_acl_rule(window, cx);
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
             .child(divider(p))
             .child(dialog_section_heading(
                 p,

@@ -126,6 +126,7 @@ pub(super) enum Command {
     LoginMesh(String),
     LogoutMesh(String),
     ShareMesh(String),
+    ShowVpnPortalConfig(String),
     ReceiveFromPeer(String, String),
     ProbePeer(String, String),
     AddPeerForward(String, String),
@@ -325,6 +326,14 @@ impl AppView {
                         !active && available,
                         Command::EditMesh(id.clone()),
                     ));
+                if p.provider == MeshProvider::EasyTier && p.easytier.vpn_portal.enabled {
+                    menu = menu.item(item(
+                        &view,
+                        tr(lang, "WireGuard 门户配置…", "WireGuard portal config…"),
+                        true,
+                        Command::ShowVpnPortalConfig(id.clone()),
+                    ));
+                }
                 if active && p.provider == MeshProvider::Tailscale {
                     menu = menu.item(item(
                         &view,
@@ -1909,6 +1918,9 @@ impl AppView {
             }
             Command::ShareMesh(id) => {
                 self.open_mesh_share_dialog(id, window, cx);
+            }
+            Command::ShowVpnPortalConfig(id) => {
+                self.open_vpn_portal_dialog(&id, window, cx);
             }
             Command::ReceiveFromPeer(profile_id, peer_id) => {
                 if let Some((_, peer)) = self.mesh_peer(&profile_id, &peer_id)

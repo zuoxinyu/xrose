@@ -533,6 +533,7 @@ pub struct AppView {
     import_busy: bool,
     traffic_ui: traffic_statistics::TrafficUi,
     mesh_form: mesh::MeshForm,
+    pub(super) vpn_portal_modal: Option<(String, String)>,
     forward_editor: Option<mesh::ForwardEditor>,
     mesh_sync_ui: mesh_sync::SyncUi,
     config_import_ui: config_import::ConfigImportUi,
@@ -884,6 +885,7 @@ impl AppView {
         let view = Self {
             traffic_ui,
             mesh_form: mesh::MeshForm::new(window, cx),
+            vpn_portal_modal: None,
             forward_editor: None,
             mesh_sync_ui: mesh_sync::SyncUi::new(window, cx),
             config_import_ui: config_import::ConfigImportUi::default(),
