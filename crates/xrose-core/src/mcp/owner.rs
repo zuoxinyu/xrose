@@ -1,5 +1,8 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use fs2::FileExt;
@@ -84,11 +87,30 @@ pub fn count_live_instances(paths: &AppPaths) -> usize {
     live
 }
 
+#[derive(Debug)]
+struct HeldWriteLock {
+    file: File,
+}
+
+impl Drop for HeldWriteLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+thread_local! {
+    static THREAD_WRITE_LOCKS: RefCell<HashMap<PathBuf, Weak<HeldWriteLock>>> =
+        RefCell::new(HashMap::new());
+}
+
 /// Short-lived exclusive directory write lock shared between `AppService` and
 /// writable `xrose-cli` commands so concurrent profile/settings edits never race.
+///
+/// Re-entrant on the calling thread: nested acquisitions in the same thread share
+/// the active lock handle instead of deadlocking against their own file lock.
 #[derive(Debug)]
 pub struct DirectoryWriteLock {
-    file: File,
+    _held: Arc<HeldWriteLock>,
 }
 
 impl DirectoryWriteLock {
@@ -99,6 +121,15 @@ impl DirectoryWriteLock {
     pub fn acquire_with_timeout(paths: &AppPaths, timeout: Duration) -> Result<Self> {
         std::fs::create_dir_all(&paths.runtime_dir)
             .map_err(|e| io_context(&paths.runtime_dir, e))?;
+        let canonical_dir =
+            std::fs::canonicalize(&paths.runtime_dir).unwrap_or_else(|_| paths.runtime_dir.clone());
+        let lock_key = canonical_dir.join("xrose-write.lock");
+        if let Some(held) =
+            THREAD_WRITE_LOCKS.with(|locks| locks.borrow().get(&lock_key).and_then(Weak::upgrade))
+        {
+            return Ok(Self { _held: held });
+        }
+
         let path = paths.runtime_dir.join("xrose-write.lock");
         let file = OpenOptions::new()
             .read(true)
@@ -110,7 +141,15 @@ impl DirectoryWriteLock {
         let deadline = Instant::now() + timeout;
         loop {
             match file.try_lock_exclusive() {
-                Ok(()) => return Ok(Self { file }),
+                Ok(()) => {
+                    let held = Arc::new(HeldWriteLock { file });
+                    THREAD_WRITE_LOCKS.with(|locks| {
+                        let mut locks = locks.borrow_mut();
+                        locks.retain(|_, weak| weak.strong_count() > 0);
+                        locks.insert(lock_key, Arc::downgrade(&held));
+                    });
+                    return Ok(Self { _held: held });
+                }
                 Err(_) if Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(25));
                 }
@@ -121,12 +160,6 @@ impl DirectoryWriteLock {
                 }
             }
         }
-    }
-}
-
-impl Drop for DirectoryWriteLock {
-    fn drop(&mut self) {
-        let _ = self.file.unlock();
     }
 }
 
@@ -230,5 +263,58 @@ pub fn build_owner_meta(paths: &AppPaths) -> OwnerMeta {
         pid: std::process::id(),
         started_at: now_unix(),
         endpoint: endpoint_display(paths),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn directory_write_lock_is_reentrant_on_same_thread_and_blocks_other_threads() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = AppPaths::from_root(dir.path());
+
+        let outer = DirectoryWriteLock::acquire(&paths).expect("outer lock should succeed");
+        let inner = DirectoryWriteLock::acquire(&paths)
+            .expect("re-entrant same-thread lock should succeed");
+
+        let paths_for_thread = paths.clone();
+        let blocked_while_both = std::thread::spawn(move || {
+            DirectoryWriteLock::acquire_with_timeout(&paths_for_thread, Duration::from_millis(80))
+                .is_err()
+        })
+        .join()
+        .expect("thread join");
+        assert!(
+            blocked_while_both,
+            "another thread must be blocked while outer and inner guards are held"
+        );
+
+        drop(inner);
+
+        let paths_for_thread = paths.clone();
+        let blocked_while_outer = std::thread::spawn(move || {
+            DirectoryWriteLock::acquire_with_timeout(&paths_for_thread, Duration::from_millis(80))
+                .is_err()
+        })
+        .join()
+        .expect("thread join");
+        assert!(
+            blocked_while_outer,
+            "another thread must stay blocked while outer guard is still held"
+        );
+
+        drop(outer);
+
+        let acquired_after_release = std::thread::spawn(move || {
+            DirectoryWriteLock::acquire_with_timeout(&paths, Duration::from_millis(80)).is_ok()
+        })
+        .join()
+        .expect("thread join");
+        assert!(
+            acquired_after_release,
+            "another thread should acquire the lock once all same-thread guards drop"
+        );
     }
 }
