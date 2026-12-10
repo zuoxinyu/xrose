@@ -141,38 +141,138 @@ impl Page {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MatcherCategory {
+    Domain,
+    Ip,
+    ProcessPort,
+    TrafficSet,
+}
+
+impl MatcherCategory {
+    pub(crate) const fn all() -> [MatcherCategory; 4] {
+        [
+            MatcherCategory::Domain,
+            MatcherCategory::Ip,
+            MatcherCategory::ProcessPort,
+            MatcherCategory::TrafficSet,
+        ]
+    }
+
+    pub(crate) fn label(&self, lang: Language) -> SharedString {
+        let (zh, en) = match self {
+            MatcherCategory::Domain => ("域名", "Domain"),
+            MatcherCategory::Ip => ("IP", "IP"),
+            MatcherCategory::ProcessPort => ("进程与端口", "Process & Port"),
+            MatcherCategory::TrafficSet => ("流量与集合", "Traffic & Sets"),
+        };
+        tr(lang, zh, en)
+    }
+
+    pub(crate) const fn kinds(&self) -> &'static [MatcherKind] {
+        match self {
+            MatcherCategory::Domain => &[
+                MatcherKind::Suffix,
+                MatcherKind::Domain,
+                MatcherKind::Keyword,
+                MatcherKind::Regex,
+                MatcherKind::Geo,
+            ],
+            MatcherCategory::Ip => &[MatcherKind::Ip, MatcherKind::GeoIp, MatcherKind::SourceIp],
+            MatcherCategory::ProcessPort => &[
+                MatcherKind::Process,
+                MatcherKind::ProcessPath,
+                MatcherKind::Port,
+                MatcherKind::SourcePort,
+            ],
+            MatcherCategory::TrafficSet => &[
+                MatcherKind::RuleSet,
+                MatcherKind::Network,
+                MatcherKind::Inbound,
+                MatcherKind::Protocol,
+            ],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MatcherKind {
     Domain,
     Suffix,
+    Keyword,
+    Regex,
     Geo,
-    RuleSet,
     Ip,
+    GeoIp,
+    SourceIp,
     Process,
+    ProcessPath,
     Port,
+    SourcePort,
+    RuleSet,
+    Network,
+    Inbound,
+    Protocol,
 }
 
 impl MatcherKind {
-    pub(crate) const fn all() -> [MatcherKind; 7] {
+    pub(crate) const fn all() -> [MatcherKind; 16] {
         [
             MatcherKind::Domain,
             MatcherKind::Suffix,
+            MatcherKind::Keyword,
+            MatcherKind::Regex,
             MatcherKind::Geo,
-            MatcherKind::RuleSet,
             MatcherKind::Ip,
+            MatcherKind::GeoIp,
+            MatcherKind::SourceIp,
             MatcherKind::Process,
+            MatcherKind::ProcessPath,
             MatcherKind::Port,
+            MatcherKind::SourcePort,
+            MatcherKind::RuleSet,
+            MatcherKind::Network,
+            MatcherKind::Inbound,
+            MatcherKind::Protocol,
         ]
+    }
+
+    pub(crate) const fn category(&self) -> MatcherCategory {
+        match self {
+            MatcherKind::Domain
+            | MatcherKind::Suffix
+            | MatcherKind::Keyword
+            | MatcherKind::Regex
+            | MatcherKind::Geo => MatcherCategory::Domain,
+            MatcherKind::Ip | MatcherKind::GeoIp | MatcherKind::SourceIp => MatcherCategory::Ip,
+            MatcherKind::Process
+            | MatcherKind::ProcessPath
+            | MatcherKind::Port
+            | MatcherKind::SourcePort => MatcherCategory::ProcessPort,
+            MatcherKind::RuleSet
+            | MatcherKind::Network
+            | MatcherKind::Inbound
+            | MatcherKind::Protocol => MatcherCategory::TrafficSet,
+        }
     }
 
     pub(crate) fn label(&self, lang: Language) -> SharedString {
         let (zh, en) = match self {
             MatcherKind::Domain => ("完整域名", "Exact domain"),
             MatcherKind::Suffix => ("域名后缀", "Domain suffix"),
+            MatcherKind::Keyword => ("关键词", "Keyword"),
+            MatcherKind::Regex => ("正则", "Regex"),
             MatcherKind::Geo => ("GeoSite", "GeoSite"),
-            MatcherKind::RuleSet => ("规则集", "Rule set"),
             MatcherKind::Ip => ("IP / CIDR", "IP / CIDR"),
+            MatcherKind::GeoIp => ("GeoIP", "GeoIP"),
+            MatcherKind::SourceIp => ("源 IP", "Source IP"),
             MatcherKind::Process => ("进程名", "Process"),
-            MatcherKind::Port => ("端口", "Port"),
+            MatcherKind::ProcessPath => ("进程路径", "Process path"),
+            MatcherKind::Port => ("目标端口", "Port"),
+            MatcherKind::SourcePort => ("源端口", "Source port"),
+            MatcherKind::RuleSet => ("规则集", "Rule set"),
+            MatcherKind::Network => ("传输网络", "Network"),
+            MatcherKind::Inbound => ("入站标识", "Inbound"),
+            MatcherKind::Protocol => ("嗅探协议", "Sniff protocol"),
         };
         tr(lang, zh, en)
     }
@@ -181,11 +281,20 @@ impl MatcherKind {
         match self {
             MatcherKind::Domain => "domain:",
             MatcherKind::Suffix => "suffix:",
+            MatcherKind::Keyword => "keyword:",
+            MatcherKind::Regex => "regex:",
             MatcherKind::Geo => "geosite:",
-            MatcherKind::RuleSet => "ruleset:",
             MatcherKind::Ip => "ip:",
+            MatcherKind::GeoIp => "geoip:",
+            MatcherKind::SourceIp => "src-ip:",
             MatcherKind::Process => "process:",
+            MatcherKind::ProcessPath => "path:",
             MatcherKind::Port => "port:",
+            MatcherKind::SourcePort => "src-port:",
+            MatcherKind::RuleSet => "ruleset:",
+            MatcherKind::Network => "network:",
+            MatcherKind::Inbound => "inbound:",
+            MatcherKind::Protocol => "protocol:",
         }
     }
 
@@ -196,13 +305,134 @@ impl MatcherKind {
                 "example.com, comma-separated",
             ),
             MatcherKind::Suffix => ("openai.com, google.com", "openai.com, google.com"),
+            MatcherKind::Keyword => ("cdn, analytics", "cdn, analytics"),
+            MatcherKind::Regex => (r"^ad\..*\.example\.com$", r"^ad\..*\.example\.com$"),
             MatcherKind::Geo => ("cn, gfw, geolocation-!cn", "cn, gfw, geolocation-!cn"),
-            MatcherKind::RuleSet => ("geosite-gfw, geoip-cn", "geosite-gfw, geoip-cn"),
-            MatcherKind::Ip => ("10.0.0.0/8, 192.168.1.0/24", "10.0.0.0/8, 192.168.1.0/24"),
+            MatcherKind::Ip => (
+                "198.51.100.0/24, 2001:db8::/32",
+                "198.51.100.0/24, 2001:db8::/32",
+            ),
+            MatcherKind::GeoIp => ("cn, private", "cn, private"),
+            MatcherKind::SourceIp => (
+                "198.51.100.10/32, 203.0.113.0/24",
+                "198.51.100.10/32, 203.0.113.0/24",
+            ),
             MatcherKind::Process => ("chrome, telegram", "chrome, telegram"),
+            MatcherKind::ProcessPath => (
+                "/usr/bin/curl, /opt/tools/client",
+                "/usr/bin/curl, /opt/tools/client",
+            ),
             MatcherKind::Port => ("443, 8000-8080", "443, 8000-8080"),
+            MatcherKind::SourcePort => ("10000-20000, 51820", "10000-20000, 51820"),
+            MatcherKind::RuleSet => ("geosite-gfw, geoip-cn", "geosite-gfw, geoip-cn"),
+            MatcherKind::Network => ("tcp / udp / tcp,udp", "tcp / udp / tcp,udp"),
+            MatcherKind::Inbound => ("mixed-in, tun-in", "mixed-in, tun-in"),
+            MatcherKind::Protocol => ("tls, http, quic, bittorrent", "tls, http, quic, bittorrent"),
         };
         tr(lang, zh, en)
+    }
+
+    pub(crate) fn read_from(&self, m: &xrose_core::model::Matchers) -> String {
+        match self {
+            MatcherKind::Domain => m.domains.join(", "),
+            MatcherKind::Suffix => m.domain_suffixes.join(", "),
+            MatcherKind::Keyword => m.domain_keywords.join(", "),
+            MatcherKind::Regex => m.domain_regexes.join(", "),
+            MatcherKind::Geo => m.geosites.join(", "),
+            MatcherKind::Ip => m.ip_cidrs.join(", "),
+            MatcherKind::GeoIp => m.geoips.join(", "),
+            MatcherKind::SourceIp => m.source_ip_cidrs.join(", "),
+            MatcherKind::Process => m.process_names.join(", "),
+            MatcherKind::ProcessPath => m.process_paths.join(", "),
+            MatcherKind::Port => m.ports.join(", "),
+            MatcherKind::SourcePort => m.source_ports.join(", "),
+            MatcherKind::RuleSet => m.rule_sets.join(", "),
+            MatcherKind::Network => m
+                .network
+                .map(|n| n.as_str().to_string())
+                .unwrap_or_default(),
+            MatcherKind::Inbound => m.inbound_tags.join(", "),
+            MatcherKind::Protocol => m.protocols.join(", "),
+        }
+    }
+
+    pub(crate) fn has_value(&self, m: &xrose_core::model::Matchers) -> bool {
+        match self {
+            MatcherKind::Domain => !m.domains.is_empty(),
+            MatcherKind::Suffix => !m.domain_suffixes.is_empty(),
+            MatcherKind::Keyword => !m.domain_keywords.is_empty(),
+            MatcherKind::Regex => !m.domain_regexes.is_empty(),
+            MatcherKind::Geo => !m.geosites.is_empty(),
+            MatcherKind::Ip => !m.ip_cidrs.is_empty(),
+            MatcherKind::GeoIp => !m.geoips.is_empty(),
+            MatcherKind::SourceIp => !m.source_ip_cidrs.is_empty(),
+            MatcherKind::Process => !m.process_names.is_empty(),
+            MatcherKind::ProcessPath => !m.process_paths.is_empty(),
+            MatcherKind::Port => !m.ports.is_empty(),
+            MatcherKind::SourcePort => !m.source_ports.is_empty(),
+            MatcherKind::RuleSet => !m.rule_sets.is_empty(),
+            MatcherKind::Network => m.network.is_some(),
+            MatcherKind::Inbound => !m.inbound_tags.is_empty(),
+            MatcherKind::Protocol => !m.protocols.is_empty(),
+        }
+    }
+
+    pub(crate) fn write_to(&self, m: &mut xrose_core::model::Matchers, values: Vec<String>) {
+        match self {
+            MatcherKind::Domain => m.domains = values,
+            MatcherKind::Suffix => m.domain_suffixes = values,
+            MatcherKind::Keyword => m.domain_keywords = values,
+            MatcherKind::Regex => m.domain_regexes = values,
+            MatcherKind::Geo => m.geosites = values,
+            MatcherKind::Ip => m.ip_cidrs = values,
+            MatcherKind::GeoIp => m.geoips = values,
+            MatcherKind::SourceIp => m.source_ip_cidrs = values,
+            MatcherKind::Process => m.process_names = values,
+            MatcherKind::ProcessPath => m.process_paths = values,
+            MatcherKind::Port => m.ports = values,
+            MatcherKind::SourcePort => m.source_ports = values,
+            MatcherKind::RuleSet => m.rule_sets = values,
+            MatcherKind::Network => {
+                m.network = if values.is_empty() {
+                    None
+                } else {
+                    match values.join(",").to_ascii_lowercase().as_str() {
+                        "tcp" => Some(xrose_core::model::Network::Tcp),
+                        "udp" => Some(xrose_core::model::Network::Udp),
+                        "tcp,udp" | "tcp+udp" | "tcp_udp" | "both" => {
+                            Some(xrose_core::model::Network::TcpUdp)
+                        }
+                        _ => None,
+                    }
+                };
+            }
+            MatcherKind::Inbound => m.inbound_tags = values,
+            MatcherKind::Protocol => m.protocols = values,
+        }
+    }
+
+    pub(crate) fn primary_for(m: &xrose_core::model::Matchers) -> MatcherKind {
+        [
+            MatcherKind::Suffix,
+            MatcherKind::Domain,
+            MatcherKind::Keyword,
+            MatcherKind::Regex,
+            MatcherKind::Geo,
+            MatcherKind::RuleSet,
+            MatcherKind::Ip,
+            MatcherKind::GeoIp,
+            MatcherKind::SourceIp,
+            MatcherKind::Process,
+            MatcherKind::ProcessPath,
+            MatcherKind::Port,
+            MatcherKind::SourcePort,
+            MatcherKind::Network,
+            MatcherKind::Inbound,
+            MatcherKind::Protocol,
+        ]
+        .into_iter()
+        .find(|kind| kind.has_value(m))
+        .unwrap_or(MatcherKind::Suffix)
     }
 }
 
@@ -431,6 +661,8 @@ pub struct AppView {
     pub(crate) show_dns_form: bool,
     pub(crate) show_fake_ip_filter: bool,
     pub(crate) show_host_form: bool,
+    pub(crate) editing_rule: Option<(String, Option<String>)>,
+    pub(crate) rule_draft_matchers: xrose_core::model::Matchers,
     pub(crate) matcher_kind: MatcherKind,
     pub(crate) rule_action: RouteActionKind,
     pub(crate) rule_outbound_group: Option<String>,
@@ -778,6 +1010,8 @@ impl AppView {
             show_dns_form: false,
             show_fake_ip_filter: false,
             show_host_form: false,
+            editing_rule: None,
+            rule_draft_matchers: Default::default(),
             matcher_kind: initial_matcher_kind,
             rule_action: RouteActionKind::Proxy,
             rule_outbound_group: None,

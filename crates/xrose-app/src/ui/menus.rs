@@ -91,6 +91,7 @@ pub(super) enum Command {
     DeleteNodes(Vec<String>),
     BatchNodes,
     CleanNodes,
+    EditRule(String, Option<String>),
     MoveRule(String, Option<String>, isize),
     AssignRule(String, Option<String>),
     DeleteRule(String),
@@ -1058,7 +1059,15 @@ impl AppView {
                 let Some(index) = rules.iter().position(|r| r.id == id) else {
                     return menu;
                 };
+                let can_edit = !busy("core");
                 menu = menu
+                    .item(add(
+                        "编辑规则",
+                        "Edit rule",
+                        can_edit,
+                        Command::EditRule(id.clone(), group.clone()),
+                    ))
+                    .separator()
                     .item(add(
                         "上移",
                         "Move up",
@@ -1072,7 +1081,6 @@ impl AppView {
                         Command::MoveRule(id.clone(), group.clone(), 1),
                     ));
                 let groups = self.snapshot.model.routing.rule_groups.clone();
-                let can_edit = !busy("core");
                 let sub_view = view.clone();
                 let sub_id = id.clone();
                 let submenu = PopupMenu::build(window, cx, move |mut sub, _, _| {
@@ -1592,16 +1600,18 @@ impl AppView {
                 !busy("core") && self.snapshot.model.group(id).is_some()
             }
             Command::OpenGroupSwitchSettings(id) => self.snapshot.model.group(id).is_some(),
-            Command::DeleteRule(id) | Command::AssignRule(id, _) | Command::MoveRule(id, _, _) => {
-                self.snapshot
-                    .model
-                    .routing
-                    .rule_groups
-                    .iter()
-                    .flat_map(|g| &g.rules)
-                    .chain(self.snapshot.model.routing.rules.iter())
-                    .any(|r| &r.id == id)
-            }
+            Command::EditRule(id, _)
+            | Command::DeleteRule(id)
+            | Command::AssignRule(id, _)
+            | Command::MoveRule(id, _, _) => self
+                .snapshot
+                .model
+                .routing
+                .rule_groups
+                .iter()
+                .flat_map(|g| &g.rules)
+                .chain(self.snapshot.model.routing.rules.iter())
+                .any(|r| &r.id == id),
             Command::RenameGroup(id)
             | Command::EnableGroup(id)
             | Command::MoveGroup(id, _)
@@ -2054,6 +2064,9 @@ impl AppView {
                 }
             }
             Command::CleanNodes => {}
+            Command::EditRule(id, group) => {
+                self.open_rule_editor(&id, group, window, cx);
+            }
             Command::MoveRule(id, group, offset) => {
                 self.service.move_rule(&id, group.as_deref(), offset)
             }

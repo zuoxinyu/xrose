@@ -6,14 +6,14 @@ use gpui_kit::component::{ActiveTheme, Icon, Sizable, WindowExt};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use xrose_core::model::{
-    DomainStrategy, Matchers, RouteAction, RouteActionKind, RoutePreset, RouteRule,
+    DomainStrategy, Matchers, Network, RouteAction, RouteActionKind, RoutePreset, RouteRule,
 };
 
 use super::menus::{self, MenuTarget};
 use super::route_drag::{self, RouteDrag};
 use super::theme::palette;
 use super::widgets::*;
-use super::{AppView, MatcherKind};
+use super::{AppView, MatcherCategory, MatcherKind};
 use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu};
 use gpui_kit::component::tooltip::Tooltip;
 
@@ -645,8 +645,14 @@ impl AppView {
                                     } else {
                                         self.tr("添加规则", "Add rule")
                                     })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.show_rule_form = !this.show_rule_form;
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        if this.show_rule_form {
+                                            this.show_rule_form = false;
+                                            this.reset_rule_composer(window, cx);
+                                        } else {
+                                            this.reset_rule_composer(window, cx);
+                                            this.show_rule_form = true;
+                                        }
                                         cx.notify();
                                     })),
                             ),
@@ -1027,6 +1033,105 @@ impl AppView {
         SlidingTabTrack::new("route-group-tabs", selected_item).children(items)
     }
 
+    fn sync_active_matcher_to_draft(&mut self, cx: &gpui_kit::App) {
+        if self.matcher_kind == MatcherKind::Network {
+            return;
+        }
+        let raw = self.rule_value.read(cx).value().to_string();
+        let values: Vec<String> = raw
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        self.matcher_kind
+            .write_to(&mut self.rule_draft_matchers, values);
+    }
+
+    fn switch_matcher_kind(
+        &mut self,
+        next: MatcherKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_active_matcher_to_draft(cx);
+        self.matcher_kind = next;
+        let placeholder = next.placeholder(self.lang());
+        let text = if next == MatcherKind::Network {
+            String::new()
+        } else {
+            next.read_from(&self.rule_draft_matchers)
+        };
+        self.rule_value.update(cx, |input, cx| {
+            input.set_placeholder(placeholder, window, cx);
+            input.set_value(text, window, cx);
+        });
+    }
+
+    pub(super) fn reset_rule_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editing_rule = None;
+        self.rule_draft_matchers = Matchers::default();
+        self.matcher_kind = MatcherKind::Suffix;
+        self.rule_action = RouteActionKind::Proxy;
+        self.rule_outbound_group = None;
+        let placeholder = self.matcher_kind.placeholder(self.lang());
+        self.rule_name
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.rule_value.update(cx, |input, cx| {
+            input.set_placeholder(placeholder, window, cx);
+            input.set_value("", window, cx);
+        });
+    }
+
+    pub(super) fn open_rule_editor(
+        &mut self,
+        rule_id: &str,
+        group_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rule = match &group_id {
+            Some(gid) => self
+                .snapshot
+                .model
+                .routing
+                .rule_groups
+                .iter()
+                .find(|g| &g.id == gid)
+                .and_then(|g| g.rules.iter().find(|r| r.id == rule_id)),
+            None => self
+                .snapshot
+                .model
+                .routing
+                .rules
+                .iter()
+                .find(|r| r.id == rule_id),
+        }
+        .cloned();
+        let Some(rule) = rule else {
+            return;
+        };
+        let primary = MatcherKind::primary_for(&rule.matchers);
+        self.editing_rule = Some((rule.id.clone(), group_id));
+        self.rule_draft_matchers = rule.matchers.clone();
+        self.matcher_kind = primary;
+        self.rule_action = rule.action.kind;
+        self.rule_outbound_group = rule.action.group.clone();
+        let placeholder = primary.placeholder(self.lang());
+        let initial_value = if primary == MatcherKind::Network {
+            String::new()
+        } else {
+            primary.read_from(&self.rule_draft_matchers)
+        };
+        self.rule_name
+            .update(cx, |input, cx| input.set_value(rule.name, window, cx));
+        self.rule_value.update(cx, |input, cx| {
+            input.set_placeholder(placeholder, window, cx);
+            input.set_value(initial_value, window, cx);
+        });
+        self.show_rule_form = true;
+        cx.notify();
+    }
+
     fn route_rule_composer(
         &self,
         model: &xrose_core::model::AppModel,
@@ -1035,7 +1140,19 @@ impl AppView {
         lang: xrose_core::settings::Language,
         cx: &mut Context<Self>,
     ) -> Div {
-        let kinds = MatcherKind::all();
+        let categories = MatcherCategory::all();
+        let active_cat = self.matcher_kind.category();
+        let cat_kinds = active_cat.kinds();
+        let network_choices = [
+            None,
+            Some(Network::Tcp),
+            Some(Network::Udp),
+            Some(Network::TcpUdp),
+        ];
+        let other_active: Vec<MatcherKind> = MatcherKind::all()
+            .into_iter()
+            .filter(|k| *k != self.matcher_kind && k.has_value(&self.rule_draft_matchers))
+            .collect();
         let action_kinds = [
             RouteActionKind::Proxy,
             RouteActionKind::Direct,
@@ -1061,6 +1178,7 @@ impl AppView {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap_2()
                     .child(field_label(self.tr("规则名称", "Name")))
@@ -1069,7 +1187,14 @@ impl AppView {
                             .w(px(280.))
                             .max_w_full()
                             .child(Input::new(&self.rule_name)),
-                    ),
+                    )
+                    .when(self.editing_rule.is_some(), |d| {
+                        d.child(pill(
+                            self.tr("编辑规则", "Editing rule"),
+                            p.primary,
+                            p.accent,
+                        ))
+                    }),
             )
             .child(
                 div().flex().w_full().child(
@@ -1077,6 +1202,7 @@ impl AppView {
                         .flex()
                         .flex_col()
                         .gap_3()
+                        .w_full()
                         .max_w_full()
                         .child(
                             div()
@@ -1084,23 +1210,52 @@ impl AppView {
                                 .flex_wrap()
                                 .items_center()
                                 .gap_2()
-                                .child(field_label(self.tr("匹配维度", "Matcher")))
+                                .child(field_label(self.tr("匹配维度", "Category")))
                                 .child(
                                     ChoiceGroup::new(
-                                        "rule-matcher",
-                                        kinds.iter().map(|kind| kind.label(lang)).collect(),
-                                        kinds.iter().position(|kind| *kind == self.matcher_kind),
+                                        "rule-matcher-category",
+                                        categories.iter().map(|cat| cat.label(lang)).collect(),
+                                        categories.iter().position(|cat| *cat == active_cat),
                                     )
                                     .small()
                                     .on_change(cx.listener(
-                                        move |this, index, window, cx| {
-                                            this.matcher_kind = kinds[*index];
-                                            let placeholder =
-                                                this.matcher_kind.placeholder(this.lang());
-                                            this.rule_value.update(cx, |input, cx| {
-                                                input.set_placeholder(placeholder, window, cx)
-                                            });
+                                        move |this, index: &usize, window, cx| {
+                                            this.sync_active_matcher_to_draft(cx);
+                                            let cat = categories[*index];
+                                            let next = cat
+                                                .kinds()
+                                                .iter()
+                                                .copied()
+                                                .find(|k| k.has_value(&this.rule_draft_matchers))
+                                                .unwrap_or(cat.kinds()[0]);
+                                            this.switch_matcher_kind(next, window, cx);
                                             cx.notify();
+                                        },
+                                    )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
+                                .child(field_label(self.tr("细分子类", "Matcher")))
+                                .child(
+                                    ChoiceGroup::new(
+                                        ("rule-matcher-kind", active_cat as usize),
+                                        cat_kinds.iter().map(|kind| kind.label(lang)).collect(),
+                                        cat_kinds
+                                            .iter()
+                                            .position(|kind| *kind == self.matcher_kind),
+                                    )
+                                    .small()
+                                    .on_change(cx.listener(
+                                        move |this, index: &usize, window, cx| {
+                                            if let Some(&next) = cat_kinds.get(*index) {
+                                                this.switch_matcher_kind(next, window, cx);
+                                                cx.notify();
+                                            }
                                         },
                                     )),
                                 ),
@@ -1112,21 +1267,98 @@ impl AppView {
                                 .gap_2()
                                 .w_full()
                                 .child(field_label(self.tr("匹配内容", "Pattern")))
-                                .child(
-                                    div().flex_1().min_w(px(0.)).child(
-                                        Input::new(&self.rule_value).prefix(
-                                            div()
-                                                .pr_2()
-                                                .border_r_1()
-                                                .border_color(p.border)
-                                                .text_xs()
-                                                .font_family(mono)
-                                                .text_color(p.muted_fg)
-                                                .child(self.matcher_kind.prefix()),
-                                        ),
+                                .child(if self.matcher_kind == MatcherKind::Network {
+                                    ChoiceGroup::new(
+                                        "rule-network-choice",
+                                        vec![
+                                            self.tr("不限", "Any"),
+                                            "TCP".into(),
+                                            "UDP".into(),
+                                            "TCP + UDP".into(),
+                                        ],
+                                        network_choices
+                                            .iter()
+                                            .position(|n| *n == self.rule_draft_matchers.network),
+                                    )
+                                    .small()
+                                    .on_change(cx.listener(move |this, index: &usize, _, cx| {
+                                        if let Some(&net) = network_choices.get(*index) {
+                                            this.rule_draft_matchers.network = net;
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .into_any_element()
+                                } else {
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .child(
+                                            Input::new(&self.rule_value).prefix(
+                                                div()
+                                                    .pr_2()
+                                                    .border_r_1()
+                                                    .border_color(p.border)
+                                                    .text_xs()
+                                                    .font_family(mono)
+                                                    .text_color(p.muted_fg)
+                                                    .child(self.matcher_kind.prefix()),
+                                            ),
+                                        )
+                                        .into_any_element()
+                                }),
+                        )
+                        .when(!other_active.is_empty(), |d| {
+                            let summary = other_active
+                                .iter()
+                                .map(|k| k.label(lang).to_string())
+                                .collect::<Vec<_>>()
+                                .join("、");
+                            let notice = if lang == xrose_core::settings::Language::Zh {
+                                format!(
+                                    "已保留其他 {} 个匹配条件（{}）",
+                                    other_active.len(),
+                                    summary
+                                )
+                            } else {
+                                format!(
+                                    "Keeping {} other condition(s): {}",
+                                    other_active.len(),
+                                    summary
+                                )
+                            };
+                            let clear_targets = other_active.clone();
+                            d.child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .w(px(super::theme::INLINE_LABEL_WIDTH))
+                                            .flex_shrink_0(),
+                                    )
+                                    .child(div().text_xs().text_color(p.muted_fg).child(notice))
+                                    .child(
+                                        Button::new("clear-other-matchers")
+                                            .compact()
+                                            .ghost()
+                                            .h(px(24.))
+                                            .label(
+                                                self.tr("清空其他条件", "Clear other conditions"),
+                                            )
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                for kind in &clear_targets {
+                                                    kind.write_to(
+                                                        &mut this.rule_draft_matchers,
+                                                        Vec::new(),
+                                                    );
+                                                }
+                                                cx.notify();
+                                            })),
                                     ),
-                                ),
-                        ),
+                            )
+                        }),
                 ),
             )
             .child(
@@ -1211,8 +1443,9 @@ impl AppView {
                                     .ghost()
                                     .h(px(super::theme::CONTROL_HEIGHT))
                                     .label(self.tr("取消", "Cancel"))
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    .on_click(cx.listener(|this, _, window, cx| {
                                         this.show_rule_form = false;
+                                        this.reset_rule_composer(window, cx);
                                         cx.notify();
                                     })),
                             )
@@ -1223,14 +1456,8 @@ impl AppView {
                                     .primary()
                                     .label(self.tr("保存规则", "Save rule"))
                                     .on_click(cx.listener(move |this, _, window, cx| {
-                                        let name = this.rule_name.read(cx).value().to_string();
-                                        let raw = this.rule_value.read(cx).value().to_string();
-                                        let values: Vec<String> = raw
-                                            .split(',')
-                                            .map(|s| s.trim().to_string())
-                                            .filter(|s| !s.is_empty())
-                                            .collect();
-                                        if values.is_empty() {
+                                        this.sync_active_matcher_to_draft(cx);
+                                        if this.rule_draft_matchers.is_empty() {
                                             this.service.toast(
                                                 xrose_core::service::ToastLevel::Warning,
                                                 this.tr("请填写匹配值", "Enter a match value")
@@ -1238,42 +1465,33 @@ impl AppView {
                                             );
                                             return;
                                         }
-                                        let mut matchers = Matchers::default();
-                                        match this.matcher_kind {
-                                            MatcherKind::Domain => matchers.domains = values,
-                                            MatcherKind::Suffix => {
-                                                matchers.domain_suffixes = values
+                                        if !this.rule_draft_matchers.rule_sets.is_empty() {
+                                            let known = this.snapshot.rule_sets();
+                                            if this
+                                                .rule_draft_matchers
+                                                .rule_sets
+                                                .iter()
+                                                .any(|v| !known.iter().any(|s| &s.tag == v))
+                                            {
+                                                this.service.toast(
+                                                    xrose_core::service::ToastLevel::Warning,
+                                                    this.tr(
+                                                        "请填写已列出的规则集标签",
+                                                        "Enter a listed rule set tag",
+                                                    )
+                                                    .to_string(),
+                                                );
+                                                return;
                                             }
-                                            MatcherKind::Geo => matchers.geosites = values,
-                                            MatcherKind::RuleSet => {
-                                                let known = this.snapshot.rule_sets();
-                                                if values
-                                                    .iter()
-                                                    .any(|v| !known.iter().any(|s| &s.tag == v))
-                                                {
-                                                    this.service.toast(
-                                                        xrose_core::service::ToastLevel::Warning,
-                                                        this.tr(
-                                                            "请填写已列出的规则集标签",
-                                                            "Enter a listed rule set tag",
-                                                        )
-                                                        .to_string(),
-                                                    );
-                                                    return;
-                                                }
-                                                matchers.rule_sets = values;
-                                            }
-                                            MatcherKind::Ip => matchers.ip_cidrs = values,
-                                            MatcherKind::Process => matchers.process_names = values,
-                                            MatcherKind::Port => matchers.ports = values,
                                         }
-                                        let rule = RouteRule::new(
+                                        let name = this.rule_name.read(cx).value().to_string();
+                                        let mut rule = RouteRule::new(
                                             if name.trim().is_empty() {
                                                 this.tr("自定义规则", "Custom rule").to_string()
                                             } else {
                                                 name
                                             },
-                                            matchers,
+                                            this.rule_draft_matchers.clone(),
                                             RouteAction {
                                                 kind: this.rule_action,
                                                 group: if this.rule_action == RouteActionKind::Proxy
@@ -1284,10 +1502,42 @@ impl AppView {
                                                 },
                                             },
                                         );
-                                        if let Err(error) = this
-                                            .service
-                                            .upsert_rule_in_group(rule, target_group_id.as_deref())
+                                        let destination_group = if let Some((edit_id, edit_group)) =
+                                            this.editing_rule.clone()
                                         {
+                                            rule.id = edit_id.clone();
+                                            let existing_enabled = match &edit_group {
+                                                Some(gid) => this
+                                                    .snapshot
+                                                    .model
+                                                    .routing
+                                                    .rule_groups
+                                                    .iter()
+                                                    .find(|g| &g.id == gid)
+                                                    .and_then(|g| {
+                                                        g.rules.iter().find(|r| r.id == edit_id)
+                                                    })
+                                                    .map(|r| r.enabled),
+                                                None => this
+                                                    .snapshot
+                                                    .model
+                                                    .routing
+                                                    .rules
+                                                    .iter()
+                                                    .find(|r| r.id == edit_id)
+                                                    .map(|r| r.enabled),
+                                            };
+                                            if let Some(enabled) = existing_enabled {
+                                                rule.enabled = enabled;
+                                            }
+                                            edit_group
+                                        } else {
+                                            target_group_id.clone()
+                                        };
+                                        if let Err(error) = this.service.upsert_rule_in_group(
+                                            rule,
+                                            destination_group.as_deref(),
+                                        ) {
                                             this.service.toast(
                                                 xrose_core::service::ToastLevel::Error,
                                                 error.to_string(),
@@ -1295,12 +1545,7 @@ impl AppView {
                                             this.sync(cx);
                                             return;
                                         }
-                                        this.rule_name.update(cx, |input, cx| {
-                                            input.set_value("", window, cx)
-                                        });
-                                        this.rule_value.update(cx, |input, cx| {
-                                            input.set_value("", window, cx)
-                                        });
+                                        this.reset_rule_composer(window, cx);
                                         this.show_rule_form = false;
                                         this.sync(cx);
                                     })),
@@ -1710,10 +1955,10 @@ fn route_group_tab_slots(group_count: usize, inline_open: bool) -> Vec<RouteGrou
 #[cfg(test)]
 mod tests {
     use super::{
-        MatcherKind, RouteGroupTabSlot, non_empty_group_name, route_group_tab_slots,
-        route_preset_description, rule_matches_search,
+        MatcherCategory, MatcherKind, RouteGroupTabSlot, non_empty_group_name,
+        route_group_tab_slots, route_preset_description, rule_matches_search,
     };
-    use xrose_core::model::{Matchers, RouteAction, RoutePreset, RouteRule};
+    use xrose_core::model::{Matchers, Network, RouteAction, RoutePreset, RouteRule};
     use xrose_core::settings::Language;
 
     #[test]
@@ -1784,6 +2029,57 @@ mod tests {
                 assert!(!kind.placeholder(lang).is_empty());
             }
         }
+    }
+
+    #[test]
+    fn matcher_categories_partition_all_sixteen_kinds() {
+        let mut seen = Vec::new();
+        for cat in MatcherCategory::all() {
+            assert!(!cat.label(Language::Zh).is_empty());
+            assert!(!cat.label(Language::En).is_empty());
+            for &kind in cat.kinds() {
+                assert_eq!(kind.category(), cat);
+                assert!(!seen.contains(&kind), "duplicate kind {kind:?}");
+                seen.push(kind);
+            }
+        }
+        assert_eq!(seen.len(), MatcherKind::all().len());
+        for kind in MatcherKind::all() {
+            assert!(seen.contains(&kind));
+        }
+    }
+
+    #[test]
+    fn matcher_kind_roundtrips_all_dimensions_and_preserves_siblings() {
+        let mut m = Matchers::default();
+        assert_eq!(MatcherKind::primary_for(&m), MatcherKind::Suffix);
+
+        for kind in MatcherKind::all() {
+            let mut single = Matchers::default();
+            let sample = match kind {
+                MatcherKind::Network => vec!["udp".into()],
+                MatcherKind::Port | MatcherKind::SourcePort => {
+                    vec!["443".into(), "8000-8080".into()]
+                }
+                _ => vec!["alpha".into(), "beta".into()],
+            };
+            kind.write_to(&mut single, sample.clone());
+            assert!(kind.has_value(&single));
+            assert_eq!(MatcherKind::primary_for(&single), kind);
+            assert_eq!(kind.read_from(&single), sample.join(", "));
+            kind.write_to(&mut single, Vec::new());
+            assert!(!kind.has_value(&single));
+        }
+
+        // Preserve unrelated matchers when editing a single dimension.
+        m.domain_suffixes = vec!["example.com".into()];
+        m.network = Some(Network::Tcp);
+        m.inbound_tags = vec!["mixed-in".into()];
+        MatcherKind::Process.write_to(&mut m, vec!["curl".into()]);
+        assert_eq!(m.domain_suffixes, vec!["example.com"]);
+        assert_eq!(m.network, Some(Network::Tcp));
+        assert_eq!(m.inbound_tags, vec!["mixed-in"]);
+        assert_eq!(m.process_names, vec!["curl"]);
     }
 
     #[test]

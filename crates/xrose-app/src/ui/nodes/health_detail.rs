@@ -69,9 +69,15 @@ fn format_protocol_summary(node: &Node, lang: Language) -> String {
     } else if !matches!(
         node.protocol,
         xrose_core::model::Protocol::Wireguard
+            | xrose_core::model::Protocol::Hysteria
             | xrose_core::model::Protocol::Hysteria2
             | xrose_core::model::Protocol::Tuic
             | xrose_core::model::Protocol::Anytls
+            | xrose_core::model::Protocol::Shadowtls
+            | xrose_core::model::Protocol::Naive
+            | xrose_core::model::Protocol::Ssh
+            | xrose_core::model::Protocol::Snell
+            | xrose_core::model::Protocol::Masque
             | xrose_core::model::Protocol::Openconnect
     ) {
         parts.push(tr(lang, "无 TLS", "No TLS").to_string());
@@ -111,9 +117,33 @@ fn format_transport_extra(node: &Node, hide_ips: bool, lang: Language) -> Option
     if node.tls.insecure {
         parts.push(tr(lang, "跳过证书校验", "Skip TLS verify").to_string());
     }
+    if node.tls.ech_config.is_some() {
+        parts.push("ECH".into());
+    }
+    if node.multiplex.enabled {
+        parts.push("Mux".into());
+    }
+    if node.fragment.enabled {
+        parts.push(tr(lang, "分片", "Fragment").to_string());
+    }
     match &node.transport {
-        Transport::WebSocket { path, host, .. }
-        | Transport::Http2 { path, host }
+        Transport::WebSocket {
+            path,
+            host,
+            max_early_data,
+            ..
+        } => {
+            if !path.is_empty() && path != "/" {
+                parts.push(format!("path {}", if hide_ips { "•••" } else { path }));
+            }
+            if let Some(h) = host.as_deref().filter(|s| !s.trim().is_empty()) {
+                parts.push(format!("host {}", if hide_ips { "•••" } else { h.trim() }));
+            }
+            if let Some(ed) = max_early_data.filter(|v| *v > 0) {
+                parts.push(format!("ED {ed}"));
+            }
+        }
+        Transport::Http2 { path, host }
         | Transport::HttpUpgrade { path, host }
         | Transport::Xhttp { path, host, .. } => {
             if !path.is_empty() && path != "/" {
@@ -1109,6 +1139,8 @@ mod tests {
             path: "/ws".into(),
             host: Some("edge.example.com".into()),
             headers: Default::default(),
+            max_early_data: None,
+            early_data_header_name: None,
         };
         assert_eq!(
             format_protocol_summary(&vmess, Language::En),

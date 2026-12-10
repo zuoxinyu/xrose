@@ -11,6 +11,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use xrose_core::model::{Node, NodeDraft, Protocol, TransportKind};
 
+mod advanced;
 mod controls;
 mod vpn;
 
@@ -22,6 +23,7 @@ use controls::{Presets, fixed_choice, integer_input, preset_field, secret_field}
 pub(crate) struct ManualNodeForm {
     protocol_select: Entity<SelectState<SearchableVec<ProtocolOption>>>,
     vpn: vpn::VpnForm,
+    pub(crate) adv: advanced::AdvancedNodeForm,
     pub name: Entity<InputState>,
     pub server: Entity<InputState>,
     pub port: Entity<InputState>,
@@ -100,6 +102,7 @@ impl ManualNodeForm {
         });
         Self {
             vpn: vpn::VpnForm::new(window, cx),
+            adv: advanced::AdvancedNodeForm::new(window, cx),
             name: text(window, cx, "留空自动使用 地址:端口"),
             server: text(window, cx, "example.com 或 1.2.3.4"),
             protocol_select,
@@ -148,7 +151,12 @@ impl ManualNodeForm {
             });
         }
         self.protocol = protocol;
-        if protocol.is_vpn() || protocol == Protocol::Wireguard {
+        if protocol.is_vpn()
+            || matches!(
+                protocol,
+                Protocol::Wireguard | Protocol::Ssh | Protocol::Snell
+            )
+        {
             self.insecure = false;
         }
         if protocol.is_vpn() {
@@ -164,12 +172,22 @@ impl ManualNodeForm {
         if protocol.is_vpn()
             || matches!(
                 protocol,
-                Protocol::Hysteria2 | Protocol::Tuic | Protocol::Anytls
+                Protocol::Hysteria
+                    | Protocol::Hysteria2
+                    | Protocol::Tuic
+                    | Protocol::Anytls
+                    | Protocol::Shadowtls
+                    | Protocol::Naive
+                    | Protocol::Masque
             )
         {
             self.tls = true;
             self.transport = TransportKind::Tcp;
-        } else if protocol == Protocol::Wireguard {
+        } else if matches!(
+            protocol,
+            Protocol::Wireguard | Protocol::Ssh | Protocol::Snell
+        ) {
+            self.tls = false;
             self.transport = TransportKind::Tcp;
         }
     }
@@ -222,6 +240,7 @@ impl ManualNodeForm {
             openconnect: Default::default(),
             ..Default::default()
         };
+        self.adv.write(self.protocol, &mut draft, cx);
         self.vpn.write(&mut draft, lang, cx)?;
         Ok(draft)
     }
@@ -303,6 +322,7 @@ impl ManualNodeForm {
                 input.set_placeholder(placeholder, window, cx)
             });
         }
+        self.adv.localize_inputs(lang, window, cx);
     }
 
     pub fn reset(&mut self, window: &mut Window, cx: &mut Context<AppView>) {
@@ -313,7 +333,9 @@ impl ManualNodeForm {
         ] {
             input.update(cx, |s, cx| s.set_masked(true, window, cx));
         }
-        self.vpn.load(&NodeDraft::default(), window, cx);
+        let defaults = NodeDraft::default();
+        self.vpn.load(&defaults, window, cx);
+        self.adv.load(&defaults, window, cx);
         self.protocol = Protocol::Vless;
         self.protocol_select
             .update(cx, |s, cx| s.set_selected_value(&self.protocol, window, cx));
@@ -357,6 +379,7 @@ impl ManualNodeForm {
     pub fn load(&mut self, node: &Node, window: &mut Window, cx: &mut Context<AppView>) {
         let draft = NodeDraft::from(node);
         self.vpn.load(&draft, window, cx);
+        self.adv.load(&draft, window, cx);
         self.protocol = draft.protocol;
         self.protocol_select
             .update(cx, |s, cx| s.set_selected_value(&self.protocol, window, cx));
@@ -420,7 +443,9 @@ pub(super) fn textarea_field(
 impl AppView {
     pub(crate) fn manual_node_fields(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
+        let lang = self.lang();
         let form = &self.manual_form;
+        let adv = &form.adv;
         let protocol = form.protocol;
         let transport = form.transport;
         let tls = form.tls;
@@ -432,9 +457,15 @@ impl AppView {
             protocol,
             Protocol::Trojan
                 | Protocol::Anytls
+                | Protocol::Hysteria
                 | Protocol::Hysteria2
                 | Protocol::Shadowsocks
                 | Protocol::Tuic
+                | Protocol::Shadowtls
+                | Protocol::Naive
+                | Protocol::Ssh
+                | Protocol::Snell
+                | Protocol::Masque
                 | Protocol::Socks
                 | Protocol::Http
                 | Protocol::Openvpn
@@ -442,17 +473,48 @@ impl AppView {
         );
         let needs_username = matches!(
             protocol,
-            Protocol::Socks | Protocol::Http | Protocol::Openvpn | Protocol::Openconnect
+            Protocol::Naive
+                | Protocol::Ssh
+                | Protocol::Masque
+                | Protocol::Socks
+                | Protocol::Http
+                | Protocol::Openvpn
+                | Protocol::Openconnect
         );
-        let has_credentials =
-            needs_uuid || needs_password || needs_username || protocol == Protocol::Vless;
-        let tls_capable =
-            !protocol.is_plain_proxy() && protocol != Protocol::Wireguard && !protocol.is_vpn();
-        let transport_capable = !matches!(
+        let has_credentials = needs_uuid
+            || needs_password
+            || needs_username
+            || matches!(
+                protocol,
+                Protocol::Vless | Protocol::Vmess | Protocol::Shadowsocks
+            );
+        let tls_always_on = matches!(
             protocol,
-            Protocol::Hysteria2
+            Protocol::Hysteria
+                | Protocol::Hysteria2
                 | Protocol::Tuic
                 | Protocol::Anytls
+                | Protocol::Shadowtls
+                | Protocol::Naive
+                | Protocol::Masque
+        );
+        let tls_capable = !protocol.is_plain_proxy()
+            && !matches!(
+                protocol,
+                Protocol::Wireguard | Protocol::Ssh | Protocol::Snell
+            )
+            && !protocol.is_vpn();
+        let transport_capable = !matches!(
+            protocol,
+            Protocol::Hysteria
+                | Protocol::Hysteria2
+                | Protocol::Tuic
+                | Protocol::Anytls
+                | Protocol::Shadowtls
+                | Protocol::Naive
+                | Protocol::Ssh
+                | Protocol::Snell
+                | Protocol::Masque
                 | Protocol::Wireguard
                 | Protocol::Openvpn
                 | Protocol::Openconnect
@@ -491,7 +553,7 @@ impl AppView {
         if protocol == Protocol::Shadowsocks {
             credentials = credentials.child(preset_field(
                 &p,
-                self.lang(),
+                lang,
                 self.tr("加密方式", "Cipher"),
                 &form.method,
                 Presets::Single(&[
@@ -505,6 +567,14 @@ impl AppView {
                     "2022-blake3-chacha20-poly1305",
                 ]),
             ));
+        } else if protocol == Protocol::Vmess {
+            credentials = credentials.child(preset_field(
+                &p,
+                lang,
+                self.tr("加密方式", "Cipher"),
+                &form.method,
+                Presets::Single(&["auto", "aes-128-gcm", "chacha20-poly1305", "none", "zero"]),
+            ));
         }
         if needs_username {
             credentials = credentials.child(dialog_field(
@@ -515,18 +585,22 @@ impl AppView {
             ));
         }
         if needs_password {
-            credentials = credentials.child(secret_field(
-                &p,
-                if needs_username {
-                    self.tr("密码", "Password")
-                } else {
-                    self.tr("密码 / 密钥", "Password")
-                },
-                &form.password,
-            ));
+            let pw_label = match protocol {
+                Protocol::Snell => "PSK".into(),
+                Protocol::Shadowtls => self.tr("握手密码", "Handshake password"),
+                Protocol::Hysteria => self.tr("认证密钥（可选）", "Auth string (optional)"),
+                Protocol::Ssh | Protocol::Masque => self.tr("密码（可选）", "Password (optional)"),
+                _ if needs_username => self.tr("密码", "Password"),
+                _ => self.tr("密码 / 密钥", "Password"),
+            };
+            credentials = credentials.child(secret_field(&p, pw_label, &form.password));
+        }
+        for row in adv.protocol_extra_fields(protocol, &p, lang, cx) {
+            credentials = credentials.child(row);
         }
 
-        let transport_fields = match transport {
+        let transport_extra = adv.transport_extra_fields(transport, &p, lang, cx);
+        let base_transport_fields = match transport {
             TransportKind::WebSocket
             | TransportKind::Http2
             | TransportKind::HttpUpgrade
@@ -561,10 +635,6 @@ impl AppView {
                 "TCP 直连，无需额外传输参数。",
                 "Plain TCP: no extra transport parameters.",
             ),
-            TransportKind::Kcp => self.tr(
-                "mKCP 使用默认传输参数。",
-                "mKCP uses default transport parameters.",
-            ),
             TransportKind::Quic => self.tr(
                 "QUIC 使用默认传输参数。",
                 "QUIC uses default transport parameters.",
@@ -577,6 +647,7 @@ impl AppView {
             form.reality_public_key.read(cx).value().as_ref(),
             form.reality_short_id.read(cx).value().as_ref(),
         );
+        let evasion_section = adv.collapsible_evasion_section(protocol, tls_capable, &p, lang, cx);
         let mut transports = TransportKind::all().to_vec();
         if !transports.contains(&transport) {
             transports.push(transport);
@@ -762,7 +833,7 @@ impl AppView {
                             .child(dialog_control_row(
                                 &p,
                                 "TLS",
-                                if !transport_capable {
+                                if tls_always_on {
                                     self.tr(
                                         "当前协议强制启用 TLS。",
                                         "TLS is always enabled for this protocol.",
@@ -773,9 +844,9 @@ impl AppView {
                                 toggle(
                                     "manual-tls",
                                     self.tr("启用 TLS", "Enable TLS"),
-                                    tls || !transport_capable,
+                                    tls || tls_always_on,
                                 )
-                                .disabled(!transport_capable)
+                                .disabled(tls_always_on)
                                 .on_change(cx.listener(
                                     |this, checked, _, cx| {
                                         this.manual_form.tls = *checked;
@@ -839,6 +910,18 @@ impl AppView {
                                     &form.reality_short_id,
                                     FieldWidth::Medium,
                                 ))
+                                .child(dialog_field(
+                                    &p,
+                                    self.tr("Reality spiderX（可选）", "Reality spiderX"),
+                                    &adv.reality_spider_x,
+                                    FieldWidth::Full,
+                                ))
+                                .child(dialog_field(
+                                    &p,
+                                    self.tr("Reality mldsa65Verify（可选）", "Reality ML-DSA-65"),
+                                    &adv.reality_mldsa65_verify,
+                                    FieldWidth::Full,
+                                ))
                             }),
                     )
             })
@@ -872,9 +955,11 @@ impl AppView {
                                     }
                                 })),
                             ))
-                            .when_some(transport_fields, |d, fields| d.child(fields)),
+                            .when_some(base_transport_fields, |d, fields| d.child(fields))
+                            .when_some(transport_extra, |d, fields| d.child(fields)),
                     )
             })
+            .when_some(evasion_section, |d, section| d.child(section))
             .child(divider(&p))
             .child(dialog_section_heading(&p, self.tr("其他", "Options")))
             .child(
@@ -961,15 +1046,41 @@ impl AppView {
 #[cfg(test)]
 mod tests {
     use super::super::theme::{FORM_FIELD_WIDTH, SETTING_LABEL_WIDTH};
+    use super::advanced::count_active_advanced_options;
     use super::{FieldWidth, Protocol, ProtocolOption, SelectItem, show_reality_fields};
     use gpui_kit::px;
+    use xrose_core::model::NodeDraft;
 
     #[test]
     fn protocol_search_accepts_names_and_share_link_aliases() {
         assert!(ProtocolOption(Protocol::Openconnect).matches("CONN"));
         assert!(ProtocolOption(Protocol::Wireguard).matches("wg"));
         assert!(ProtocolOption(Protocol::Hysteria2).matches("hy2"));
+        assert!(ProtocolOption(Protocol::Hysteria).matches("hy1"));
+        assert!(ProtocolOption(Protocol::Shadowtls).matches("shadow-tls"));
+        assert!(ProtocolOption(Protocol::Naive).matches("naiveproxy"));
+        assert!(ProtocolOption(Protocol::Ssh).matches("ssh"));
+        assert!(ProtocolOption(Protocol::Snell).matches("snell"));
+        assert!(ProtocolOption(Protocol::Masque).matches("masque-client"));
         assert!(!ProtocolOption(Protocol::Vmess).matches("vless"));
+    }
+
+    #[test]
+    fn active_advanced_counter_reflects_each_enabled_option() {
+        let mut draft = NodeDraft::default();
+        assert_eq!(count_active_advanced_options(&draft), 0);
+
+        draft.mux_enabled = true;
+        assert_eq!(count_active_advanced_options(&draft), 1);
+
+        draft.tls_ech_config = "auto".into();
+        draft.tls_cert_sha256 = "deadbeef".into();
+        draft.tls_ca_pem = "-----BEGIN CERTIFICATE-----".into();
+        assert_eq!(count_active_advanced_options(&draft), 4);
+
+        draft.fragment_record = true;
+        draft.fragment_udp_noise = true;
+        assert_eq!(count_active_advanced_options(&draft), 6);
     }
 
     #[test]
