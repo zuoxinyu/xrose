@@ -25,16 +25,16 @@ Xrose 正按阶段演进至自研 Rust 统一数据面内核 **Project Xristina*
 - [x] 完善策略组
 - [x] 配置测速地址
 - [ ] 集成 [ProxyBridge](https://github.com/InterceptSuite/ProxyBridge) 实现非 TUN 模式下的分应用代理
-- [ ] 跟进上游协议更新
+- [x] 跟进上游协议与多内核特性补齐（Xray 26.x / sing-box 1.14–1.15）
 
 ### 组网
-- [ ] 设备信息完善（P2P/Relay/NAT)
-- [ ] DERP 支持
+- [x] 设备信息完善（P2P/Relay/NAT、丢包与收发字节遥测）
+- [x] DERP 与高阶能力支持（Tailscale DERP 代理 / Peer Relay / SSH / Taildrop，EasyTier WG 门户 / MagicDNS / IPv6 双栈 / 安全模式 / ACL v1）
 
 ### 系统集成
 
 - [ ] 卸载与重置清理：回收提权助手计划任务 / 系统服务等残留副作用。
-- [ ] 内置 MCP 支持
+- [x] 内置 MCP 支持
 - [ ] 应用升级
 
 ### UI 与文案
@@ -59,8 +59,8 @@ Xrose 正按阶段演进至自研 Rust 统一数据面内核 **Project Xristina*
 - **Windows 托盘**：进程完整性级别低于任务栏时托盘注册失败，应用退化为关闭即退出。可将程序置于常规目录，或执行 `icacls <目录> /setintegritylevel (OI)(CI)M` 恢复目录完整性标签。
 - **提权助手**：Linux tproxy 规则与 macOS `networksetup` DNS 路径尚未在真机端到端验证。
 - **系统代理**：仅支持 GNOME / KDE、macOS 与 Windows；其他桌面环境会明确报错。
-- **Xray**：不支持连接列表与进程/域名流量统计；不支持 Hysteria2、TUIC、AnyTLS、OpenVPN 与 OpenConnect。
-- **sing-box**：仅支持 1.12+ 版本。
+- **Xray**：不支持连接列表与进程/域名流量统计；不支持 AnyTLS、TUIC、ShadowTLS、NaiveProxy、OpenVPN 与 OpenConnect；原生 Hysteria2 需 26.x+ 内核版本。
+- **sing-box**：仅支持 1.12+ 版本（OpenVPN / OpenConnect / NaiveProxy / ShadowTLS 等新特性按 1.14+ / 1.15+ 版本门控）。
 - **App 更新**：仅提供版本检查与下载页跳转，不执行二进制自替换。
 - **OpenVPN / OpenConnect**：暂不支持浏览器 SSO、动态认证表单、OpenVPN 静态密钥与 TAP；`.ovpn` 须内嵌证书与密钥；尚未经过真实服务端登录验证。
 - **WireGuard**：一个节点对应一个对端，多对端配置需拆分导入。

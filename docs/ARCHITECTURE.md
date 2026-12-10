@@ -34,9 +34,9 @@
 
 ### 代理与组网模式
 
-代理模式按本地路由与 DNS 配置编译，组网网关仍可作为出站组成员和规则目标。组网模式由 `adapters::mesh` 构造临时运行模型：仅启用系统 TUN、选定出口和必要的组网共存路由，暂停本地代理规则（含阻止规则）、出站组自动切换与 Fake-IP，原配置不被覆写。系统代理与 PAC 暂停，TUN 必须保持启用；可独立允许本地 LAN 访问。EasyTier 不承载的 IPv6 流量被阻止。
+代理模式按本地路由与 DNS 配置编译，组网网关仍可作为出站组成员和规则目标。组网模式由 `adapters::mesh` 构造临时运行模型：仅启用系统 TUN、选定出口和必要的组网共存路由，暂停本地代理规则（含阻止规则）、出站组自动切换与 Fake-IP，原配置不被覆写。系统代理与 PAC 暂停，TUN 必须保持启用；可独立允许本地 LAN 访问。组网模式下 IPv6 按所选出口后端实际能力放行：Tailscale 始终支持 IPv6，EasyTier 仅在本机与所选出口均具备虚拟 IPv6 地址时放行，否则阻止。
 
-组网 DNS 默认交给出口路径：Tailscale 使用其用户态端点解析器，EasyTier 向明确的上游发送查询并经所选出口转发。自定义模式保留 DNS 服务器与域名匹配设置，将查询统一发往组网出口；系统解析器占位值不被接受，避免解析回环或意外直连。
+组网 DNS 默认交给出口路径：Tailscale 使用其用户态端点解析器（`127.0.0.153:53` / macOS `127.0.0.1:53`），EasyTier 对启用了 MagicDNS 的域名后缀经本地嵌入式解析器（`127.0.0.154:53` / macOS `127.0.0.1:53`）解析，外部查询向明确的上游发送并经所选出口转发。自定义模式保留 DNS 服务器与域名匹配设置，将查询统一发往组网出口；系统解析器占位值不被接受，避免解析回环或意外直连。
 
 ## 3. Xray 与 sing-box 能力映射
 
@@ -46,10 +46,12 @@
 | --- | --- | --- | --- |
 | mixed 入站 | 无 | 有 | Xray 拆成 SOCKS + HTTP（`port + 1`），界面提示 |
 | 局域网认证与独立端口 | SOCKS 与 HTTP 分别配置账号 | mixed 入站配置账号 | 共用端口时本机也需认证；独立端口模式保留本机回环入口 |
-| TUN | 原生（自动路由需 26.6.27+） | 原生 | Xray 生成 `gateway`、`autoSystemRoutingTable` 与 `autoOutboundsInterface`；共享提权启动与进程回收 |
-| AnyTLS | 不支持 | 1.12+ | 密码认证、必选 TLS 与空闲会话参数；Xray 跳过并警告 |
-| OpenVPN | 不支持 | 1.14+ endpoint | TLS 客户端、UDP/TCP、账号密码与 PEM 证书、控制通道密钥、分域 DNS；旧内核跳过并修复组引用 |
-| OpenConnect | 不支持 | 1.14+ endpoint | 六种协议类型、HTTPS 路径、认证组、账号密码/证书/会话、分域 DNS；交互认证暂未接入 |
+| TUN | 原生（自动路由需 26.6.27+） | 原生（支持 GSO 与双栈路由排除） | Xray 生成 `gateway`、`autoSystemRoutingTable` 与 `autoOutboundsInterface`；sing-box 自动排除 `127.0.0.153/32` 与 `127.0.0.154/32`；共享提权启动与进程回收 |
+| Hysteria2 | 原生（需 26.x+，含多端口跳跃） | 原生（含多端口跳跃、hop 间隔与带宽） | 低于所需版本的 Xray 自动跳过并写入升级警告；支持上下行速率与混淆参数 |
+| AnyTLS / TUIC | 不支持 | 原生（AnyTLS 需 1.12+） | AnyTLS 含空闲会话参数；Xray 跳过并警告 |
+| ShadowTLS v3 / NaiveProxy / SSH / Tor / Tailscale | 不支持 | 原生（ShadowTLS / NaiveProxy 按 1.14–1.15+ 支持） | Xray 跳过并写入降级警告；Tailscale 节点作为普通出站编译 |
+| 传输与 TLS 扩展 | XHTTP、HTTPUpgrade、mKCP、Finalmask、VLESS Encryption、26.9.9+ 明文防护 | TLS 分片、ECH、Mux、WS Early Data、UOT | 自动按内核能力映射与校验，不兼容字段生成中文警告 |
+| OpenVPN / OpenConnect | 不支持 | 1.14+ endpoint | 支持 TLS/UDP/TCP、账号密码、PEM 证书、控制通道密钥、多种 OpenConnect 协议与分域 DNS；旧内核跳过并修复组引用 |
 | WireGuard | 用户态出站 | endpoint | 单对端、密钥、地址、允许网段、MTU、reserved；不创建系统 WireGuard 网卡 |
 | 代理链（多跳组合） | 克隆跳点 + `streamSettings.sockopt.dialerProxy` | 克隆跳点 + `detour` | 首跳支持单节点、组网网关或出站组，后续跳点为单节点。使用 UDP 的跳点要求前一跳能向其服务器端口转发 UDP。编译和探测均排除与后续跳点重复或无法转发所需 UDP 的入口组成员。Xray 的原生自动组前置降级为可用成员并提示。支持端到端 HTTP、吞吐与可达性检测 |
 | 自定义规则分组 | 按组展开 | 按组展开 | 启用组按顺序先于未分组/预设规则；本地预览共用 `effective_rules()`；PAC 从启用规则收集直连条件 |
@@ -61,14 +63,14 @@
 | geoip / geosite | 原生字段 | 1.8 起移除 | 自动生成 `.srs` rule-set 引用 |
 | GFWList 来源 | `geosite:gfw`（需对应资产） | `geosite-gfw` rule-set | 使用 MetaCubeX `gfw.srs`；编译、预下载与手动更新共用来源解析 |
 | fake-ip | 不支持 | 原生（1.12+ typed DNS） | Xray 跳过 DNS `fakeip` server |
-| DNS schema | `servers[].address` | 1.12+ typed server + `domain_resolver` | 只生成 1.12+ 新式 DNS 格式 |
+| DNS schema | `servers[].address` | 1.12+ typed server + `domain_resolver`（含 Hosts 与 Fake-IP 过滤） | 只生成 1.12+ 新式 DNS 格式；支持规则集分域与多预设切换 |
 | 连接列表与断开 | 无 | Clash API | 支持断开单条或确认断开全部连接 |
 | 失败连接记录 | 错误日志拨号与 DNS 失败 | 日志关联 + 挂起检测 + 规则拦截 | 纯内存聚合环形缓冲，支持主窗口多选批量修复与托盘最近 3 条一键修复 |
 | 实时进程视图 | 无 | 活跃连接按进程聚合 | 支持按进程查看连接与创建阻止规则 |
 | 连接进程归因 | 无连接列表 | `route.find_process` | Linux/Windows/macOS 开启进程查找；权限或远端请求缺失时明确提示 |
 | 实时统计 | `StatsService`（gRPC） | Clash API | Xray 通过 `xray api statsquery` 查询 |
 | 历史流量统计 | 业务入站总量、节点与直连计数 | 总量及节点 / 进程 / 主域名分类 | 默认关闭，按会话与本地自然日保存，周一为每周起点；柱状图与表格共用查询 |
-| 组网访问 | 优先 freedom 规则 + 专用 DNS | 绑定组网接口直连 + TUN 排除 + 专用 DNS | `CompileContext.mesh` 注入，不改变 `AppModel`；MagicDNS 优先于 Fake-IP |
+| 组网访问 | 优先 freedom 规则 + 专用 DNS | 绑定组网接口直连 + TUN 排除 + 专用 DNS | `CompileContext.mesh` 注入，不改变 `AppModel`；组网 MagicDNS（Tailscale `127.0.0.153` 与 EasyTier `127.0.0.154`）优先于 Fake-IP |
 | 组网出口出站 | 本机认证 SOCKS 出站 | 本机认证 SOCKS 出站 | 每个组网配置维护稳定节点 ID，可继续作为出站组与分流目标 |
 | 组网系统模式 | 原生 TUN + 组网出口 | 原生 TUN + 组网出口 | 节点页选定设备后接管系统流量；本地代理分流暂停，DNS 随出口或使用自定义上游 |
 | 远端 Xrose 出口分流 | 独立策略进程；暂不能与本机 TUN 并行 | 独立策略进程；可与本机 TUN 并行 | 使用活动配置的路由与 DNS，独立于远端主机工作模式；限制见组网文档 |
@@ -76,9 +78,9 @@
 
 ### 协议与 TUN 适配说明
 
-- **AnyTLS / WireGuard**：AnyTLS 字段依据 [sing-box 文档](https://sing-box.sagernet.org/configuration/outbound/anytls/)；WireGuard 依据 [sing-box endpoint](https://sing-box.sagernet.org/configuration/endpoint/wireguard/) 与 [Xray 出站文档](https://xtls.github.io/en/config/outbounds/wireguard.html)，`Credentials.wireguard` 随配置加密保存，`NodeDraft` 统一校验密钥长度与地址格式。
+- **AnyTLS / ShadowTLS / NaiveProxy / WireGuard**：AnyTLS、ShadowTLS v3、NaiveProxy、SSH 与 Tor 字段依据 sing-box 1.12–1.15 文档生成与降级；WireGuard 依据 [sing-box endpoint](https://sing-box.sagernet.org/configuration/endpoint/wireguard/) 与 [Xray 出站文档](https://xtls.github.io/en/config/outbounds/wireguard.html)，`Credentials.wireguard` 随配置加密保存，`NodeDraft` 统一校验密钥长度与地址格式。
 - **OpenVPN / OpenConnect**：依据 sing-box 1.14.4 类型定义（[OpenVPN](https://sing-box.sagernet.org/configuration/endpoint/openvpn-client/)、[OpenConnect](https://sing-box.sagernet.org/configuration/endpoint/openconnect/)）生成用户态 endpoint，通用 TLS / v2ray 传输层不叠加到 VPN。导入器不执行 `.ovpn` 指令或读取本地外部文件。启动时传入实际内核版本，低于 1.14 时跳过 VPN 节点并在纯 VPN 无法编译时提示升级。
-- **Xray TUN**：依据 [Xray TUN 文档](https://xtls.github.io/en/config/inbounds/tun.html) 与 [v26.6.27 定义](https://github.com/XTLS/Xray-core/blob/v26.6.27/infra/conf/tun.go)，通过 CIDR 差集排除用户与组网网段，DNS 劫持规则先于 LAN 绕过并将系统解析器替换为显式上游以防回环；`strict_route` 与网络栈不映射并提示警告。Linux/macOS 不自动接管系统 DNS，Windows 配置 TUN 接口 DNS。
+- **Xray TUN 与原生扩展**：依据 [Xray TUN 文档](https://xtls.github.io/en/config/inbounds/tun.html) 与 [v26.6.27 定义](https://github.com/XTLS/Xray-core/blob/v26.6.27/infra/conf/tun.go)，通过 CIDR 差集排除用户与组网网段（含回环 MagicDNS 解析器地址），DNS 劫持规则先于 LAN 绕过并将系统解析器替换为显式上游以防回环；原生 Hysteria2、HTTPUpgrade、XHTTP、mKCP、Finalmask 与 26.9.9+ VLESS Encryption/明文防护按能力与版本生成并校验；Linux/macOS 不自动接管系统 DNS，Windows 配置 TUN 接口 DNS。
 
 ## 4. 出站组、节点切换与测速
 
@@ -101,14 +103,14 @@
 
 ## 6. 异地组网架构
 
-组网层独立于 `CoreKind`，由 `mesh::MeshProfile` 表达身份、入口、出口、子网与端口转发意图，`MeshController` 经带协议版本与调用者鉴权的助手 IPC 管理会话。
+组网层独立于 `CoreKind`，由 `mesh::MeshProfile` 表达身份、入口、出口、子网与端口转发意图，`MeshController` 经带协议版本（`PROTOCOL_VERSION = 3`）与调用者鉴权的助手 IPC 管理会话。视图模型（`EasyTierOptionsView` / `TailscaleOptionsView`）与日志脱敏规则会剥离或遮罩 X25519 私钥、ACL 分组密钥、WireGuard 门户私钥、Tailscale Auth Key 与控制面代理凭据。
 
-- **双后端运行**：EasyTier 2.6.4 静态库在 `--mesh-worker` 中初始化；Tailscale 使用固定 sing-box 1.14.4 子进程与鉴权 gRPC，通过用户态 endpoint + 专用 TUN 实现，仅将批准路由写入 `route_address` 并为当前 tailnet 后缀设置带归属记录的 DNS（Windows NRPT / macOS `/etc/resolver` / Linux `systemd-resolved`）。
-- **双向端口转发**（组网协议 v9+）：服务将「本机 → 组网」与「组网 → 本机」统一为 `ForwardRules` 在线更新事务，先由工作进程校验并热更新监听，再落库持久化，失败自动回滚。Tailscale 通过本地鉴权 SOCKS 服务桥与路由约束保障目标隔离，不开放任意主机端口。
+- **双后端运行**：EasyTier 2.6.4 静态库在 `--mesh-worker` 中初始化，支持自定义多协议监听/公网映射、WireGuard VPN 门户（`WgConfig::new_for_portal` 客户端导出）、嵌入式 `MagicDnsServer`（`127.0.0.154:53` / macOS `127.0.0.1:53`）、Zstd 压缩、多种加密算法、静态 IPv6 与系统路由下发、X25519 安全模式、ACL v1 与中继策略；Tailscale 使用固定 sing-box 1.14.4 子进程与鉴权 gRPC，通过用户态 endpoint + 专用 TUN 实现，支持 Auth Key、临时节点、标签、SSH 服务端、Taildrop、WireGuard 监听、Peer Relay、控制面/DERP 代理与增量状态导出，仅将批准路由写入 `route_address` 并为当前 tailnet 后缀设置带归属记录的 DNS（Windows NRPT / macOS `/etc/resolver` / Linux `systemd-resolved`）。
+- **双向端口转发**（组网协议 v9+ / 助手 `v3`）：服务将「本机 → 组网」与「组网 → 本机」统一为 `ForwardRules` 在线更新事务，先由工作进程校验并热更新监听，再落库持久化，失败自动回滚。EasyTier 与 Tailscale 均在已分配的虚拟 IPv4/IPv6 地址上接收服务转发。
 - **自动重连与出口选择**：重连监控（`service/mesh_reconnect.rs`）在提权助手恢复后按网络类型串行恢复会话并重新校验共存路由。`service/mesh_mode.rs` 使用临时组网配置选择系统出口，在组网与 TUN 启动成功后提交工作模式与目标；失败恢复原会话，退出组网模式时恢复已保存的分流出口与代理设置。系统出口选择不修改出站组成员或选择。
-- **远端出口分流**：`service/mesh_gateway.rs` 为 `ExitRoutingMode::Rules` 启动独立内核进程，将活动配置按代理模式编译，使用随机认证的回环 SOCKS 入站，隔离 TUN、系统代理、PAC 与 API 端口。EasyTier 通过用户态 IPv4 TCP/UDP 转发桥接，Tailscale 通过端点路由接入；远端主机处于直连或组网模式时，出口服务仍按自己的策略运行。热重载沿用先校验后应用与失败回滚。
-- **运行边界**：EasyTier 出口分流只支持 IPv4 TCP/UDP，不支持 ICMP，UDP IP 包（含分片重组）最大 8192 字节；Rules 模式关闭入站 KCP/QUIC 加速以防绕过策略。同一网络配置只有一个出口网关，远端策略正在引用该网关时，不能让系统出口与分流出口指向不同设备。Xray 出口策略进程暂不支持与本机 TUN/组网模式同时运行，因缺少物理上联网卡绑定会产生再次捕获风险，服务明确拒绝该组合；sing-box 可并行运行。出口不可达时不自动改为直连，但助手或 TUN 进程崩溃后没有独立于这些进程的持续断网保护。
-- **设备发现与配置共享**：使用版本化 TCP 协议仅向已连接网络的成员发送握手；共享码模式使用挑战应答，无认证模式通过 Noise NN 临时密钥协商传输本次共享数据密钥。预览在内存中完成，确认时以单次 SQLite 事务写入加密配置，协议本身、共享码与预览不落库。
+- **远端出口分流与遥测**：`service/mesh_gateway.rs` 为 `ExitRoutingMode::Rules` 启动独立内核进程，将活动配置按代理模式编译，使用随机认证的回环 SOCKS 入站，隔离 TUN、系统代理、PAC 与 API 端口。EasyTier 通过用户态 IPv4/IPv6 双栈 `tokio-smoltcp` 网关转发（`easytier_exit` 与 `easytier_gateway`），Tailscale 通过端点路由接入；远端主机处于直连或组网模式时，出口服务仍按自己的策略运行。工作进程同时汇总双后端对端遥测（P2P/中继路径、隧道协议、端点、中继区域、延迟、丢包率、NAT 类型与收发字节）。
+- **运行边界**：EasyTier 策略出口分流支持 IPv4 与 IPv6 TCP/UDP，不支持 ICMP，单包上限 8192 字节，IPv6 策略入口严格丢弃扩展头并拒收 RFC 8200 零校验和 UDPv6 报文；Rules 模式在网关就绪前注入 `xrose-exit-startup` 临时 ACL 并在运行期保持关闭入站 KCP/QUIC 加速。同一网络配置只有一个出口网关，远端策略正在引用该网关时，不能让系统出口与分流出口指向不同设备。Xray 出口策略进程暂不支持与本机 TUN/组网模式同时运行，服务明确拒绝该组合；sing-box 可并行运行。
+- **设备发现与配置共享**：使用版本化 TCP 协议仅向已连接网络的成员发送握手；共享码模式使用挑战应答，无认证模式通过 Noise NN 临时密钥协商传输本次共享数据密钥。预览在内存中完成，确认时以单次 SQLite 事务写入加密配置，协议本身、共享码与预览不落库；本地隐私或基础设施字段（如静态地址、监听、门户、私钥与 Auth Key）不参与跨端覆写。
 
 完整权限、路由隔离与构建细节见 [异地组网文档](MESH.md)。
 

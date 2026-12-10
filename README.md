@@ -41,9 +41,9 @@
 
 - **原生桌面与窗口材质**：基于 Rust 与 GPUI Kit 构建，GPU 渲染、低资源占用；支持 macOS 毛玻璃（vibrancy）、Windows Mica / Mica Alt / Acrylic 与 Linux Wayland 毛玻璃；主窗口、顶栏状态胶囊与跨平台托盘浮窗实时同步。
 - **本机直连开箱即用**：内置 `sing-box` 内核与预置规则集，无需节点订阅即可启用实时连接监控、活跃进程流量视图、一键阻止规则、去广告规则集、加密 DNS 与历史流量统计。
-- **双内核统一编排与广协议支持**：单一配置同时编译至 **sing-box（1.12+）** 与 **Xray**，覆盖 VLESS（XTLS Vision / Reality）、VMess、Trojan、AnyTLS、Shadowsocks、Hysteria2、TUIC、SOCKS、HTTP、WireGuard、OpenVPN 与 OpenConnect；内置配置校验、失败回滚与热重载。
+- **双内核统一编排与广协议支持**：单一配置同时编译至 **sing-box（1.12+，支持 1.14/1.15 新特性）** 与 **Xray（含 26.x 原生协议扩展）**，覆盖 VLESS（XTLS Vision / Reality / Encryption）、VMess、Trojan、AnyTLS、Shadowsocks、ShadowTLS v3、Hysteria2、TUIC、NaiveProxy、SSH、Tor、SOCKS、HTTP、WireGuard、OpenVPN 与 OpenConnect；内置配置校验、失败回滚与热重载。
 - **五维节点健康评分与场景可达性检测**：从可用性、延迟（P50 / P90）、稳定性、吞吐与可达性五个维度计算 `A–F` 健康等级及扣分原因，内置 AI 服务、流媒体与出口环境检测，支持按健康评分、延迟、吞吐或故障切换自动切节点。
-- **原生融合 EasyTier 与 Tailscale 异地组网**：双组网后端可同时在线且独立于代理内核运行，自动处理与代理 TUN、PAC 及 MagicDNS 的路由共存；支持组网出口接管或分流、远端 Xrose 出口按规则分流、在线双向端口转发与设备间加密配置共享。
+- **原生融合 EasyTier 与 Tailscale 异地组网**：双组网后端可同时在线且独立于代理内核运行，自动处理与代理 TUN、PAC 及 MagicDNS 的路由共存；支持双栈转发、WireGuard VPN 门户、X25519 安全模式与 ACL 访问控制、控制面与 DERP 代理、SSH/Taildrop、设备遥测与在线双向端口转发。
 - **可视化链路诊断与权限隔离架构**：提供六阶段可视化链路测试，并支持当页一键添加路由规则；主界面始终以普通用户权限运行，TUN 与异地组网由独立「提权助手」按需托管；凭据、订阅令牌、组网密钥与统计记录均采用本地加密存储。
 
 ## 工作模式
@@ -60,9 +60,9 @@ Xrose 提供三种独立工作模式，切换时完整保留原有节点、出�
 
 ### 代理与双内核编排
 
-- **双内核编译与热重载**：统一配置模型自动编译为 sing-box（1.12+，采用新式规则集与类型化 DNS）或 Xray（1.8+，TUN 需 26.6.27+）配置；应用变更前执行内核校验，默认启用热重载，替换失败自动恢复原配置。
-- **主流代理、代理链与 VPN 协议**：支持 VLESS（XTLS Vision / Reality）、VMess、Trojan、AnyTLS、Shadowsocks、Hysteria2、TUIC、SOCKS、HTTP、多跳代理链（首跳支持出站组或组网网关，后续 TUIC、Hysteria2 等 UDP 节点需前一跳能向其服务端口转发 UDP），以及 WireGuard、OpenVPN 与 OpenConnect（OpenVPN / OpenConnect 需 sing-box 1.14+）。
-- **快捷导入与拖拽编排**：支持 Base64、分享链接、Clash YAML、SIP008 与 sing-box JSON 导入及二维码分享；自动识别剪贴板内容，支持文件/图片拖放与跨屏框选扫描二维码（`Ctrl+Shift+S` / `⇧⌘S`）；支持 SwitchyOmega / AutoProxy 规则导入，以及节点、路由规则与自定义规则分组拖拽排序。
+- **双内核编译与热重载**：统一配置模型自动编译为 sing-box（1.12–1.15+，采用新式规则集、类型化 DNS、TUN GSO 与 TLS 分片/ECH）或 Xray（1.8+，TUN 需 26.6.27+，原生 Hysteria2 需 26.x+）配置；应用变更前执行内核校验，默认启用热重载，替换失败自动恢复原配置。
+- **主流代理、代理链与 VPN 协议**：支持 VLESS（XTLS Vision / Reality / Encryption）、VMess、Trojan、AnyTLS、Shadowsocks、ShadowTLS v3、Hysteria2（含端口跳跃与上下行速率）、TUIC、NaiveProxy、SSH、Tor、SOCKS、HTTP、XHTTP / HTTPUpgrade / mKCP 传输及 Finalmask 伪装、多跳代理链（首跳支持出站组或组网网关，后续 TUIC、Hysteria2 等 UDP 节点需前一跳能向其服务端口转发 UDP），以及 WireGuard、OpenVPN 与 OpenConnect（OpenVPN / OpenConnect 需 sing-box 1.14+）。
+- **快捷导入与拖拽编排**：支持 Base64、分享链接、Clash YAML、SIP008 与 sing-box / Xray JSON 导入及二维码分享；自动识别剪贴板内容，支持文件/图片拖放与跨屏框选扫描二维码（`Ctrl+Shift+S` / `⇧⌘S`）；支持 SwitchyOmega / AutoProxy 规则导入，以及节点、路由规则与自定义规则分组拖拽排序。
 - **网络接入与保护**：支持系统代理、PAC、TUN 模式、局域网独立端口与账号认证，具备异常退出后的系统代理自动恢复机制。
 
 ### 节点健康评分与自动切换
@@ -73,10 +73,10 @@ Xrose 提供三种独立工作模式，切换时完整保留原有节点、出�
 
 ### 异地组网（EasyTier / Tailscale）
 
-- **双后端集成与共存**：内置 EasyTier 与独立 Tailscale 组件（支持官方服务及自建 Headscale），支持双后端同时在线，独立于代理内核运行，并自动为代理配置补充直连、TUN 路由排除、PAC 绕过及 MagicDNS 规则。
+- **双后端集成与共存**：内置 EasyTier（支持自定义监听、WireGuard VPN 门户与客户端配置导出、嵌入式 MagicDNS、Zstd 压缩、多种隧道加密、虚拟 IPv6 双栈、X25519 安全模式与 ACL v1）与独立 Tailscale 组件（支持官方服务及自建 Headscale、Auth Key、临时节点、标签、Tailscale SSH、Taildrop、Peer Relay 与控制面代理），支持双后端同时在线，独立于代理内核运行并自动处理路由与 DNS 共存。
 - **出口与子网路由**：支持发布或接入出口节点与子网路由；在节点页选择组网出口即可进入组网模式，组网出口也可加入出站组作为代理模式的分流目标，两种选择独立保存；远端 Xrose 出口可按其活动配置对转发流量执行规则分流与 DNS 策略（边界见 [组网文档](docs/MESH.md#远端-xrose-出口分流)）。
 - **在线双向端口转发**：支持「本机 → 组网」与「组网 → 本机」TCP / UDP 端口转发，连接期间增删与修改规则即时生效。
-- **设备发现与点对点配置共享**：支持成员在线状态、出口/子网标签与设备连通性探测；同组网内的 Xrose 设备可通过共享码或无认证模式点对点共享节点、节点订阅、组网配置与自定义规则，并在接收端逐项预览合并。详见 [异地组网文档](docs/MESH.md)。
+- **设备遥测与点对点配置共享**：实时展示设备直连 / 中继路径、延迟、丢包、NAT 类型与字节统计，支持设备连通性探测；同组网内的 Xrose 设备可通过共享码或无认证模式点对点共享节点、节点订阅、组网配置与自定义规则，并在接收端逐项预览合并。详见 [异地组网文档](docs/MESH.md)。
 
 ### 实时观测与可视化诊断
 
