@@ -105,6 +105,11 @@ impl MeshController {
                 for address in &peer.addresses {
                     rules.peer_address(address);
                 }
+                if let Some(ep) = &peer.endpoint
+                    && let Ok(addr) = ep.parse::<std::net::SocketAddr>()
+                {
+                    rules.peer_address(&addr.ip().to_string());
+                }
             }
         }
     }
@@ -119,11 +124,21 @@ impl MeshController {
             return Err(Error::other("请先断开组网，再编辑连接配置"));
         }
         let mut profiles = self.profiles.write();
-        if profile.network_secret.0.is_empty() {
-            if let Some(old) = profiles.iter().find(|p| p.id == profile.id) {
+        if let Some(old) = profiles.iter().find(|p| p.id == profile.id) {
+            if profile.network_secret.0.is_empty() {
                 profile.network_secret = old.network_secret.clone();
             }
+            if !profile.tailscale.clear_auth_key && profile.tailscale.auth_key.0.is_empty() {
+                profile.tailscale.auth_key = old.tailscale.auth_key.clone();
+            }
+            if !profile.tailscale.clear_control_proxy
+                && profile.tailscale.control_proxy.0.is_empty()
+            {
+                profile.tailscale.control_proxy = old.tailscale.control_proxy.clone();
+            }
         }
+        profile.tailscale.clear_auth_key = false;
+        profile.tailscale.clear_control_proxy = false;
         if profile.outbound_secret.0.is_empty() {
             profile.outbound_secret = profiles
                 .iter()
@@ -857,5 +872,56 @@ mod tests {
             .await
             .unwrap();
         assert!(!polled.get());
+    }
+
+    #[test]
+    fn saves_preserves_and_clears_tailscale_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_root(dir.path());
+        paths.ensure().unwrap();
+        let store = Store::open(&paths).unwrap();
+        let controller = MeshController::new(paths, store).unwrap();
+        let profile = MeshProfile {
+            provider: MeshProvider::Tailscale,
+            tailscale: super::super::TailscaleOptions {
+                auth_key: MeshSecret("tskey-auth-fixture-1".into()),
+                control_proxy: MeshSecret("socks5://127.0.0.1:1080".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let id = controller.save(profile).unwrap();
+
+        let keep_profile = MeshProfile {
+            id: id.clone(),
+            provider: MeshProvider::Tailscale,
+            tailscale: super::super::TailscaleOptions {
+                ephemeral: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        controller.save(keep_profile).unwrap();
+        let stored = controller.profile(&id).unwrap();
+        assert!(stored.tailscale.ephemeral);
+        assert_eq!(stored.tailscale.auth_key.0, "tskey-auth-fixture-1");
+        assert_eq!(stored.tailscale.control_proxy.0, "socks5://127.0.0.1:1080");
+
+        let clear_profile = MeshProfile {
+            id: id.clone(),
+            provider: MeshProvider::Tailscale,
+            tailscale: super::super::TailscaleOptions {
+                clear_auth_key: true,
+                clear_control_proxy: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        controller.save(clear_profile).unwrap();
+        let cleared = controller.profile(&id).unwrap();
+        assert!(cleared.tailscale.auth_key.0.is_empty());
+        assert!(cleared.tailscale.control_proxy.0.is_empty());
+        assert!(!cleared.tailscale.clear_auth_key);
+        assert!(!cleared.tailscale.clear_control_proxy);
     }
 }

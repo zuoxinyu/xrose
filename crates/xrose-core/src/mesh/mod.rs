@@ -14,13 +14,15 @@ pub mod platform;
 mod service_gateway;
 pub mod sync;
 pub mod tailscale;
+mod tailscale_options;
+pub use tailscale_options::{TailscaleOptions, TailscaleOptionsView, TailscaleSshServerOptions};
 pub mod worker;
 
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 
 /// IPC protocol version between the client and the privileged mesh helper.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 pub const DNS_ADDRESS: &str = if cfg!(target_os = "macos") {
     "127.0.0.1"
 } else {
@@ -129,6 +131,8 @@ pub struct MeshProfile {
     pub auto_reconnect: bool,
     #[serde(default)]
     pub easytier: EasyTierOptions,
+    #[serde(default)]
+    pub tailscale: TailscaleOptions,
     pub network_name: String,
     pub network_secret: MeshSecret,
     pub peers: Vec<String>,
@@ -187,6 +191,7 @@ impl Default for MeshProfile {
             auto_connect: false,
             auto_reconnect: true,
             easytier: Default::default(),
+            tailscale: Default::default(),
             network_name: String::new(),
             network_secret: MeshSecret::default(),
             peers: Vec::new(),
@@ -277,6 +282,27 @@ impl MeshProfile {
                     return Err(Error::config(
                         "EasyTier 入口必须是 tcp/udp/quic/ws/wss/wg 地址，且不能包含用户凭据",
                     ));
+                }
+            }
+        } else if self.provider == MeshProvider::Tailscale {
+            self.tailscale.validate()?;
+            for port in [
+                (self.tailscale.listen_port != 0).then_some(self.tailscale.listen_port),
+                self.tailscale.relay_server_port,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if self
+                    .port_forwards
+                    .iter()
+                    .any(|rule| rule.protocol == ForwardProtocol::Udp && rule.listen.port() == port)
+                    || self
+                        .service_forwards
+                        .iter()
+                        .any(|rule| rule.protocol == ForwardProtocol::Udp && rule.port == port)
+                {
+                    return Err(Error::config("Tailscale 监听或中继端口与 UDP 转发冲突"));
                 }
             }
         }
@@ -425,6 +451,7 @@ impl MeshProfile {
             auto_connect: self.auto_connect,
             auto_reconnect: self.auto_reconnect,
             easytier: self.easytier.clone(),
+            tailscale: self.tailscale.summary(),
             network_name: self.network_name.clone(),
             has_secret: !self.network_secret.0.is_empty(),
             peers: self.peers.clone(),
@@ -543,6 +570,8 @@ pub struct MeshProfileView {
     pub auto_reconnect: bool,
     #[serde(default)]
     pub easytier: EasyTierOptions,
+    #[serde(default)]
+    pub tailscale: TailscaleOptionsView,
     pub network_name: String,
     pub has_secret: bool,
     pub peers: Vec<String>,
@@ -594,7 +623,105 @@ pub struct MeshPeer {
     pub exit_selected: bool,
     pub latency_ms: Option<f64>,
     pub connection: Option<String>,
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
+    pub loss_rate: Option<f64>,
+    #[serde(default)]
+    pub nat_type: Option<String>,
+    #[serde(default)]
+    pub tunnel_proto: Option<String>,
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    #[serde(default)]
+    pub relay_region: Option<String>,
+    #[serde(default)]
+    pub rx_bytes: Option<u64>,
+    #[serde(default)]
+    pub tx_bytes: Option<u64>,
+    #[serde(default)]
+    pub last_seen: Option<i64>,
+    #[serde(default)]
+    pub key_expiry: Option<i64>,
+    #[serde(default)]
+    pub can_receive_files: bool,
 }
+
+pub fn format_nat_type(code: &str, zh: bool) -> &'static str {
+    match code {
+        "open_internet" => {
+            if zh {
+                "开放网络"
+            } else {
+                "Open internet"
+            }
+        }
+        "no_pat" => {
+            if zh {
+                "无 PAT 公网"
+            } else {
+                "Public (no PAT)"
+            }
+        }
+        "full_cone" => {
+            if zh {
+                "全锥型"
+            } else {
+                "Full cone"
+            }
+        }
+        "restricted" => {
+            if zh {
+                "受限锥型"
+            } else {
+                "Restricted cone"
+            }
+        }
+        "port_restricted" => {
+            if zh {
+                "端口受限锥型"
+            } else {
+                "Port-restricted"
+            }
+        }
+        "symmetric" => {
+            if zh {
+                "对称型"
+            } else {
+                "Symmetric"
+            }
+        }
+        "sym_udp_firewall" => {
+            if zh {
+                "对称 UDP 防火墙"
+            } else {
+                "Symmetric UDP firewall"
+            }
+        }
+        "symmetric_easy_inc" => {
+            if zh {
+                "递增对称型"
+            } else {
+                "Symmetric (increasing)"
+            }
+        }
+        "symmetric_easy_dec" => {
+            if zh {
+                "递减对称型"
+            } else {
+                "Symmetric (decreasing)"
+            }
+        }
+        _ => {
+            if zh {
+                "未知"
+            } else {
+                "Unknown"
+            }
+        }
+    }
+}
+
 impl MeshPeer {
     /// A mesh address for a confirmed exit, suitable for the provider's dialer.
     pub fn exit_address(&self, provider: MeshProvider) -> Option<std::net::IpAddr> {
@@ -646,6 +773,16 @@ pub struct MeshRuntimeView {
     pub peers: Vec<MeshPeer>,
     pub dns_suffix: Option<String>,
     pub dns_address: Option<String>,
+    #[serde(default)]
+    pub local_nat_type: Option<String>,
+    #[serde(default)]
+    pub can_share_files: bool,
+    #[serde(default)]
+    pub taildrop_waiting: u32,
+    #[serde(default)]
+    pub taildrop_receiving: u32,
+    #[serde(default)]
+    pub taildrop_unread: u32,
     /// Ephemeral UI-only login action, never written to the database or log.
     pub login_url: Option<String>,
     pub error: Option<String>,
@@ -984,5 +1121,98 @@ mod tests {
         assert_eq!(old.outbound_port, 0);
         assert!(!old.advertise_exit_node);
         assert!(old.validate().is_ok());
+    }
+
+    #[test]
+    fn tailscale_options_validation_protocol_v3_and_redacted_view() {
+        assert_eq!(PROTOCOL_VERSION, 3);
+        let mut p = MeshProfile {
+            provider: MeshProvider::Tailscale,
+            tailscale: TailscaleOptions {
+                auth_key: MeshSecret("tskey-auth-fixture-secret".into()),
+                ephemeral: true,
+                advertise_tags: vec!["tag:server".into(), "tag:exit-01".into()],
+                ssh_server: TailscaleSshServerOptions {
+                    enabled: true,
+                    disable_pty: true,
+                    disable_sftp: false,
+                    disable_forwarding: true,
+                },
+                taildrop_directory: if cfg!(windows) {
+                    r"C:\Temp\taildrop".into()
+                } else {
+                    "/var/tmp/taildrop".into()
+                },
+                listen_port: 41641,
+                relay_server_port: Some(40000),
+                relay_server_static_endpoints: vec!["203.0.113.10:40000".into()],
+                control_proxy: MeshSecret(
+                    "https://demo:proxy-secret@proxy.example.com:8443".into(),
+                ),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(p.validate().is_ok());
+        let view = p.summary();
+        assert!(view.tailscale.has_auth_key && view.tailscale.has_control_proxy);
+        let serialized = serde_json::to_string(&view).unwrap();
+        assert!(!serialized.contains("tskey-auth-fixture-secret"));
+        assert!(!serialized.contains("proxy-secret"));
+        assert!(!format!("{p:?}").contains("tskey-auth-fixture-secret"));
+        assert!(!format!("{p:?}").contains("proxy-secret"));
+
+        p.tailscale.auth_key = MeshSecret("tskey bad whitespace".into());
+        assert!(p.validate().is_err());
+        p.tailscale.auth_key = MeshSecret::default();
+
+        for bad_tag in ["server", "tag:", "tag:123", "tag:bad_underscore"] {
+            p.tailscale.advertise_tags = vec![bad_tag.into()];
+            assert!(p.validate().is_err(), "tag {bad_tag} should be rejected");
+        }
+        p.tailscale.advertise_tags = vec!["tag:server".into()];
+
+        for bad_dir in [
+            "relative/taildrop",
+            "/var/tmp/$HOME",
+            "/var/../etc",
+            "/etc/taildrop",
+        ] {
+            p.tailscale.taildrop_directory = bad_dir.into();
+            assert!(p.validate().is_err(), "dir {bad_dir} should be rejected");
+        }
+        p.tailscale.taildrop_directory.clear();
+
+        p.tailscale.listen_port = 53;
+        assert!(p.validate().is_err());
+        p.tailscale.listen_port = 40000;
+        assert!(p.validate().is_err());
+        p.tailscale.listen_port = 41641;
+
+        p.port_forwards =
+            vec![PortForward::parse("udp://127.0.0.1:41641/100.64.0.2:41641").unwrap()];
+        assert!(p.validate().is_err());
+        p.port_forwards.clear();
+
+        p.tailscale.relay_server_port = None;
+        assert!(p.validate().is_err());
+        p.tailscale.relay_server_port = Some(40000);
+        p.tailscale.relay_server_static_endpoints = vec!["127.0.0.1:40000".into()];
+        assert!(p.validate().is_err());
+        p.tailscale.relay_server_static_endpoints.clear();
+
+        for bad_proxy in [
+            "ftp://proxy.example.com:21",
+            "https://proxy.example.com/path",
+            "socks5://0.0.0.0:1080",
+        ] {
+            p.tailscale.control_proxy = MeshSecret(bad_proxy.into());
+            assert!(
+                p.validate().is_err(),
+                "proxy {bad_proxy} should be rejected"
+            );
+        }
+        p.tailscale.control_proxy = MeshSecret("socks5://127.0.0.1:1080".into());
+        assert!(p.validate().is_ok());
     }
 }

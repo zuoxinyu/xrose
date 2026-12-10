@@ -218,6 +218,41 @@ pub async fn check_configuration(paths: &crate::paths::AppPaths) -> Result<()> {
             )));
         }
     }
+    let mut full = profile.clone();
+    full.tailscale = super::TailscaleOptions {
+        auth_key: super::MeshSecret("tskey-auth-offline-fixture".into()),
+        ephemeral: true,
+        advertise_tags: vec!["tag:server".into()],
+        ssh_server: super::TailscaleSshServerOptions {
+            enabled: true,
+            disable_pty: true,
+            disable_sftp: false,
+            disable_forwarding: true,
+        },
+        taildrop_directory: directory.join("taildrop").to_string_lossy().into_owned(),
+        listen_port: 41641,
+        relay_server_port: Some(40000),
+        relay_server_static_endpoints: vec!["203.0.113.10:40000".into()],
+        control_proxy: super::MeshSecret("socks5://127.0.0.1:1080".into()),
+        ..Default::default()
+    };
+    let full_config = crate::adapters::singbox::compile_mesh(
+        &full,
+        &directory,
+        19090,
+        "offline-test-secret",
+        (19091, "fixture-forward"),
+    )?;
+    let full_path = directory.join("tailscale-options.json");
+    crate::util::atomic_write_json(&full_path, &full_config)?;
+    let report =
+        crate::adapters::validate(crate::model::CoreKind::SingBox, &binary, &full_path).await?;
+    if !report.ok {
+        return Err(Error::config(format!(
+            "Tailscale 高级配置校验失败：{}",
+            report.summary()
+        )));
+    }
     // Validate the proxy side of coexistence too, without starting a TUN.
     use crate::{
         adapters::CompileContext,
@@ -339,11 +374,47 @@ struct EndpointStatus {
     self_peer: Option<Peer>,
     #[prost(message, repeated, tag = "8")]
     groups: Vec<Group>,
+    #[prost(bool, tag = "10")]
+    key_auth: bool,
+    #[prost(bool, tag = "11")]
+    can_share_files: bool,
+    #[prost(int32, tag = "12")]
+    waiting_file_count: i32,
+    #[prost(int32, tag = "13")]
+    receiving_file_count: i32,
+    #[prost(int32, tag = "14")]
+    unread_file_count: i32,
 }
 
 impl EndpointStatus {
     fn apply_status(self, view: &mut MeshRuntimeView) {
         self.update_auth(view);
+        let cached: std::collections::HashMap<
+            String,
+            (
+                Option<f64>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+            ),
+        > = view
+            .peers
+            .iter()
+            .filter(|p| p.online)
+            .map(|p| {
+                (
+                    p.id.clone(),
+                    (
+                        p.latency_ms,
+                        p.connection.clone(),
+                        p.tunnel_proto.clone(),
+                        p.endpoint.clone(),
+                        p.relay_region.clone(),
+                    ),
+                )
+            })
+            .collect();
         let local_id = self.self_peer.as_ref().map(|peer| peer.id.as_str());
         view.peers = self
             .groups
@@ -351,7 +422,19 @@ impl EndpointStatus {
             .flat_map(|g| g.peers)
             .filter(|peer| Some(peer.id.as_str()) != local_id)
             .take(1024)
-            .map(MeshPeer::from)
+            .map(|p| {
+                let mut peer = MeshPeer::from(p);
+                if peer.online
+                    && let Some((lat, conn, proto, ep, region)) = cached.get(&peer.id)
+                {
+                    peer.latency_ms = *lat;
+                    peer.connection = conn.clone();
+                    peer.tunnel_proto = proto.clone();
+                    peer.endpoint = ep.clone();
+                    peer.relay_region = region.clone();
+                }
+                peer
+            })
             .collect();
         let local = self.self_peer.unwrap_or_default();
         view.local_hostname = if local.hostname.trim().is_empty() {
@@ -363,6 +446,10 @@ impl EndpointStatus {
         view.dns_suffix =
             (!self.suffix.is_empty()).then(|| self.suffix.trim_end_matches('.').to_string());
         view.dns_address = Some(super::DNS_ADDRESS.into());
+        view.can_share_files = self.can_share_files;
+        view.taildrop_waiting = self.waiting_file_count.max(0) as u32;
+        view.taildrop_receiving = self.receiving_file_count.max(0) as u32;
+        view.taildrop_unread = self.unread_file_count.max(0) as u32;
     }
 
     fn update_auth(&self, view: &mut MeshRuntimeView) {
@@ -380,7 +467,7 @@ impl EndpointStatus {
                             && u.password().is_none()
                     })
                     .map(|u| u.to_string());
-                if self.state == "NeedsLogin" || view.login_url.is_some() {
+                if view.login_url.is_some() || (!self.key_auth && self.state == "NeedsLogin") {
                     MeshPhase::NeedsLogin
                 } else {
                     MeshPhase::Starting
@@ -411,15 +498,28 @@ struct Peer {
     exit_selected: bool,
     #[prost(bool, tag = "7")]
     offers_exit: bool,
+    #[prost(bool, tag = "8")]
+    active: bool,
+    #[prost(int64, tag = "9")]
+    rx_bytes: i64,
+    #[prost(int64, tag = "10")]
+    tx_bytes: i64,
+    #[prost(int64, tag = "11")]
+    key_expiry: i64,
     #[prost(string, tag = "12")]
     id: String,
     #[prost(bool, tag = "13")]
     expired: bool,
     #[prost(string, repeated, tag = "14")]
     ssh_host_keys: Vec<String>,
+    #[prost(int64, tag = "16")]
+    last_seen: i64,
+    #[prost(bool, tag = "17")]
+    can_receive_files: bool,
 }
 impl From<Peer> for MeshPeer {
     fn from(p: Peer) -> Self {
+        let has_traffic = p.rx_bytes > 0 || p.tx_bytes > 0 || p.active;
         Self {
             id: p.id,
             name: if p.dns_name.is_empty() {
@@ -433,6 +533,12 @@ impl From<Peer> for MeshPeer {
             online: p.online,
             offers_exit: p.offers_exit && !p.expired,
             exit_selected: p.exit_selected,
+            active: p.active,
+            rx_bytes: has_traffic.then_some(p.rx_bytes.max(0) as u64),
+            tx_bytes: has_traffic.then_some(p.tx_bytes.max(0) as u64),
+            key_expiry: (p.key_expiry > 0).then_some(p.key_expiry),
+            last_seen: (p.last_seen > 0).then_some(p.last_seen),
+            can_receive_files: !p.expired && p.can_receive_files,
             ..Default::default()
         }
     }
@@ -455,8 +561,54 @@ struct PingResponse {
     latency: f64,
     #[prost(bool, tag = "2")]
     direct: bool,
+    #[prost(string, tag = "3")]
+    endpoint: String,
+    #[prost(int32, tag = "4")]
+    derp_region_id: i32,
+    #[prost(string, tag = "5")]
+    derp_region_code: String,
     #[prost(string, tag = "6")]
     error: String,
+    #[prost(string, tag = "7")]
+    peer_relay: String,
+}
+
+fn sanitize_endpoint(raw: &str) -> Option<String> {
+    let addr = raw.trim().parse::<std::net::SocketAddr>().ok()?;
+    let valid_ip = match addr.ip() {
+        std::net::IpAddr::V4(v4) => {
+            !v4.is_unspecified() && !v4.is_multicast() && !v4.is_broadcast()
+        }
+        std::net::IpAddr::V6(v6) => !v6.is_unspecified() && !v6.is_multicast(),
+    };
+    (addr.port() > 0 && valid_ip).then(|| addr.to_string())
+}
+
+fn apply_ping_response(peer: &mut MeshPeer, p: &PingResponse) {
+    peer.latency_ms = Some(p.latency);
+    if p.direct {
+        peer.connection = Some("direct".into());
+        peer.tunnel_proto = Some("udp".into());
+        peer.endpoint = sanitize_endpoint(&p.endpoint);
+        peer.relay_region = None;
+    } else if let Some(ep) = sanitize_endpoint(&p.peer_relay) {
+        peer.connection = Some("relay".into());
+        peer.tunnel_proto = Some("peer-relay".into());
+        peer.endpoint = Some(ep);
+        peer.relay_region = None;
+    } else {
+        peer.connection = Some("relay".into());
+        peer.tunnel_proto = Some("derp".into());
+        peer.endpoint = None;
+        let code = p.derp_region_code.trim();
+        peer.relay_region = if !code.is_empty() {
+            Some(code.to_ascii_lowercase())
+        } else if p.derp_region_id > 0 {
+            Some(format!("#{}", p.derp_region_id))
+        } else {
+            None
+        };
+    }
 }
 #[derive(Clone)]
 struct Client {
@@ -561,6 +713,7 @@ pub struct Backend {
     client: Client,
     state: Arc<Mutex<MeshRuntimeView>>,
     task: tokio::task::JoinHandle<()>,
+    ping_task: tokio::task::JoinHandle<()>,
     profile: MeshProfile,
 }
 
@@ -856,6 +1009,51 @@ impl Backend {
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }
         });
+        let ping_state = state.clone();
+        let ping_client = client.clone();
+        let ping_task = tokio::spawn(async move {
+            let start = tokio::time::Instant::now() + Duration::from_secs(3);
+            let mut interval = tokio::time::interval_at(start, Duration::from_secs(20));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let targets: Vec<(String, String)> = {
+                    let view = ping_state.lock();
+                    if view.phase != MeshPhase::Connected {
+                        continue;
+                    }
+                    let mut candidates: Vec<&MeshPeer> = view
+                        .peers
+                        .iter()
+                        .filter(|p| p.online && p.dial_address(MeshProvider::Tailscale).is_some())
+                        .collect();
+                    candidates
+                        .sort_by_key(|p| (!p.exit_selected, !p.active, p.latency_ms.is_some()));
+                    candidates
+                        .into_iter()
+                        .take(8)
+                        .filter_map(|p| {
+                            p.dial_address(MeshProvider::Tailscale)
+                                .map(|ip| (p.id.clone(), ip.to_string()))
+                        })
+                        .collect()
+                };
+                for (peer_id, ip) in targets {
+                    if let Ok(Ok(resp)) =
+                        tokio::time::timeout(Duration::from_secs(3), ping_client.ping(ip)).await
+                        && resp.error.is_empty()
+                    {
+                        let mut view = ping_state.lock();
+                        if view.phase == MeshPhase::Connected
+                            && let Some(peer) = view.peers.iter_mut().find(|p| p.id == peer_id)
+                        {
+                            apply_ping_response(peer, &resp);
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                }
+            }
+        });
         Ok(Self {
             forwards,
             services,
@@ -863,6 +1061,7 @@ impl Backend {
             client,
             state,
             task,
+            ping_task,
             profile: p,
         })
     }
@@ -925,15 +1124,15 @@ impl Backend {
             .lock()
             .peers
             .iter_mut()
-            .find(|p| p.addresses.contains(&ip))
+            .find(|peer| peer.addresses.contains(&ip))
         {
-            peer.latency_ms = Some(p.latency);
-            peer.connection = Some(if p.direct { "direct" } else { "relay" }.into());
+            apply_ping_response(peer, &p);
         }
         Ok(Some(p.latency))
     }
     pub fn shutdown(&mut self) {
         self.task.abort();
+        self.ping_task.abort();
         if self.child.try_wait().ok().flatten().is_none() {
             let _ = self.child.kill();
             let _ = self.child.wait();
@@ -1076,6 +1275,111 @@ mod tests {
         assert_eq!(
             read_startup_failure(log.as_bytes()),
             Some(StartupFailure::Driver)
+        );
+    }
+
+    #[test]
+    fn telemetry_wire_decoding_and_cached_ping_retention() {
+        let mut peer_wire = vec![
+            0x62, 2, b'p', b'1', 0x28, 1, 0x40, 1, 0x48, 100, 0x50, 50, 0x58, 120,
+        ];
+        peer_wire.extend([0x80, 0x01, 99, 0x88, 0x01, 0x01]);
+        let decoded_peer = Peer::decode(&*peer_wire).unwrap();
+        let mesh_peer = MeshPeer::from(decoded_peer.clone());
+        assert!(mesh_peer.active && mesh_peer.can_receive_files);
+        assert_eq!(mesh_peer.rx_bytes, Some(100));
+        assert_eq!(mesh_peer.tx_bytes, Some(50));
+        assert_eq!(mesh_peer.key_expiry, Some(120));
+        assert_eq!(mesh_peer.last_seen, Some(99));
+
+        let mut ep_wire = vec![0x50, 1, 0x58, 1, 0x60, 2, 0x68, 1, 0x70, 3];
+        let ep_bytes_len = peer_wire.len() as u8;
+        let group_bytes_len = ep_bytes_len + 2;
+        ep_wire.extend([0x42, group_bytes_len, 0x2a, ep_bytes_len]);
+        ep_wire.extend(peer_wire);
+        let status = EndpointStatus::decode(&*ep_wire).unwrap();
+        assert!(status.key_auth);
+
+        let mut view = MeshRuntimeView {
+            peers: vec![MeshPeer {
+                id: "p1".into(),
+                online: true,
+                latency_ms: Some(14.5),
+                connection: Some("direct".into()),
+                tunnel_proto: Some("udp".into()),
+                endpoint: Some("203.0.113.18:41641".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        status.apply_status(&mut view);
+        assert!(view.can_share_files);
+        assert_eq!(
+            (
+                view.taildrop_waiting,
+                view.taildrop_receiving,
+                view.taildrop_unread
+            ),
+            (2, 1, 3)
+        );
+        assert_eq!(view.peers[0].latency_ms, Some(14.5));
+        assert_eq!(
+            view.peers[0].endpoint.as_deref(),
+            Some("203.0.113.18:41641")
+        );
+
+        let mut offline_peer = decoded_peer;
+        offline_peer.online = false;
+        EndpointStatus {
+            groups: vec![Group {
+                peers: vec![offline_peer],
+            }],
+            ..Default::default()
+        }
+        .apply_status(&mut view);
+        assert!(view.peers[0].latency_ms.is_none());
+        assert!(view.peers[0].endpoint.is_none());
+
+        let mut ping_derp = vec![0x09];
+        ping_derp.extend(28.0_f64.to_le_bytes());
+        ping_derp.extend([0x10, 0, 0x20, 21, 0x2a, 3, b'h', b'k', b'g']);
+        let resp = PingResponse::decode(&*ping_derp).unwrap();
+        apply_ping_response(&mut view.peers[0], &resp);
+        assert_eq!(view.peers[0].connection.as_deref(), Some("relay"));
+        assert_eq!(view.peers[0].tunnel_proto.as_deref(), Some("derp"));
+        assert_eq!(view.peers[0].relay_region.as_deref(), Some("hkg"));
+        assert!(view.peers[0].endpoint.is_none());
+
+        apply_ping_response(
+            &mut view.peers[0],
+            &PingResponse {
+                latency: 11.2,
+                direct: false,
+                peer_relay: "203.0.113.10:40000".into(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(view.peers[0].tunnel_proto.as_deref(), Some("peer-relay"));
+        assert_eq!(
+            view.peers[0].endpoint.as_deref(),
+            Some("203.0.113.10:40000")
+        );
+        assert!(view.peers[0].relay_region.is_none());
+
+        apply_ping_response(
+            &mut view.peers[0],
+            &PingResponse {
+                latency: 6.4,
+                direct: true,
+                endpoint: "[2001:db8::5]:41641".into(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(view.peers[0].connection.as_deref(), Some("direct"));
+        assert_eq!(view.peers[0].tunnel_proto.as_deref(), Some("udp"));
+        assert_eq!(
+            view.peers[0].endpoint.as_deref(),
+            Some("[2001:db8::5]:41641")
         );
     }
 }

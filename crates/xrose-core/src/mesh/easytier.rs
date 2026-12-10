@@ -505,6 +505,18 @@ impl Backend {
         let manager = self.instance.get_peer_manager();
         let route = manager.get_route();
         let routes = manager.list_routes().await;
+        let peer_infos =
+            easytier::peers::rpc_service::PeerManagerRpcService::list_peers(manager.as_ref()).await;
+        let mut peer_info_map: std::collections::HashMap<
+            u32,
+            easytier::proto::api::instance::PeerInfo,
+        > = peer_infos.into_iter().map(|pi| (pi.peer_id, pi)).collect();
+        let hop_names: std::collections::HashMap<u32, String> = routes
+            .iter()
+            .map(|r| (r.peer_id, r.hostname.clone()))
+            .collect();
+        state.local_nat_type =
+            normalize_nat_type(ctx.get_stun_info_collector().get_stun_info().udp_nat_type);
         if let Some(gateway) = &self.gateway {
             let target = self.profile.exit_node.parse::<std::net::Ipv4Addr>().ok();
             let selected = routes.iter().find(|r| {
@@ -536,7 +548,7 @@ impl Backend {
                         .get_peer_groups(r.peer_id)
                         .iter()
                         .any(|g| g == EXIT_GROUP);
-                MeshPeer {
+                let mut peer = MeshPeer {
                     id: r.peer_id.to_string(),
                     name: r.hostname.clone(),
                     addresses,
@@ -551,15 +563,162 @@ impl Backend {
                     online: true,
                     offers_exit,
                     exit_selected,
-                    latency_ms: None,
                     connection: Some(if r.cost <= 1 { "direct" } else { "relay" }.into()),
                     ..Default::default()
-                }
+                };
+                apply_easytier_telemetry(
+                    &mut peer,
+                    r,
+                    peer_info_map.remove(&r.peer_id),
+                    &hop_names,
+                    self.profile.easytier.latency_first,
+                );
+                peer
             })
             .collect();
         state.routes.sort();
         state.routes.dedup();
         Ok(state)
+    }
+}
+
+fn normalize_nat_type(raw: i32) -> Option<String> {
+    use easytier::proto::common::NatType;
+    match NatType::try_from(raw).ok()? {
+        NatType::Unknown => None,
+        NatType::OpenInternet => Some("open_internet".into()),
+        NatType::NoPat => Some("no_pat".into()),
+        NatType::FullCone => Some("full_cone".into()),
+        NatType::Restricted => Some("restricted".into()),
+        NatType::PortRestricted => Some("port_restricted".into()),
+        NatType::Symmetric => Some("symmetric".into()),
+        NatType::SymUdpFirewall => Some("sym_udp_firewall".into()),
+        NatType::SymmetricEasyInc => Some("symmetric_easy_inc".into()),
+        NatType::SymmetricEasyDec => Some("symmetric_easy_dec".into()),
+    }
+}
+
+fn extract_tunnel_endpoint(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if let Ok(addr) = trimmed.parse::<std::net::SocketAddr>() {
+        let valid_ip = match addr.ip() {
+            std::net::IpAddr::V4(v4) => {
+                !v4.is_unspecified() && !v4.is_multicast() && !v4.is_broadcast()
+            }
+            std::net::IpAddr::V6(v6) => !v6.is_unspecified() && !v6.is_multicast(),
+        };
+        return (addr.port() > 0 && valid_ip).then(|| addr.to_string());
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    let host = parsed.host_str()?.trim();
+    if host.is_empty() {
+        return None;
+    }
+    let port = parsed.port().filter(|&p| p > 0)?;
+    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+        let invalid = match ip {
+            std::net::IpAddr::V4(v4) => {
+                v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast()
+            }
+            std::net::IpAddr::V6(v6) => v6.is_unspecified() || v6.is_multicast(),
+        };
+        if invalid {
+            return None;
+        }
+    }
+    Some(format!("{host}:{port}"))
+}
+
+fn apply_easytier_telemetry(
+    peer: &mut MeshPeer,
+    route: &easytier::proto::api::instance::Route,
+    peer_info: Option<easytier::proto::api::instance::PeerInfo>,
+    hop_names: &std::collections::HashMap<u32, String>,
+    latency_first: bool,
+) {
+    let pair = easytier::proto::api::instance::PeerRoutePair {
+        route: Some(route.clone()),
+        peer: peer_info,
+    };
+    peer.latency_ms = if route.cost <= 1 {
+        pair.get_latency_ms()
+            .or_else(|| (route.path_latency > 0).then_some(f64::from(route.path_latency)))
+    } else {
+        let lf = route.path_latency_latency_first();
+        if latency_first && lf > 0 {
+            Some(f64::from(lf))
+        } else if route.path_latency > 0 {
+            Some(f64::from(route.path_latency))
+        } else if lf > 0 {
+            Some(f64::from(lf))
+        } else {
+            pair.get_latency_ms()
+        }
+    };
+    peer.loss_rate = pair.get_loss_rate();
+    peer.nat_type = route
+        .stun_info
+        .as_ref()
+        .and_then(|s| normalize_nat_type(s.udp_nat_type));
+    if let Some(pi) = &pair.peer {
+        peer.active = pi.conns.iter().any(|c| !c.is_closed);
+        let default_id = pi.default_conn_id.map(|id| id.to_string());
+        let selected = default_id
+            .as_deref()
+            .and_then(|id| pi.conns.iter().find(|c| !c.is_closed && c.conn_id == id))
+            .or_else(|| pi.conns.iter().find(|c| !c.is_closed))
+            .or_else(|| {
+                default_id
+                    .as_deref()
+                    .and_then(|id| pi.conns.iter().find(|c| c.conn_id == id))
+            });
+        if let Some(conn) = selected
+            && let Some(tunnel) = &conn.tunnel
+        {
+            let proto = tunnel.tunnel_type.trim();
+            peer.tunnel_proto = if !proto.is_empty() {
+                Some(proto.to_string())
+            } else {
+                let disp = tunnel.display_tunnel_type();
+                (!disp.trim().is_empty()).then(|| disp.trim().to_string())
+            };
+            peer.endpoint = tunnel
+                .resolved_remote_addr
+                .as_ref()
+                .and_then(|u| extract_tunnel_endpoint(&u.url))
+                .or_else(|| {
+                    tunnel
+                        .remote_addr
+                        .as_ref()
+                        .and_then(|u| extract_tunnel_endpoint(&u.url))
+                });
+        }
+        if peer.tunnel_proto.is_none() {
+            peer.tunnel_proto = pair
+                .get_conn_protos()
+                .map(|v| v.join("/"))
+                .filter(|s| !s.is_empty());
+        }
+        let mut rx = 0u64;
+        let mut tx = 0u64;
+        let mut any_stats = false;
+        for conn in &pi.conns {
+            if let Some(stats) = &conn.stats {
+                any_stats = true;
+                rx = rx.saturating_add(stats.rx_bytes);
+                tx = tx.saturating_add(stats.tx_bytes);
+            }
+        }
+        if any_stats {
+            peer.rx_bytes = Some(rx);
+            peer.tx_bytes = Some(tx);
+        }
+    }
+    if route.cost > 1 && route.next_hop_peer_id != 0 && route.next_hop_peer_id != route.peer_id {
+        peer.relay_region = hop_names
+            .get(&route.next_hop_peer_id)
+            .map(|h| h.trim().to_string())
+            .filter(|h| !h.is_empty());
     }
 }
 
@@ -795,5 +954,101 @@ mod tests {
             c.get_acl().unwrap().acl_v1.unwrap().group.unwrap().members,
             [EXIT_GROUP]
         );
+    }
+
+    #[test]
+    fn easytier_telemetry_maps_direct_and_relayed_peers() {
+        use easytier::proto::api::instance::{PeerConnInfo, PeerConnStats, PeerInfo, Route};
+        use easytier::proto::common::{NatType, StunInfo, TunnelInfo, Url};
+
+        assert_eq!(
+            normalize_nat_type(NatType::PortRestricted as i32).as_deref(),
+            Some("port_restricted")
+        );
+        assert_eq!(normalize_nat_type(NatType::Unknown as i32), None);
+        assert_eq!(
+            extract_tunnel_endpoint("udp://203.0.113.20:11010").as_deref(),
+            Some("203.0.113.20:11010")
+        );
+        assert_eq!(
+            extract_tunnel_endpoint("tcp://[2001:db8::5]:11010").as_deref(),
+            Some("[2001:db8::5]:11010")
+        );
+        assert_eq!(extract_tunnel_endpoint("udp://0.0.0.0:11010"), None);
+
+        let mut hops = std::collections::HashMap::new();
+        hops.insert(99_u32, "relay-tokyo".to_string());
+
+        let direct_route = Route {
+            peer_id: 10,
+            cost: 1,
+            stun_info: Some(StunInfo {
+                udp_nat_type: NatType::FullCone as i32,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let peer_info = PeerInfo {
+            peer_id: 10,
+            conns: vec![PeerConnInfo {
+                conn_id: "c1".into(),
+                tunnel: Some(TunnelInfo {
+                    tunnel_type: "udp".into(),
+                    remote_addr: Some(Url {
+                        url: "udp://203.0.113.20:11010".into(),
+                    }),
+                    resolved_remote_addr: Some(Url {
+                        url: "udp://198.51.100.4:11010".into(),
+                    }),
+                    ..Default::default()
+                }),
+                stats: Some(PeerConnStats {
+                    rx_bytes: 2048,
+                    tx_bytes: 1024,
+                    latency_us: 14500,
+                    ..Default::default()
+                }),
+                loss_rate: 0.025,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut peer = MeshPeer {
+            id: "10".into(),
+            connection: Some("direct".into()),
+            ..Default::default()
+        };
+        apply_easytier_telemetry(&mut peer, &direct_route, Some(peer_info), &hops, false);
+        assert!(peer.active);
+        assert_eq!(peer.latency_ms, Some(14.5));
+        assert!((peer.loss_rate.unwrap() - 0.025).abs() < 1e-6);
+        assert_eq!(peer.nat_type.as_deref(), Some("full_cone"));
+        assert_eq!(peer.tunnel_proto.as_deref(), Some("udp"));
+        assert_eq!(peer.endpoint.as_deref(), Some("198.51.100.4:11010"));
+        assert_eq!(peer.rx_bytes, Some(2048));
+        assert_eq!(peer.tx_bytes, Some(1024));
+        assert!(peer.relay_region.is_none());
+
+        let relayed_route = Route {
+            peer_id: 11,
+            next_hop_peer_id: 99,
+            cost: 2,
+            path_latency: 46,
+            path_latency_latency_first: Some(39),
+            stun_info: Some(StunInfo {
+                udp_nat_type: NatType::Symmetric as i32,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut relayed = MeshPeer {
+            id: "11".into(),
+            connection: Some("relay".into()),
+            ..Default::default()
+        };
+        apply_easytier_telemetry(&mut relayed, &relayed_route, None, &hops, true);
+        assert_eq!(relayed.latency_ms, Some(39.0));
+        assert_eq!(relayed.nat_type.as_deref(), Some("symmetric"));
+        assert_eq!(relayed.relay_region.as_deref(), Some("relay-tokyo"));
     }
 }

@@ -232,6 +232,28 @@ impl RedactionRules {
     pub(crate) fn mesh_profile(&mut self, mesh: &MeshProfile) {
         self.secret(&mesh.network_secret.0);
         self.secret(&mesh.outbound_secret.0);
+        self.secret(&mesh.tailscale.auth_key.0);
+        self.secret(&mesh.tailscale.control_proxy.0);
+        if let Ok(url) = url::Url::parse(mesh.tailscale.control_proxy.0.trim()) {
+            if let Some(password) = url.password() {
+                if let Ok(decoded) = percent_encoding::percent_decode_str(password).decode_utf8() {
+                    self.secret(&decoded);
+                } else {
+                    self.secret(password);
+                }
+            }
+            if let Some(host) = url.host_str()
+                && !host.is_empty()
+            {
+                self.host(host, true);
+            }
+        }
+        if !mesh.tailscale.taildrop_directory.trim().is_empty() {
+            self.path(
+                Path::new(&mesh.tailscale.taildrop_directory),
+                "$XROSE_TAILDROP",
+            );
+        }
         for endpoint in &mesh.peers {
             if let Ok(url) = url::Url::parse(endpoint)
                 && let Some(host) = url.host_str()
@@ -532,5 +554,32 @@ mod tests {
         assert!(!redacted.contains("st-outer-pass"));
         assert!(!redacted.contains("ss-inner-pass"));
         assert!(!redacted.contains("hy-xplus-obfs"));
+    }
+
+    #[test]
+    fn redacts_tailscale_secrets_and_taildrop_path() {
+        let mut rules = RedactionRules::default();
+        rules.mesh_profile(&MeshProfile {
+            provider: crate::mesh::MeshProvider::Tailscale,
+            tailscale: crate::mesh::TailscaleOptions {
+                auth_key: MeshSecret("tskey-auth-fixture-999".into()),
+                taildrop_directory: "/var/tmp/xrose-taildrop".into(),
+                control_proxy: MeshSecret(
+                    "https://user:proxy%2Dpw@ctrl-proxy.example.com:8443".into(),
+                ),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let r = rules.build().unwrap();
+        let out = r.message(
+            "auth=tskey-auth-fixture-999 dir=/var/tmp/xrose-taildrop/a.bin proxy=https://user:proxy%2Dpw@ctrl-proxy.example.com:8443 raw=proxy-pw host=ctrl-proxy.example.com",
+        );
+        assert!(!out.contains("tskey-auth-fixture-999"));
+        assert!(!out.contains("/var/tmp/xrose-taildrop"));
+        assert!(out.contains("$XROSE_TAILDROP/a.bin"));
+        assert!(!out.contains("proxy%2Dpw"));
+        assert!(!out.contains("proxy-pw"));
+        assert!(!out.contains("ctrl-proxy.example.com"));
     }
 }

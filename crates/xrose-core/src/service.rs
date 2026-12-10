@@ -11160,6 +11160,7 @@ proxy-groups:
             auto_connect: false,
             auto_reconnect: true,
             easytier: Default::default(),
+            tailscale: Default::default(),
             network_name: "fixture".into(),
             has_secret: false,
             peers: Vec::new(),

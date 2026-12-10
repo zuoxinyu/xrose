@@ -288,6 +288,49 @@ pub fn mask_proxy_endpoint(endpoint: &str, hide: bool) -> String {
     "••••••••".to_string()
 }
 
+/// Mask a mesh peer's physical endpoint (`IP:port`, `[IPv6]:port`, or host/MagicDNS + port).
+pub fn mask_mesh_endpoint(endpoint: &str, suffixes: &[&str], hide: bool) -> String {
+    let trimmed = endpoint.trim();
+    if !hide {
+        return trimmed.to_string();
+    }
+    if let Ok(addr) = trimmed.parse::<SocketAddr>() {
+        return mask_socket_addr(addr);
+    }
+    if let Some(rest) = trimmed.strip_prefix('[')
+        && let Some((host, port)) = rest.rsplit_once("]:")
+    {
+        let clean = host.split('%').next().unwrap_or("");
+        if let Ok(ip) = clean.parse::<IpAddr>() {
+            return format!("[{}]:{port}", mask_ip(ip));
+        }
+        let masked = mask_magic_dns_name(host, suffixes);
+        let display = if masked != host {
+            masked
+        } else {
+            "••••••".to_string()
+        };
+        return format!("{display}:{port}");
+    }
+    if let Some((host, port)) = trimmed.rsplit_once(':')
+        && !host.contains(':')
+    {
+        let host_clean = host.trim();
+        let clean = host_clean.split('%').next().unwrap_or("");
+        if let Ok(ip) = clean.parse::<IpAddr>() {
+            return format!("{}:{port}", mask_ip(ip));
+        }
+        let masked = mask_magic_dns_name(host_clean, suffixes);
+        let display = if masked != host_clean {
+            masked
+        } else {
+            "••••••".to_string()
+        };
+        return format!("{display}:{port}");
+    }
+    mask_ip_or_cidr(trimmed)
+}
+
 /// Mask a label that may match a MagicDNS name or contain a node's server IP/domain.
 pub fn mask_server_in_label(
     label: &str,
@@ -458,6 +501,30 @@ mod tests {
                 &["alpha-bravo.ts.net"]
             ),
             "desktop.***.ts.net"
+        );
+    }
+
+    #[test]
+    fn masks_mesh_endpoints() {
+        assert_eq!(
+            mask_mesh_endpoint("203.0.113.18:41641", &[], true),
+            "203.*.*.*:41641"
+        );
+        assert_eq!(
+            mask_mesh_endpoint("[2001:db8::1]:41641", &[], true),
+            "[2001:*:*:*]:41641"
+        );
+        assert_eq!(
+            mask_mesh_endpoint(
+                "node.alpha-bravo.ts.net:41641",
+                &["alpha-bravo.ts.net"],
+                true
+            ),
+            "node.***.ts.net:41641"
+        );
+        assert_eq!(
+            mask_mesh_endpoint("203.0.113.18:41641", &[], false),
+            "203.0.113.18:41641"
         );
     }
 }

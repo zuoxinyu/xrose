@@ -54,15 +54,91 @@ pub fn compile_mesh(
     // control-plane connections through an existing VPN when necessary.
     // Exit sessions must bind their uplink before the host enables a full TUN.
     // Otherwise control-plane traffic can be captured by its own exit route.
+    let ts = &profile.tailscale;
+    let control_proxy = ts.parse_control_proxy()?;
+    let mut endpoint = json!({
+        "type": "tailscale",
+        "tag": "mesh-ts",
+        "state_directory": directory.join("identity"),
+        "hostname": profile.hostname,
+        "control_url": profile.control_url,
+        "system_interface": false,
+        "accept_routes": !profile.remote_subnets.is_empty(),
+        "advertise_routes": profile.advertised_subnets,
+        "advertise_exit_node": profile.advertise_exit_node,
+        "exit_node": profile.exit_node,
+        "exit_node_allow_lan_access": false
+    });
+    if !ts.auth_key.0.is_empty() {
+        endpoint["auth_key"] = json!(ts.auth_key.0);
+    }
+    if ts.ephemeral {
+        endpoint["ephemeral"] = json!(true);
+    }
+    if !ts.advertise_tags.is_empty() {
+        endpoint["advertise_tags"] = json!(ts.advertise_tags);
+    }
+    if ts.listen_port != 0 {
+        endpoint["listen_port"] = json!(ts.listen_port);
+    }
+    if let Some(port) = ts.relay_server_port {
+        endpoint["relay_server_port"] = json!(port);
+    }
+    if !ts.relay_server_static_endpoints.is_empty() {
+        endpoint["relay_server_static_endpoints"] = json!(ts.relay_server_static_endpoints);
+    }
+    if ts.ssh_server.enabled {
+        endpoint["ssh_server"] = json!({
+            "enabled": true,
+            "disable_pty": ts.ssh_server.disable_pty,
+            "disable_sftp": ts.ssh_server.disable_sftp,
+            "disable_forwarding": ts.ssh_server.disable_forwarding,
+        });
+    }
+    if !ts.taildrop_directory.trim().is_empty() {
+        endpoint["taildrop_directory"] = json!(ts.taildrop_directory.trim());
+    }
+    let mut outbounds = vec![json!({"type": "direct", "tag": "direct"})];
+    if let Some(proxy) = control_proxy {
+        let mut outbound = if matches!(proxy.scheme.as_str(), "socks" | "socks5" | "socks5h") {
+            json!({
+                "type": "socks",
+                "tag": "mesh-control-proxy",
+                "server": proxy.host,
+                "server_port": proxy.port,
+                "version": "5",
+            })
+        } else {
+            let mut ob = json!({
+                "type": "http",
+                "tag": "mesh-control-proxy",
+                "server": proxy.host,
+                "server_port": proxy.port,
+            });
+            if proxy.scheme == "https" {
+                ob["tls"] = json!({
+                    "enabled": true,
+                    "server_name": proxy.host,
+                });
+            }
+            ob
+        };
+        if !proxy.username.is_empty() {
+            outbound["username"] = json!(proxy.username);
+        }
+        if !proxy.password.is_empty() {
+            outbound["password"] = json!(proxy.password);
+        }
+        outbounds.push(outbound);
+        endpoint["detour"] = json!("mesh-control-proxy");
+    }
     let mut config = json!({
         "log":{"level":"error"},
-        "endpoints":[{"type":"tailscale","tag":"mesh-ts","state_directory":directory.join("identity"),"hostname":profile.hostname,
-            "control_url":profile.control_url,"system_interface":false,
-            "accept_routes":!profile.remote_subnets.is_empty(),"advertise_routes":profile.advertised_subnets,"advertise_exit_node":profile.advertise_exit_node,"exit_node":profile.exit_node,"exit_node_allow_lan_access":false}],
+        "endpoints":[endpoint],
         "services":[{"type":"api","listen":"127.0.0.1","listen_port":api_port,"secret":secret,"dashboard":false}],
         "inbounds":[{"type":"direct","tag":"mesh-dns","listen":crate::mesh::DNS_ADDRESS,"listen_port":53},
             {"type":"tun","tag":"mesh-tun","interface_name":profile.interface_name(),"address":[crate::mesh::TAILSCALE_TUN_ADDRESS,crate::mesh::TAILSCALE_TUN_IPV6_ADDRESS],"mtu":1280,"stack":"gvisor","auto_route":true,"strict_route":false,"route_address":routes}],
-        "outbounds":[{"type":"direct","tag":"direct"}],
+        "outbounds": outbounds,
         "route":{"auto_detect_interface":!cfg!(windows) || !profile.exit_node.is_empty(),"default_domain_resolver":"local","rules":[{"inbound":"mesh-dns","action":"hijack-dns"},{"inbound":"mesh-tun","action":"route","outbound":"mesh-ts"},{"inbound":"mesh-ts","action":"reject"}],"final":"direct"},
         "dns":{"servers":[{"type":"local","tag":"local"},{"type":"tailscale","tag":"mesh-dns","endpoint":"mesh-ts","accept_default_resolvers":!profile.exit_node.is_empty()}],
             "rules":[{"inbound":"mesh-dns","action":"route","server":"mesh-dns"}],"final":"local"}
@@ -4354,5 +4430,76 @@ mod tests {
         ctx.core_version = Some(semver::Version::new(1, 12, 9));
         let v12 = SingBoxAdapter.compile(&model, &settings, &ctx).unwrap();
         assert!(v12.warnings.iter().any(|w| w.contains("1.13.0")));
+    }
+
+    #[test]
+    fn compile_mesh_emits_tailscale_options_and_control_proxy() {
+        use crate::mesh::{
+            MeshProfile, MeshProvider, MeshSecret, TailscaleOptions, TailscaleSshServerOptions,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut profile = MeshProfile {
+            provider: MeshProvider::Tailscale,
+            tailscale: TailscaleOptions {
+                auth_key: MeshSecret("tskey-auth-fixture".into()),
+                ephemeral: true,
+                advertise_tags: vec!["tag:server".into()],
+                ssh_server: TailscaleSshServerOptions {
+                    enabled: true,
+                    disable_pty: true,
+                    disable_sftp: false,
+                    disable_forwarding: true,
+                },
+                taildrop_directory: "/var/tmp/taildrop".into(),
+                listen_port: 41641,
+                relay_server_port: Some(40000),
+                relay_server_static_endpoints: vec!["203.0.113.10:40000".into()],
+                control_proxy: MeshSecret("socks5://demo:secret@127.0.0.1:1080".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let compiled = compile_mesh(&profile, dir.path(), 19090, "secret", (19091, "fwd")).unwrap();
+        let ep = &compiled["endpoints"][0];
+        assert_eq!(ep["auth_key"], "tskey-auth-fixture");
+        assert_eq!(ep["ephemeral"], true);
+        assert_eq!(ep["advertise_tags"], json!(["tag:server"]));
+        assert_eq!(ep["listen_port"], 41641);
+        assert_eq!(ep["relay_server_port"], 40000);
+        assert_eq!(
+            ep["relay_server_static_endpoints"],
+            json!(["203.0.113.10:40000"])
+        );
+        assert_eq!(ep["taildrop_directory"], "/var/tmp/taildrop");
+        assert_eq!(ep["ssh_server"]["enabled"], true);
+        assert_eq!(ep["ssh_server"]["disable_pty"], true);
+        assert_eq!(ep["ssh_server"]["disable_forwarding"], true);
+        assert_eq!(ep["detour"], "mesh-control-proxy");
+        let proxy_ob = compiled["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["tag"] == "mesh-control-proxy")
+            .unwrap();
+        assert_eq!(proxy_ob["type"], "socks");
+        assert_eq!(proxy_ob["server"], "127.0.0.1");
+        assert_eq!(proxy_ob["server_port"], 1080);
+        assert_eq!(proxy_ob["username"], "demo");
+        assert_eq!(proxy_ob["password"], "secret");
+
+        profile.tailscale.control_proxy = MeshSecret("https://[2001:db8::9]:8443".into());
+        let compiled_https =
+            compile_mesh(&profile, dir.path(), 19090, "secret", (19091, "fwd")).unwrap();
+        let https_ob = compiled_https["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["tag"] == "mesh-control-proxy")
+            .unwrap();
+        assert_eq!(https_ob["type"], "http");
+        assert_eq!(https_ob["server"], "2001:db8::9");
+        assert_eq!(https_ob["server_port"], 8443);
+        assert_eq!(https_ob["tls"]["enabled"], true);
+        assert_eq!(https_ob["tls"]["server_name"], "2001:db8::9");
     }
 }
