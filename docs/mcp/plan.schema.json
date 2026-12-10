@@ -3,88 +3,176 @@
   "title": "xrose_plan",
   "description": "Xrose MCP 首批操作的计划输入，用于构建和审查配置编辑或运行动作。",
   "type": "object",
-  "oneOf": [
-    {
-      "title": "编辑活动配置",
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["kind", "target", "base_revision", "changes"],
-      "properties": {
-        "kind": {"const": "config"},
-        "target": {
-          "type": "string",
-          "format": "uri",
-          "pattern": "^xrose://local/profiles/[A-Za-z0-9_-]{1,128}$",
-          "not": {"pattern": "\\s"},
-          "description": "由目录返回的活动配置档 URI。"
-        },
-        "base_revision": {"$ref": "#/$defs/token"},
-        "changes": {
-          "type": "array",
-          "minItems": 1,
-          "maxItems": 32,
-          "items": {
-            "oneOf": [
-              {"$ref": "#/$defs/set_node_enabled"},
-              {"$ref": "#/$defs/set_group_members"},
-              {"$ref": "#/$defs/set_rule_enabled"},
-              {"$ref": "#/$defs/set_final_dns"}
-            ]
-          }
-        }
-      }
+  "additionalProperties": false,
+  "required": ["kind", "target"],
+  "properties": {
+    "kind": {
+      "type": "string",
+      "enum": ["config", "action"],
+      "description": "计划类型：config 为编辑活动配置，action 为执行运行动作。"
     },
-    {
-      "title": "对当前内核执行操作",
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["kind", "target", "expected_state", "action"],
-      "properties": {
-        "kind": {"const": "action"},
-        "target": {"const": "xrose://local/runtime/core"},
-        "expected_state": {"$ref": "#/$defs/token"},
-        "action": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["op"],
-          "properties": {
-            "op": {"const": "core.apply"}
-          }
-        }
-      }
+    "target": {
+      "type": "string",
+      "format": "uri",
+      "pattern": "^xrose://local/.+$",
+      "description": "由目录返回的目标资源 URI。"
+    },
+    "base_revision": {
+      "$ref": "#/$defs/token",
+      "description": "kind=config 时从目标配置档取得的修订基线。"
+    },
+    "expected_state": {
+      "$ref": "#/$defs/token",
+      "description": "kind=action 时从目标运行资源取得的状态标记。"
+    },
+    "changes": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 32,
+      "items": {
+        "$ref": "#/$defs/config_change"
+      },
+      "description": "kind=config 时按序执行的配置变更。"
+    },
+    "action": {
+      "$ref": "#/$defs/runtime_action",
+      "description": "kind=action 时执行的运行动作。"
     }
-  ],
+  },
+  "if": {
+    "properties": {
+      "kind": {"const": "config"}
+    },
+    "required": ["kind"]
+  },
+  "then": {
+    "required": ["base_revision", "changes"],
+    "properties": {
+      "target": {
+        "type": "string",
+        "format": "uri",
+        "pattern": "^xrose://local/profiles/[A-Za-z0-9_-]{1,128}$",
+        "description": "由目录返回的活动配置档 URI。"
+      },
+      "expected_state": false,
+      "action": false
+    }
+  },
+  "else": {
+    "required": ["expected_state", "action"],
+    "properties": {
+      "kind": {"const": "action"},
+      "target": {"const": "xrose://local/runtime/core"},
+      "base_revision": false,
+      "changes": false
+    }
+  },
   "$defs": {
     "object_id": {
       "type": "string",
       "minLength": 1,
       "maxLength": 128,
-      "not": {"pattern": "[^A-Za-z0-9_-]"},
+      "pattern": "^[A-Za-z0-9_-]{1,128}$",
       "description": "资源返回的不透明对象标识。"
     },
     "token": {
       "type": "string",
       "minLength": 1,
       "maxLength": 256,
-      "not": {"pattern": "\\s"},
+      "pattern": "^[^\\s]{1,256}$",
       "description": "从目标资源取得的修订或状态标记，原样传回。"
     },
-    "set_node_enabled": {
+    "config_change": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["op", "node_id", "enabled"],
+      "required": ["op", "params"],
       "properties": {
-        "op": {"const": "nodes.set_enabled"},
+        "op": {
+          "type": "string",
+          "enum": [
+            "nodes.set_enabled",
+            "groups.set_members",
+            "routing.set_rule_enabled",
+            "dns.set_final"
+          ]
+        },
+        "params": {
+          "type": "object"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {"op": {"const": "nodes.set_enabled"}},
+            "required": ["op"]
+          },
+          "then": {
+            "properties": {
+              "params": {"$ref": "#/$defs/set_node_enabled_params"}
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {"op": {"const": "groups.set_members"}},
+            "required": ["op"]
+          },
+          "then": {
+            "properties": {
+              "params": {"$ref": "#/$defs/set_group_members_params"}
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {"op": {"const": "routing.set_rule_enabled"}},
+            "required": ["op"]
+          },
+          "then": {
+            "properties": {
+              "params": {"$ref": "#/$defs/set_rule_enabled_params"}
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {"op": {"const": "dns.set_final"}},
+            "required": ["op"]
+          },
+          "then": {
+            "properties": {
+              "params": {"$ref": "#/$defs/set_final_dns_params"}
+            }
+          }
+        }
+      ]
+    },
+    "runtime_action": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["op"],
+      "properties": {
+        "op": {"const": "core.apply"},
+        "params": {
+          "type": "object",
+          "additionalProperties": false
+        }
+      }
+    },
+    "set_node_enabled_params": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["node_id", "enabled"],
+      "properties": {
         "node_id": {"$ref": "#/$defs/object_id"},
         "enabled": {"type": "boolean"}
       }
     },
-    "set_group_members": {
+    "set_group_members_params": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["op", "group_id", "members"],
+      "required": ["group_id", "members"],
       "properties": {
-        "op": {"const": "groups.set_members"},
         "group_id": {"$ref": "#/$defs/object_id"},
         "members": {
           "type": "array",
@@ -95,22 +183,20 @@
         }
       }
     },
-    "set_rule_enabled": {
+    "set_rule_enabled_params": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["op", "rule_id", "enabled"],
+      "required": ["rule_id", "enabled"],
       "properties": {
-        "op": {"const": "routing.set_rule_enabled"},
         "rule_id": {"$ref": "#/$defs/object_id"},
         "enabled": {"type": "boolean"}
       }
     },
-    "set_final_dns": {
+    "set_final_dns_params": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["op", "server_id"],
+      "required": ["server_id"],
       "properties": {
-        "op": {"const": "dns.set_final"},
         "server_id": {"$ref": "#/$defs/object_id"}
       }
     }
