@@ -246,6 +246,8 @@ xrose-cli health                              # 查看节点五维健康评分�
 xrose-cli trace https://example.com           # 执行链路追踪测试
 xrose-cli doctor                              # 输出网卡、路由、DNS、端口与助手诊断
 xrose-cli mesh --help                         # 异地组网子命令
+xrose-cli mcp status                          # 查看本机 MCP 服务状态（JSON）
+xrose-cli mcp serve                           # 启动 MCP stdio 桥接（由桌面「设置 → MCP」签发授权）
 ```
 
 完整子命令与参数见 `xrose-cli --help`。
@@ -254,7 +256,7 @@ xrose-cli mesh --help                         # 异地组网子命令
 
 - [异地组网与构建说明](docs/MESH.md)
 - [架构与编译约定](docs/ARCHITECTURE.md)
-- [MCP 服务设计提案](docs/MCP.md)
+- [MCP 服务文档](docs/MCP.md)
 - [节点健康评分机制](docs/NODE-HEALTH.md)
 - [桌面发布与打包说明](docs/RELEASE.md)
 - [UI 规范](docs/DESIGN.md)

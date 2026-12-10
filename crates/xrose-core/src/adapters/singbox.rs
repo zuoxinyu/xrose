@@ -2327,6 +2327,7 @@ mod tests {
             "geosite:private".into(),
         ];
         model.routing.rule_sets.push(crate::model::RuleSet {
+            id: crate::util::new_id("ruleset"),
             tag: "geosite-private".into(),
             url: "https://rules.example.org/geosite-private.srs".into(),
             format: crate::model::RuleSetFormat::Binary,
@@ -2941,6 +2942,7 @@ mod tests {
         model.dns.servers = vec![
             DnsServer::udp("local", "system"),
             DnsServer {
+                id: crate::util::new_id("dns"),
                 tag: "remote".into(),
                 server_type: DnsServerType::Https,
                 address: "https://1.1.1.1/dns-query".into(),
@@ -2952,6 +2954,7 @@ mod tests {
                 preset_managed: Some(false),
             },
             DnsServer {
+                id: crate::util::new_id("dns"),
                 tag: "partial".into(),
                 server_type: DnsServerType::Udp,
                 address: "223.5.5.5".into(),

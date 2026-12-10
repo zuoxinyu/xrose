@@ -93,6 +93,18 @@ impl AppPaths {
     pub fn secrets_key(&self) -> PathBuf {
         self.config_dir.join("secrets.key")
     }
+    pub fn mcp_grants_file(&self) -> PathBuf {
+        self.config_dir.join("mcp-grants.json")
+    }
+    pub fn mcp_audit_file(&self) -> PathBuf {
+        self.data_dir.join("mcp-audit.json")
+    }
+    pub fn mcp_owner_meta_file(&self) -> PathBuf {
+        self.runtime_dir.join("mcp-owner.json")
+    }
+    pub fn instances_dir(&self) -> PathBuf {
+        self.runtime_dir.join("instances")
+    }
     pub fn proxy_snapshot(&self) -> PathBuf {
         self.runtime_dir.join("proxy-snapshot.json")
     }

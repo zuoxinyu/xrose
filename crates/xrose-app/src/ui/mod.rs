@@ -378,7 +378,13 @@ pub struct AppView {
     settings_tab: settings::SettingsTab,
     settings_scroll: ScrollHandle,
     settings_tab_scroll: ScrollHandle,
-    settings_tab_focus: [FocusHandle; 6],
+    settings_tab_focus: [FocusHandle; 7],
+    pub(crate) mcp_grant_name: Entity<InputState>,
+    pub(crate) mcp_grant_scopes: std::collections::BTreeSet<xrose_core::mcp::grants::McpScope>,
+    pub(crate) mcp_grant_components:
+        std::collections::BTreeSet<xrose_core::mcp::grants::McpComponent>,
+    pub(crate) mcp_issued_grant: Option<xrose_core::mcp::grants::IssuedGrant>,
+    pub(crate) mcp_copy_notice: Option<SharedString>,
     pub(crate) rule_value: Entity<InputState>,
     pub(crate) dns_tag: Entity<InputState>,
     pub(crate) dns_address: Entity<InputState>,
@@ -609,6 +615,22 @@ impl AppView {
         .detach();
         let manual_form = ManualNodeForm::new(window, cx);
         let chain_form = chain_editor::ChainForm::new(window, cx);
+        let mcp_grant_name = text_input(window, cx, "例如 Claude Desktop / Cursor");
+        let mut mcp_grant_scopes = std::collections::BTreeSet::new();
+        mcp_grant_scopes.insert(xrose_core::mcp::grants::McpScope::Read);
+        let mut mcp_grant_components = std::collections::BTreeSet::new();
+        for comp in [
+            xrose_core::mcp::grants::McpComponent::Status,
+            xrose_core::mcp::grants::McpComponent::Profiles,
+            xrose_core::mcp::grants::McpComponent::Nodes,
+            xrose_core::mcp::grants::McpComponent::Groups,
+            xrose_core::mcp::grants::McpComponent::Routing,
+            xrose_core::mcp::grants::McpComponent::Dns,
+            xrose_core::mcp::grants::McpComponent::Runtime,
+            xrose_core::mcp::grants::McpComponent::Operations,
+        ] {
+            mcp_grant_components.insert(comp);
+        }
 
         let initial_page = match std::env::var("XROSE_PAGE").unwrap_or_default().as_str() {
             "mesh" => Page::Mesh,
@@ -705,6 +727,11 @@ impl AppView {
             settings_scroll: ScrollHandle::new(),
             settings_tab_scroll: ScrollHandle::new(),
             settings_tab_focus: std::array::from_fn(|_| cx.focus_handle()),
+            mcp_grant_name,
+            mcp_grant_scopes,
+            mcp_grant_components,
+            mcp_issued_grant: None,
+            mcp_copy_notice: None,
             rule_value,
             dns_tag,
             dns_address,
@@ -909,6 +936,10 @@ impl AppView {
                     "https://example.com 或 tls://[ip]:443?sni=example.com / tcp://1.1.1.1:443 / udp://8.8.8.8:53",
                     "https://example.com or tls://[ip]:443?sni=example.com / tcp://1.1.1.1:443 / udp://8.8.8.8:53",
                 ),
+            ),
+            (
+                &self.mcp_grant_name,
+                self.tr("例如 Claude Desktop / Cursor", "e.g. Claude Desktop / Cursor"),
             ),
         ] {
             input.update(cx, |input, cx| {

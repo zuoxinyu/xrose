@@ -4,7 +4,7 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Icon, Theme, ThemeMode as ComponentThemeMode};
+use gpui_kit::component::{ActiveTheme, Icon, Theme, ThemeMode as ComponentThemeMode};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use xrose_core::model::CoreKind;
@@ -27,16 +27,18 @@ pub(super) enum SettingsTab {
     Network,
     Updates,
     Helper,
+    Mcp,
 }
 
 impl SettingsTab {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Appearance,
         Self::Startup,
         Self::Core,
         Self::Network,
         Self::Updates,
         Self::Helper,
+        Self::Mcp,
     ];
 
     fn label(self, lang: Language) -> SharedString {
@@ -47,6 +49,7 @@ impl SettingsTab {
             Self::Startup => super::tr(lang, "启动与窗口", "Startup & window"),
             Self::Updates => super::tr(lang, "更新与备份", "Updates & backups"),
             Self::Helper => super::tr(lang, "提权助手", "Privilege helper"),
+            Self::Mcp => "MCP".into(),
         }
     }
 
@@ -290,6 +293,7 @@ impl AppView {
             SettingsTab::Startup => self.settings_startup_card(cx),
             SettingsTab::Updates => self.settings_updates_card(cx),
             SettingsTab::Helper => self.settings_helper_card(cx),
+            SettingsTab::Mcp => self.settings_mcp_card(cx),
         };
         div()
             .flex()
@@ -1754,6 +1758,725 @@ impl AppView {
                         )
                 }))
     }
+
+    fn settings_mcp_card(&mut self, cx: &mut Context<Self>) -> Div {
+        use xrose_core::mcp::grants::{McpComponent, McpScope};
+
+        let p = palette(cx);
+        let mono = cx.theme().mono_font_family.clone();
+        let lang = self.lang();
+        let settings = &self.snapshot.settings;
+        let privacy = settings.privacy_mode;
+        let mcp_enabled = settings.mcp_enabled;
+        let mcp_running = self.snapshot.mcp_running;
+        let mcp_conflict = self.snapshot.mcp_conflict;
+        let endpoint = self.snapshot.mcp_endpoint.clone();
+        let grants = self.snapshot.mcp_grants.clone();
+        let audit = self.snapshot.mcp_audit.clone();
+
+        let (status_label, status_fg, status_bg) = if mcp_conflict {
+            (
+                self.tr("实例冲突", "Instance conflict"),
+                p.warn_text,
+                p.warning.opacity(super::theme::SEMANTIC_ALPHA),
+            )
+        } else if mcp_running {
+            (
+                self.tr("运行中", "Running"),
+                p.ok_text,
+                p.success.opacity(super::theme::SEMANTIC_ALPHA),
+            )
+        } else {
+            (self.tr("已停止", "Stopped"), p.muted_fg, p.panel_alt)
+        };
+
+        let service_card = card(&p)
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .justify_between()
+                    .gap_2()
+                    .child(section_title(
+                        &p,
+                        self.tr("本机 MCP 服务", "Local MCP service"),
+                        self.tr(
+                            "管理本机 Agent 接入开关与 IPC 监听状态",
+                            "Manage local agent access and IPC listener status",
+                        ),
+                    ))
+                    .child(pill(status_label, status_fg, status_bg)),
+            )
+            .child(setting_row(
+                &p,
+                self.tr("启用 MCP 接口", "Enable MCP service"),
+                self.tr(
+                    "允许本机 Agent 宿主通过 xrose-cli mcp serve 读取配置或按授权提交变更（默认关闭，仅限当前用户访问）。",
+                    "Allow local agent hosts to connect via `xrose-cli mcp serve` (disabled by default; current user only).",
+                ),
+                toggle(
+                    "mcp-service-enabled",
+                    self.tr("开启本机 MCP 服务", "Enable local MCP service"),
+                    mcp_enabled,
+                )
+                .on_change(cx.listener(|this, enabled, _, cx| {
+                    let _ = this.service.set_mcp_enabled(*enabled);
+                    this.sync(cx);
+                })),
+            ))
+            .child(setting_row(
+                &p,
+                self.tr("本机 IPC 端点", "Local IPC endpoint"),
+                self.tr(
+                    "同一数据目录同时运行多个 Xrose 实例时会自动暂停监听以避免写入冲突。",
+                    "Listening pauses automatically if multiple Xrose instances share this home directory.",
+                ),
+                div()
+                    .w_full()
+                    .min_w(px(0.))
+                    .text_sm()
+                    .font_family(mono.clone())
+                    .text_color(p.fg)
+                    .whitespace_normal()
+                    .child(if privacy {
+                        "•••".to_string()
+                    } else {
+                        endpoint
+                    }),
+            ))
+            .when(privacy, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap_2()
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .bg(p.row_bg())
+                        .child(
+                            Icon::new(IconName::EyeOff)
+                                .size(px(14.))
+                                .text_color(p.muted_fg)
+                                .mt_0p5()
+                                .flex_shrink_0(),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .text_xs()
+                                .line_height(px(18.))
+                                .text_color(p.muted_fg)
+                                .whitespace_normal()
+                                .child(self.tr(
+                                    "桌面隐私模式已开启：即使授权包含 read.details，域名、IP 与日志明细仍保持遮蔽。",
+                                    "Privacy mode is active: domains, IPs, and detailed logs stay masked even for read.details grants.",
+                                )),
+                        ),
+                )
+            });
+
+        let selected_scopes = self.mcp_grant_scopes.clone();
+        let selected_components = self.mcp_grant_components.clone();
+        let issue_card = card(&p)
+            .child(section_title(
+                &p,
+                self.tr("签发新授权", "Issue new grant"),
+                self.tr(
+                    "为本机客户端生成按权限范围与模块隔离的访问凭据",
+                    "Generate scoped credentials for a local MCP host",
+                ),
+            ))
+            .child(setting_row(
+                &p,
+                self.tr("客户端名称", "Client name"),
+                "",
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .w(px(super::theme::FORM_FIELD_WIDTH))
+                            .child(Input::new(&self.mcp_grant_name)),
+                    )
+                    .child(
+                        Button::new("mcp-create-grant")
+                            .compact()
+                            .h(px(super::theme::CONTROL_HEIGHT))
+                            .primary()
+                            .label(self.tr("生成授权", "Create grant"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let name = this.mcp_grant_name.read(cx).value().to_string();
+                                let scopes = this.mcp_grant_scopes.clone();
+                                let comps = this.mcp_grant_components.clone();
+                                match this.service.create_mcp_grant(&name, scopes, comps) {
+                                    Ok(issued) => {
+                                        this.mcp_issued_grant = Some(issued);
+                                        this.mcp_copy_notice = None;
+                                        this.mcp_grant_name.update(cx, |s, cx| {
+                                            s.set_value("", window, cx);
+                                        });
+                                        this.sync(cx);
+                                    }
+                                    Err(err) => {
+                                        this.service.toast(ToastLevel::Error, err.to_string());
+                                        this.sync(cx);
+                                    }
+                                }
+                            })),
+                    ),
+            ))
+            .child(setting_multiline_row(
+                &p,
+                self.tr("权限范围", "Scopes"),
+                self.tr(
+                    "新授权默认只读；写入配置需勾选「修改配置」，控制内核与测速需「运行与测速」，更改 TUN、系统代理或异地组网出口需「系统接管」。",
+                    "New grants default to read-only. Select Write config to edit config, Runtime & tests to control core and probes, and System control for TUN, system proxy, or mesh exit.",
+                ),
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .w_full()
+                    .min_w(px(0.))
+                    .gap_1p5()
+                    .children(McpScope::ALL.into_iter().enumerate().map(|(idx, scope)| {
+                        let active = selected_scopes.contains(&scope);
+                        let label = match lang {
+                            Language::Zh => scope.label_zh(),
+                            Language::En => scope.label_en(),
+                        };
+                        let base_tip = match lang {
+                            Language::Zh => scope.description_zh(),
+                            Language::En => scope.description_en(),
+                        };
+                        let tip: SharedString = if active && selected_scopes.len() == 1 {
+                            match lang {
+                                Language::Zh => format!("{base_tip}（至少保留一项）").into(),
+                                Language::En => format!("{base_tip} (keep at least one)").into(),
+                            }
+                        } else {
+                            base_tip.into()
+                        };
+                        toggle_chip(("mcp-scope", idx), label, active, &p, cx)
+                            .tooltip(tip)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if this.mcp_grant_scopes.contains(&scope) {
+                                    if this.mcp_grant_scopes.len() > 1 {
+                                        this.mcp_grant_scopes.remove(&scope);
+                                    }
+                                } else {
+                                    this.mcp_grant_scopes.insert(scope);
+                                }
+                                cx.notify();
+                            }))
+                    })),
+            ))
+            .child(setting_multiline_row(
+                &p,
+                self.tr("开放组件", "Components"),
+                self.tr(
+                    "选择允许此授权访问的模块，至少保留一项。",
+                    "Choose which domains this grant can access (keep at least one).",
+                ),
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .w_full()
+                    .min_w(px(0.))
+                    .gap_1p5()
+                    .children(McpComponent::ALL.into_iter().enumerate().map(|(idx, comp)| {
+                        let active = selected_components.contains(&comp);
+                        let label = match lang {
+                            Language::Zh => comp.label_zh(),
+                            Language::En => comp.label_en(),
+                        };
+                        let tip: SharedString = if active && selected_components.len() == 1 {
+                            match lang {
+                                Language::Zh => {
+                                    format!("{}（至少保留一项）", comp.as_str()).into()
+                                }
+                                Language::En => {
+                                    format!("{} (keep at least one)", comp.as_str()).into()
+                                }
+                            }
+                        } else {
+                            comp.as_str().into()
+                        };
+                        toggle_chip(("mcp-comp", idx), label, active, &p, cx)
+                            .tooltip(tip)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if this.mcp_grant_components.contains(&comp) {
+                                    if this.mcp_grant_components.len() > 1 {
+                                        this.mcp_grant_components.remove(&comp);
+                                    }
+                                } else {
+                                    this.mcp_grant_components.insert(comp);
+                                }
+                                cx.notify();
+                            }))
+                    })),
+            ));
+
+        let issued_banner = self.mcp_issued_grant.as_ref().map(|issued| {
+            let token = issued.token.clone();
+            let token_for_copy = token.clone();
+            let token_for_cfg = token.clone();
+            let copy_notice = self.mcp_copy_notice.clone();
+            card(&p)
+                .child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .justify_between()
+                        .gap_2()
+                        .child(section_title(
+                            &p,
+                            self.tr("新授权令牌（仅显示一次）", "New token (shown once)"),
+                            self.tr(
+                                "关闭后无法再次查看明文令牌，请立即复制保存",
+                                "The plaintext token cannot be viewed again after dismissal",
+                            ),
+                        ))
+                        .child(
+                            Button::new("mcp-dismiss-issued")
+                                .ghost()
+                                .compact()
+                                .h(px(super::theme::ICON_BUTTON_SIZE))
+                                .label(self.tr("收起", "Dismiss"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.mcp_issued_grant = None;
+                                    this.mcp_copy_notice = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .min_w(px(0.))
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .bg(p.row_bg())
+                        .text_xs()
+                        .font_family(mono.clone())
+                        .text_color(p.fg)
+                        .whitespace_normal()
+                        .child(if privacy {
+                            format!(
+                                "{}•••••••• ({})",
+                                issued.record.token_prefix,
+                                self.tr("点击下方复制使用", "use Copy below")
+                            )
+                        } else {
+                            token
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap_2()
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .bg(p.warning.opacity(super::theme::SEMANTIC_ALPHA))
+                        .border_1()
+                        .border_color(p.warning.opacity(0.35))
+                        .child(
+                            Icon::new(IconName::TriangleAlert)
+                                .size(px(14.))
+                                .text_color(p.warn_text)
+                                .mt_0p5()
+                                .flex_shrink_0(),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .text_xs()
+                                .line_height(px(18.))
+                                .text_color(p.warn_text)
+                                .whitespace_normal()
+                                .child(self.tr(
+                                    "请将授权仅保存在用户级全局宿主配置（或仅限本人可读的 --grant-file）中，切勿提交到任何代码仓库。",
+                                    "Save credentials only in your user-level global host config (or user-only --grant-file). Never commit tokens to a repository.",
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Button::new("mcp-copy-token")
+                                .compact()
+                                .h(px(super::theme::CONTROL_HEIGHT))
+                                .primary()
+                                .icon(IconName::Copy)
+                                .label(self.tr("复制令牌", "Copy token"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        token_for_copy.clone(),
+                                    ));
+                                    this.mcp_copy_notice = Some(this.tr(
+                                        "已复制令牌到剪贴板",
+                                        "Token copied to clipboard",
+                                    ));
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("mcp-copy-config")
+                                .compact()
+                                .h(px(super::theme::CONTROL_HEIGHT))
+                                .icon(IconName::Copy)
+                                .label(self.tr("复制宿主配置 JSON", "Copy host JSON"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let snippet = serde_json::json!({
+                                        "mcpServers": {
+                                            "xrose": {
+                                                "command": "xrose-cli",
+                                                "args": ["mcp", "serve"],
+                                                "env": {
+                                                    "XROSE_MCP_GRANT": token_for_cfg
+                                                }
+                                            }
+                                        }
+                                    });
+                                    let text = serde_json::to_string_pretty(&snippet)
+                                        .unwrap_or_default();
+                                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                    this.mcp_copy_notice = Some(this.tr(
+                                        "已复制宿主配置 JSON（含一次性凭据，请勿提交到仓库）",
+                                        "Host config JSON copied (contains secret token; do not commit)",
+                                    ));
+                                    cx.notify();
+                                })),
+                        )
+                        .when_some(copy_notice, |d, msg| {
+                            d.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .text_xs()
+                                    .text_color(p.ok_text)
+                                    .child(
+                                        Icon::new(IconName::Check)
+                                            .size(px(14.))
+                                            .text_color(p.ok_text),
+                                    )
+                                    .child(msg),
+                            )
+                        }),
+                )
+        });
+
+        let grants_card = card(&p)
+            .child(section_title(
+                &p,
+                self.tr("已签发授权", "Issued grants"),
+                self.tr(
+                    "查看、吊销或删除已生成的客户端授权",
+                    "Review, revoke, or delete issued client grants",
+                ),
+            ))
+            .when(grants.is_empty(), |d| {
+                d.child(
+                    div()
+                        .w_full()
+                        .px_3()
+                        .py_4()
+                        .rounded_md()
+                        .bg(p.row_bg())
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_xs()
+                        .text_color(p.muted_fg)
+                        .child(self.tr(
+                            "暂无 MCP 授权，请在上方生成授权后接入宿主。",
+                            "No MCP grants yet. Create one above to connect a host.",
+                        )),
+                )
+            })
+            .when(!grants.is_empty(), |d| {
+                d.child(div().flex().flex_col().gap_2().children(
+                    grants.into_iter().enumerate().map(|(idx, g)| {
+                        let gid_revoke = g.id.clone();
+                        let gid_delete = g.id.clone();
+                        let active = g.is_active();
+                        let scope_sep = match lang {
+                            Language::Zh => "、",
+                            Language::En => ", ",
+                        };
+                        let scope_summary = g
+                            .scopes
+                            .iter()
+                            .map(|s| match lang {
+                                Language::Zh => s.label_zh(),
+                                Language::En => s.label_en(),
+                            })
+                            .collect::<Vec<_>>()
+                            .join(scope_sep);
+                        let summary_text = match lang {
+                            Language::Zh => {
+                                format!(
+                                    "权限：{scope_summary} · 开放组件：{} 项",
+                                    g.components.len()
+                                )
+                            }
+                            Language::En => {
+                                format!(
+                                    "Scopes: {scope_summary} · Components: {}",
+                                    g.components.len()
+                                )
+                            }
+                        };
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .bg(p.row_bg())
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(p.fg)
+                                                    .child(g.name),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .px_2()
+                                                    .py_0p5()
+                                                    .rounded_full()
+                                                    .bg(p.panel_alt)
+                                                    .text_xs()
+                                                    .font_family(mono.clone())
+                                                    .text_color(p.muted_fg)
+                                                    .child(if privacy {
+                                                        "xrose_mcp_•••".to_string()
+                                                    } else {
+                                                        g.token_prefix
+                                                    }),
+                                            )
+                                            .child(if active {
+                                                pill(
+                                                    self.tr("有效", "Active"),
+                                                    p.ok_text,
+                                                    p.success.opacity(super::theme::SEMANTIC_ALPHA),
+                                                )
+                                            } else {
+                                                pill(
+                                                    self.tr("已吊销", "Revoked"),
+                                                    p.danger_text,
+                                                    p.danger.opacity(super::theme::SEMANTIC_ALPHA),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .min_w(px(0.))
+                                            .text_xs()
+                                            .text_color(p.muted_fg)
+                                            .whitespace_normal()
+                                            .child(summary_text),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .flex_shrink_0()
+                                    .when(active, |d| {
+                                        d.child(
+                                            Button::new(("mcp-revoke", idx))
+                                                .compact()
+                                                .h(px(super::theme::ICON_BUTTON_SIZE))
+                                                .label(self.tr("吊销", "Revoke"))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    let _ =
+                                                        this.service.revoke_mcp_grant(&gid_revoke);
+                                                    if this.mcp_issued_grant.as_ref().is_some_and(
+                                                        |issued| issued.record.id == gid_revoke,
+                                                    ) {
+                                                        this.mcp_issued_grant = None;
+                                                        this.mcp_copy_notice = None;
+                                                    }
+                                                    this.sync(cx);
+                                                })),
+                                        )
+                                    })
+                                    .child(
+                                        danger_icon_button(
+                                            ("mcp-delete", idx),
+                                            IconName::Trash,
+                                            self.tr("删除授权", "Delete grant"),
+                                            cx,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.run_command(
+                                                    super::menus::Command::DeleteMcpGrant(
+                                                        gid_delete.clone(),
+                                                    ),
+                                                    false,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
+                                    ),
+                            )
+                    }),
+                ))
+            });
+
+        let audit_card = card(&p)
+            .child(section_title(
+                &p,
+                self.tr("近期调用审计", "Recent MCP audit"),
+                self.tr(
+                    "记录最近通过 MCP 执行的读取、规划与提交操作",
+                    "Recent read, plan, and commit calls made via MCP",
+                ),
+            ))
+            .when(audit.is_empty(), |d| {
+                d.child(
+                    div()
+                        .w_full()
+                        .px_3()
+                        .py_4()
+                        .rounded_md()
+                        .bg(p.row_bg())
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_xs()
+                        .text_color(p.muted_fg)
+                        .child(
+                            self.tr("暂无 MCP 调用记录。", "No MCP audit entries recorded yet."),
+                        ),
+                )
+            })
+            .when(!audit.is_empty(), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .children(audit.into_iter().take(12).map(|entry| {
+                            let target_label = if privacy && !entry.target.is_empty() {
+                                "•••".to_string()
+                            } else {
+                                entry.target.clone()
+                            };
+                            let when_label = crate::i18n::relative_time(
+                                lang,
+                                xrose_core::util::now_unix() - entry.timestamp,
+                            );
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .px_3()
+                                .py_2()
+                                .rounded_md()
+                                .bg(p.row_bg())
+                                .child(if entry.ok {
+                                    pill(
+                                        self.tr("成功", "OK"),
+                                        p.ok_text,
+                                        p.success.opacity(super::theme::SEMANTIC_ALPHA),
+                                    )
+                                } else {
+                                    pill(
+                                        self.tr("失败", "Failed"),
+                                        p.danger_text,
+                                        p.danger.opacity(super::theme::SEMANTIC_ALPHA),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .w(px(super::theme::SETTING_LABEL_WIDTH))
+                                        .flex_shrink_0()
+                                        .truncate()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.fg)
+                                        .child(entry.grant_name),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_xs()
+                                        .font_family(mono.clone())
+                                        .text_color(p.fg)
+                                        .child(entry.method),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .text_xs()
+                                        .text_color(p.muted_fg)
+                                        .whitespace_normal()
+                                        .child(if target_label.is_empty() {
+                                            entry.summary
+                                        } else {
+                                            format!("{target_label} · {}", entry.summary)
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_xs()
+                                        .text_color(p.muted_fg)
+                                        .child(when_label),
+                                )
+                        })),
+                )
+            });
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(service_card)
+            .child(issue_card)
+            .when_some(issued_banner, |d, banner| d.child(banner))
+            .child(grants_card)
+            .child(audit_card)
+    }
 }
 
 /// A single settings row, with descriptions below the aligned control.
@@ -1769,6 +2492,8 @@ fn setting_row(
         .items_start()
         .gap_3()
         .py_1()
+        .w_full()
+        .min_w(px(0.))
         .child(super::widgets::form_label_cell(
             super::theme::SETTING_LABEL_WIDTH,
             18.,
@@ -1780,7 +2505,7 @@ fn setting_row(
                 .flex()
                 .flex_col()
                 .items_start()
-                .gap_1()
+                .gap_1p5()
                 .flex_1()
                 .min_w(px(0.))
                 .child(
@@ -1788,12 +2513,72 @@ fn setting_row(
                         .flex()
                         .items_center()
                         .min_h(px(super::theme::CONTROL_HEIGHT))
+                        .w_full()
                         .min_w(px(0.))
                         .max_w_full()
                         .child(control),
                 )
                 .when(!description.is_empty(), |d| {
-                    d.child(div().text_xs().text_color(p.muted_fg).child(description))
+                    d.child(
+                        div()
+                            .w_full()
+                            .min_w(px(0.))
+                            .text_xs()
+                            .line_height(px(18.))
+                            .text_color(p.muted_fg)
+                            .whitespace_normal()
+                            .child(description),
+                    )
+                }),
+        )
+}
+
+fn setting_multiline_control_wrap(control: impl IntoElement) -> Div {
+    // Keep wrapped flex-wrap controls inside a block wrapper so Taffy measures all lines
+    // before laying out the description text below.
+    div().block().w_full().min_w(px(0.)).py_0p5().child(control)
+}
+
+/// A settings row whose control wraps across multiple lines (for example a chip group).
+fn setting_multiline_row(
+    p: &super::theme::Palette,
+    label: impl Into<SharedString>,
+    description: impl Into<SharedString>,
+    control: impl IntoElement,
+) -> Div {
+    let description = description.into();
+    div()
+        .flex()
+        .items_start()
+        .gap_3()
+        .py_1()
+        .w_full()
+        .min_w(px(0.))
+        .child(super::widgets::form_label_cell(
+            super::theme::SETTING_LABEL_WIDTH,
+            18.,
+            label,
+            |d| d.text_sm().text_color(p.muted_fg),
+        ))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .flex_1()
+                .min_w(px(0.))
+                .child(setting_multiline_control_wrap(control))
+                .when(!description.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .w_full()
+                            .min_w(px(0.))
+                            .text_xs()
+                            .line_height(px(18.))
+                            .text_color(p.muted_fg)
+                            .whitespace_normal()
+                            .child(description),
+                    )
                 }),
         )
 }
@@ -1852,13 +2637,14 @@ mod tests {
     #[test]
     fn settings_tab_keyboard_navigation_wraps_and_supports_endpoints() {
         use super::SettingsTab;
-        assert!(SettingsTab::Appearance.keyboard_target("left") == Some(SettingsTab::Helper));
-        assert!(SettingsTab::Helper.keyboard_target("right") == Some(SettingsTab::Appearance));
+        assert!(SettingsTab::Appearance.keyboard_target("left") == Some(SettingsTab::Mcp));
+        assert!(SettingsTab::Mcp.keyboard_target("right") == Some(SettingsTab::Appearance));
+        assert!(SettingsTab::Helper.keyboard_target("right") == Some(SettingsTab::Mcp));
         assert!(SettingsTab::Appearance.keyboard_target("right") == Some(SettingsTab::Startup));
         assert!(SettingsTab::Startup.keyboard_target("right") == Some(SettingsTab::Core));
         assert!(SettingsTab::Core.keyboard_target("right") == Some(SettingsTab::Network));
         assert!(SettingsTab::Network.keyboard_target("home") == Some(SettingsTab::Appearance));
-        assert!(SettingsTab::Network.keyboard_target("end") == Some(SettingsTab::Helper));
+        assert!(SettingsTab::Network.keyboard_target("end") == Some(SettingsTab::Mcp));
         assert!(SettingsTab::Startup.keyboard_target("enter") == Some(SettingsTab::Startup));
         assert!(SettingsTab::Updates.keyboard_target("space") == Some(SettingsTab::Updates));
         assert!(SettingsTab::Network.keyboard_target("tab").is_none());
@@ -1902,5 +2688,16 @@ mod tests {
             super::with_reload_note(Language::En, false, "修改后应用", "Apply after editing"),
             "Apply after editing; core reload required"
         );
+    }
+
+    #[test]
+    fn multiline_setting_control_uses_full_width_block_wrapper() {
+        use gpui_kit::{Display, Styled, div, px, relative};
+
+        let mut wrapper = super::setting_multiline_control_wrap(div());
+        let style = wrapper.style();
+        assert_eq!(style.display, Some(Display::Block));
+        assert_eq!(style.size.width, Some(relative(1.).into()));
+        assert_eq!(style.min_size.width, Some(px(0.).into()));
     }
 }

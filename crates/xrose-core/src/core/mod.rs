@@ -9,6 +9,7 @@ pub mod process;
 use std::path::{Path, PathBuf};
 
 use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
 
 use crate::adapters::{self, CompiledConfig, ValidationReport};
 use crate::error::{Error, Result};
@@ -18,7 +19,7 @@ use crate::settings::Settings;
 use crate::util::atomic_write_private;
 
 pub use binary::{BinaryManager, BinaryRecord};
-pub use logs::{LogBus, LogEntry, LogStream};
+pub use logs::{LogBus, LogEntry, LogStream, redact_mcp_tokens};
 pub use process::{
     ExitInfo, ProcessPhase, ProcessState, ProcessSupervisor, SpawnSpec, WatchdogConfig,
     human_failure_reason,
@@ -31,6 +32,16 @@ pub struct StartOutcome {
     pub report: ValidationReport,
     pub compiled: CompiledConfig,
     pub started: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReloadOutcome {
+    pub ok: bool,
+    pub started: bool,
+    pub rolled_back: bool,
+    pub rollback_failed: bool,
+    pub validation: Option<ValidationReport>,
+    pub message: Option<String>,
 }
 
 /// Owns everything about the running core. UI-facing calls are limited to
@@ -491,6 +502,21 @@ impl CoreManager {
         settings: &Settings,
         before_start: impl std::future::Future<Output = ()>,
     ) -> Result<StartOutcome> {
+        let (outcome, detail) = self.reload_detailed(model, settings, before_start).await?;
+        if detail.rolled_back || detail.rollback_failed {
+            return Err(Error::other(
+                detail.message.unwrap_or_else(|| "内核重载失败".into()),
+            ));
+        }
+        Ok(outcome)
+    }
+
+    pub(crate) async fn reload_detailed(
+        &self,
+        model: &AppModel,
+        settings: &Settings,
+        before_start: impl std::future::Future<Output = ()>,
+    ) -> Result<(StartOutcome, ReloadOutcome)> {
         let _guard = self.operation.lock().await;
         if !self.state().phase.is_alive() {
             return Err(Error::other("内核已停止，保存的配置将在下次启动时生效"));
@@ -508,7 +534,15 @@ impl CoreManager {
         let _ = std::fs::remove_file(candidate);
         let mut outcome = result?;
         if !outcome.report.ok {
-            return Ok(outcome);
+            let detail = ReloadOutcome {
+                ok: false,
+                started: false,
+                rolled_back: false,
+                rollback_failed: false,
+                validation: Some(outcome.report.clone()),
+                message: Some(validation_failure(&outcome.report)),
+            };
+            return Ok((outcome, detail));
         }
         outcome.config_path = self.paths.generated_config(core.as_str());
         let next = AppliedConfig {
@@ -520,15 +554,35 @@ impl CoreManager {
         };
         self.supervisor.stop().await?;
         before_start.await;
-        replace_with_rollback(self.spawn_reloaded(&next), async {
-            self.supervisor.stop().await?;
-            self.spawn_reloaded(&old).await
-        })
-        .await?;
+        let (ok, rolled_back, rollback_failed, message) =
+            replace_with_rollback_detailed(self.spawn_reloaded(&next), async {
+                self.supervisor.stop().await?;
+                self.spawn_reloaded(&old).await
+            })
+            .await;
+        if !ok {
+            let detail = ReloadOutcome {
+                ok: false,
+                started: false,
+                rolled_back,
+                rollback_failed,
+                validation: Some(outcome.report.clone()),
+                message,
+            };
+            return Ok((outcome, detail));
+        }
         *self.applied.lock() = Some(next);
         self.remember_config(&outcome);
         outcome.started = true;
-        Ok(outcome)
+        let detail = ReloadOutcome {
+            ok: true,
+            started: true,
+            rolled_back: false,
+            rollback_failed: false,
+            validation: Some(outcome.report.clone()),
+            message: None,
+        };
+        Ok((outcome, detail))
     }
 
     async fn spawn_reloaded(&self, applied: &AppliedConfig) -> Result<()> {
@@ -883,6 +937,41 @@ impl CoreManager {
         let report = adapters::validate(core, &binary, &path).await?;
         Ok(report)
     }
+
+    /// Compiles and validates a candidate model in an isolated temporary file
+    /// without mutating `last_validation`, `last_compiled`, or active configs.
+    pub async fn validate_ephemeral(
+        &self,
+        model: &AppModel,
+        settings: &Settings,
+        core: CoreKind,
+    ) -> Result<(CompiledConfig, ValidationReport)> {
+        let binary = self.resolve_binary(core, settings)?;
+        let mut ctx = adapters::CompileContext::new(
+            settings,
+            self.paths.data_dir.clone(),
+            self.paths.runtime_dir.clone(),
+        );
+        ctx.mesh = self.mesh.lock().clone();
+        ctx.mesh_exit = self.mesh_exit.lock().clone();
+        let bridge = self.exit_bridge.lock().clone();
+        let compiled = if let Some(bridge) = bridge {
+            adapters::compile_exit_gateway(model, settings, &ctx, bridge.port, &bridge.password.0)?
+        } else {
+            adapters::adapter_for(core).compile(model, settings, &ctx)?
+        };
+        let temp_path = self.paths.runtime_dir.join(format!(
+            "mcp-check-{}-{}.json",
+            core.as_str(),
+            uuid::Uuid::new_v4()
+        ));
+        let pretty = compiled.to_pretty_string()?;
+        atomic_write_private(&temp_path, pretty.as_bytes())?;
+        let result = adapters::validate(core, &binary, &temp_path).await;
+        let _ = std::fs::remove_file(&temp_path);
+        let report = result?;
+        Ok((compiled, report))
+    }
 }
 
 fn startup_ready(phase: ProcessPhase, ready: bool, expired: bool) -> Result<bool> {
@@ -898,17 +987,42 @@ fn startup_ready(phase: ProcessPhase, ready: bool, expired: bool) -> Result<bool
     Ok(false)
 }
 
+async fn replace_with_rollback_detailed(
+    replace: impl std::future::Future<Output = Result<()>>,
+    restore: impl std::future::Future<Output = Result<()>>,
+) -> (bool, bool, bool, Option<String>) {
+    match replace.await {
+        Ok(()) => (true, false, false, None),
+        Err(error) => match restore.await {
+            Ok(()) => (
+                false,
+                true,
+                false,
+                Some(format!("{error}；已恢复原代理配置")),
+            ),
+            Err(_) => (
+                false,
+                false,
+                true,
+                Some("新配置启动失败，原代理恢复失败；请检查内核日志并重新启动".into()),
+            ),
+        },
+    }
+}
+
 async fn replace_with_rollback(
     replace: impl std::future::Future<Output = Result<()>>,
     restore: impl std::future::Future<Output = Result<()>>,
 ) -> Result<()> {
-    if let Err(error) = replace.await {
-        restore.await.map_err(|_| {
-            Error::other("新配置启动失败，原代理恢复失败；请检查内核日志并重新启动")
-        })?;
-        return Err(Error::other(format!("{error}；已恢复原代理配置")));
+    let (ok, _rolled_back, _rollback_failed, message) =
+        replace_with_rollback_detailed(replace, restore).await;
+    if ok {
+        Ok(())
+    } else {
+        Err(Error::other(
+            message.unwrap_or_else(|| "新配置启动失败".into()),
+        ))
     }
-    Ok(())
 }
 
 fn validation_failure(report: &ValidationReport) -> String {

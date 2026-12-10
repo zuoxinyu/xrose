@@ -45,6 +45,8 @@ impl DnsServerType {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DnsServer {
+    #[serde(default)]
+    pub id: String,
     pub tag: String,
     #[serde(default)]
     pub server_type: DnsServerType,
@@ -69,6 +71,7 @@ pub struct DnsServer {
 impl DnsServer {
     pub fn udp(tag: &str, address: &str) -> Self {
         Self {
+            id: new_id("dns"),
             tag: tag.into(),
             server_type: DnsServerType::Udp,
             address: address.into(),
@@ -78,6 +81,18 @@ impl DnsServer {
             expect_ips: Vec::new(),
             client_subnet: None,
             preset_managed: Some(false),
+        }
+    }
+    pub fn with_id(mut self, id: impl Into<String>) -> Self {
+        self.id = id.into();
+        self
+    }
+    pub fn ensure_id(&mut self) -> bool {
+        if self.id.trim().is_empty() {
+            self.id = new_id("dns");
+            true
+        } else {
+            false
         }
     }
     pub fn https(tag: &str, address: &str) -> Self {
@@ -167,22 +182,60 @@ impl Default for DnsConfig {
     }
 }
 
+impl DnsConfig {
+    /// Ensures every DNS server has a non-empty, unique stable identifier.
+    pub fn ensure_server_ids(&mut self) -> bool {
+        let mut changed = false;
+        let mut seen = std::collections::HashSet::new();
+        for server in &mut self.servers {
+            if server.id.trim().is_empty() || !seen.insert(server.id.clone()) {
+                let candidate = match server.tag.as_str() {
+                    "fakeip" if server.is_fakeip() => "dns-preset-fakeip".to_string(),
+                    "cn" if server.is_preset_managed() => "dns-preset-cn".to_string(),
+                    "remote" if server.is_preset_managed() => "dns-preset-remote".to_string(),
+                    "local" if server.is_preset_managed() => "dns-preset-local".to_string(),
+                    "backup" if server.is_preset_managed() => "dns-preset-backup".to_string(),
+                    _ => new_id("dns"),
+                };
+                server.id = if seen.insert(candidate.clone()) {
+                    candidate
+                } else {
+                    let fresh = new_id("dns");
+                    seen.insert(fresh.clone());
+                    fresh
+                };
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub fn server_by_id(&self, id: &str) -> Option<&DnsServer> {
+        self.servers.iter().find(|s| s.id == id)
+    }
+
+    pub fn server_by_id_mut(&mut self, id: &str) -> Option<&mut DnsServer> {
+        self.servers.iter_mut().find(|s| s.id == id)
+    }
+}
+
 pub fn default_servers() -> Vec<DnsServer> {
-    let mut cn = DnsServer::udp("cn", "223.5.5.5");
+    let mut cn = DnsServer::udp("cn", "223.5.5.5").with_id("dns-preset-cn");
     cn.domains = vec!["geosite:cn".into()];
     cn.detour = Some("direct".into());
     cn.preset_managed = Some(true);
 
-    let mut remote = DnsServer::https("remote", "1.1.1.1");
+    let mut remote = DnsServer::https("remote", "1.1.1.1").with_id("dns-preset-remote");
     remote.domains = vec!["geosite:geolocation-!cn".into()];
     remote.detour = Some("proxy".into());
     remote.preset_managed = Some(true);
 
-    let mut local = DnsServer::udp("local", "system");
+    let mut local = DnsServer::udp("local", "system").with_id("dns-preset-local");
     local.domains = Vec::new();
     local.preset_managed = Some(true);
 
     let fakeip = DnsServer {
+        id: "dns-preset-fakeip".into(),
         tag: "fakeip".into(),
         server_type: DnsServerType::FakeIp,
         address: "fakeip".into(),

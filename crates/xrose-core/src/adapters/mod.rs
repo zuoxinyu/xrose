@@ -40,6 +40,7 @@ pub(crate) fn default_rule_set(tag: &str) -> Option<RuleSet> {
         format!("https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-{code}.srs")
     };
     Some(RuleSet {
+        id: format!("ruleset-builtin-{tag}"),
         tag: tag.into(),
         url,
         format: RuleSetFormat::Binary,

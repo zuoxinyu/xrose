@@ -3,6 +3,8 @@
 
 use std::path::PathBuf;
 
+mod mcp;
+
 use xrose_core::AppService;
 use xrose_core::adapters::{self, CompileContext};
 use xrose_core::model::{CoreKind, Node, NodeDraft, Protocol, TransportKind, WorkMode};
@@ -40,6 +42,7 @@ fn main() {
         Some("helper") => helper_command(&args[1..]),
         Some("trace") => trace_link(&args[1..]),
         Some("mesh") => mesh_command(&args[1..]),
+        Some("mcp") => mcp::command(&args[1..]),
         Some("demo") => demo(),
         Some("version") | Some("--version") | Some("-V") => {
             println!("xrose-cli {}", env!("CARGO_PKG_VERSION"));
@@ -51,7 +54,7 @@ fn main() {
         }
     };
     if let Err(err) = result {
-        eprintln!("错误：{err}");
+        eprintln!("错误：{}", xrose_core::core::redact_mcp_tokens(&err));
         std::process::exit(1);
     }
 }
@@ -105,8 +108,10 @@ fn usage() {
   xrose-cli mesh use-exit <ID> <PEER-ID> [--seconds N] [--home DIR]
   xrose-cli mesh probe <ID> <IP> [--home DIR]
   xrose-cli mesh disconnect|logout|delete <ID> [--home DIR]
+  xrose-cli mcp status [--home DIR]                      查看 MCP 服务与实例状态（JSON）
+  xrose-cli mcp serve [--home DIR] [--grant-file FILE]   以 stdio 桥接运行 MCP 服务
 
-环境变量 XROSE_HOME 可指定配置/数据目录。"#
+环境变量 XROSE_HOME 可指定配置/数据目录，XROSE_MCP_GRANT 可传入 MCP 授权令牌。"#
     );
 }
 
@@ -250,6 +255,7 @@ fn mesh_command(args: &[String]) -> Result<(), String> {
                     }
                     let profile: MeshProfile = serde_json::from_slice(&bytes)
                         .map_err(|_| "组网 JSON 配置无效；请检查字段格式")?;
+                    let _write_lock = acquire_cli_write_lock_for_paths(&paths)?;
                     let service = xrose_core::service::AppService::with_paths(paths.clone())
                         .map_err(|e| e.to_string())?;
                     println!(
@@ -265,6 +271,7 @@ fn mesh_command(args: &[String]) -> Result<(), String> {
                         .map_err(|e| e.to_string())?
                 ),
                 _ => {
+                    let _write_lock = acquire_cli_write_lock_for_paths(&paths)?;
                     xrose_core::service::AppService::with_paths(paths.clone())
                         .map_err(|e| e.to_string())?
                         .delete_mesh_profile(positional.get(1).ok_or("请指定组网配置 ID")?)
@@ -283,6 +290,7 @@ fn mesh_command(args: &[String]) -> Result<(), String> {
             mesh_use_exit(paths, profile, peer, seconds)?;
         }
         "connect" => {
+            let _write_lock = acquire_cli_write_lock_for_paths(&paths)?;
             let svc = AppService::with_paths(paths).map_err(|e| e.to_string())?;
             let ids = positional
                 .iter()
@@ -358,6 +366,7 @@ fn mesh_use_exit(
     }) {
         return Err("此组网已由另一个 Xrose 会话管理，请先断开该会话后重试".into());
     }
+    let _write_lock = acquire_cli_write_lock_for_paths(&paths)?;
     let service = AppService::with_paths(paths).map_err(|e| e.to_string())?;
     let result = (|| {
         if !service.snapshot().mesh.networks.iter().any(|network| {
@@ -544,6 +553,28 @@ fn parse_args(
     (core, out, home, positional)
 }
 
+fn acquire_cli_write_lock_for_paths(
+    paths: &AppPaths,
+) -> Result<xrose_core::mcp::owner::DirectoryWriteLock, String> {
+    if xrose_core::mcp::owner::count_live_instances(paths) > 0 {
+        return Err(
+            "数据目录正由运行中的 Xrose 实例占用，请通过桌面端或 MCP 执行写操作，或退出 Xrose 后重试"
+                .into(),
+        );
+    }
+    xrose_core::mcp::owner::DirectoryWriteLock::acquire(paths).map_err(|e| e.to_string())
+}
+
+fn acquire_cli_write_lock(
+    home: Option<&PathBuf>,
+) -> Result<xrose_core::mcp::owner::DirectoryWriteLock, String> {
+    let paths = match home {
+        Some(home) => AppPaths::from_root(home),
+        None => AppPaths::discover(),
+    };
+    acquire_cli_write_lock_for_paths(&paths)
+}
+
 fn service(home: Option<PathBuf>) -> Result<AppService, String> {
     let paths = match home {
         Some(home) => AppPaths::from_root(&home),
@@ -576,6 +607,11 @@ fn mode(args: &[String]) -> Result<(), String> {
             _ => return Err("用法：xrose-cli mode [direct|proxy|mesh] [--home DIR]".into()),
         }
     }
+    let _write_lock = if requested.is_some() {
+        Some(acquire_cli_write_lock(home.as_ref())?)
+    } else {
+        None
+    };
     let service = service(home)?;
     let before = service.snapshot();
     let mesh_target = before.model.mesh_mode.target.clone();
@@ -760,6 +796,11 @@ fn route_files(args: &[String]) -> Result<(), String> {
                 transfer::read_file(std::path::Path::new(file))
             }
             .map_err(|e| e.to_string())?;
+            let _write_lock = if *cmd == "import" {
+                Some(acquire_cli_write_lock(home.as_ref())?)
+            } else {
+                None
+            };
             let service = service(home)?;
             if *cmd == "convert" {
                 let (bundle, summary) =
@@ -892,6 +933,11 @@ fn config_command(args: &[String]) -> Result<(), String> {
                         .map(str::to_string),
                 )
             };
+            let _write_lock = if *cmd == "import" {
+                Some(acquire_cli_write_lock(home.as_ref())?)
+            } else {
+                None
+            };
             let service = service(home)?;
             let (id, mut summary) = service
                 .preview_config_import(&text, source_name)
@@ -932,6 +978,7 @@ fn config_command(args: &[String]) -> Result<(), String> {
 fn import(args: &[String]) -> Result<(), String> {
     let (_, _, home, positional) = parse_args(args);
     let content = read_input(&positional)?;
+    let _write_lock = acquire_cli_write_lock(home.as_ref())?;
     let service = service(home)?;
     let added = service.import_content(&content);
     println!("已导入 {added} 个节点");
@@ -1086,6 +1133,7 @@ fn add_node(args: &[String]) -> Result<(), String> {
     draft.insecure = has_flag(args, "--insecure");
     draft.udp = !has_flag(args, "--no-udp");
 
+    let _write_lock = acquire_cli_write_lock(home.as_ref())?;
     let service = service(home)?;
     if let Some(core) = core {
         service.set_core(core);
@@ -1223,6 +1271,7 @@ fn demo() -> Result<(), String> {
 
 fn seed_demo(args: &[String]) -> Result<(), String> {
     let (_, _, home, _) = parse_args(args);
+    let _write_lock = acquire_cli_write_lock(home.as_ref())?;
     let service = service(home)?;
     let content = r#"
 vless://11111111-2222-3333-4444-555555555555@hk.example.com:443?encryption=none&security=tls&sni=hk.example.com&type=ws&path=%2Fws#香港 01
@@ -1377,6 +1426,7 @@ fn core_command(args: &[String]) -> Result<(), String> {
     match sub {
         Some("install") => {
             let (core, _, home, _) = parse_args(&args[1..]);
+            let _write_lock = acquire_cli_write_lock(home.as_ref())?;
             let service = service(home)?;
             let core = core.unwrap_or(service.settings().core);
             let path = args
@@ -1409,6 +1459,7 @@ fn core_command(args: &[String]) -> Result<(), String> {
                 .and_then(|i| args.get(i + 1))
                 .cloned()
                 .ok_or_else(|| "缺少 --version".to_string())?;
+            let _write_lock = acquire_cli_write_lock(home.as_ref())?;
             let service = service(home)?;
             service
                 .set_active_version(core, &version)

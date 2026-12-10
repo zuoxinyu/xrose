@@ -228,6 +228,7 @@ impl AppService {
             }
         }
         let (work_mode, outbound_label, applied_entries, rules_saved) = {
+            let _write_lock = crate::mcp::owner::DirectoryWriteLock::acquire(&self.inner.paths)?;
             let mut model = self.inner.model.write();
             let outbound_label = match action.kind {
                 RouteActionKind::Proxy => {
@@ -266,6 +267,11 @@ impl AppService {
             next.routing.upsert_diagnostic_rules(inserted_rules);
             next.updated_at = now_unix();
             let profile = self.inner.store.save_active_profile(&next)?;
+            {
+                let mut rev = self.inner.revisions.write();
+                rev.profile_id = Some(profile.clone());
+                rev.bump(&[ConfigSubdomain::Routing]);
+            }
             *self.inner.active_profile.write() = Some(profile);
             let mode = next.work_mode;
             *model = next;

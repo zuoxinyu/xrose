@@ -271,6 +271,7 @@ fn parse_singbox_route(
                 .unwrap_or(24);
             defined_rule_sets.insert(tag.to_string());
             rule_sets.push(RuleSet {
+                id: crate::util::new_id("ruleset"),
                 tag: tag.to_string(),
                 url: url.to_string(),
                 format,
@@ -541,6 +542,7 @@ fn parse_singbox_dns(
                 match kind {
                     "local" => {
                         config.servers.push(DnsServer {
+                            id: crate::util::new_id("dns"),
                             tag,
                             server_type: DnsServerType::Udp,
                             address: "system".into(),
@@ -593,6 +595,7 @@ fn parse_singbox_dns(
                             item.get("path").and_then(Value::as_str),
                         );
                         config.servers.push(DnsServer {
+                            id: crate::util::new_id("dns"),
                             tag,
                             server_type,
                             address,
@@ -619,6 +622,7 @@ fn parse_singbox_dns(
                     }
                     Some((server_type, address, parsed_detour)) => {
                         config.servers.push(DnsServer {
+                            id: crate::util::new_id("dns"),
                             tag,
                             server_type,
                             address,

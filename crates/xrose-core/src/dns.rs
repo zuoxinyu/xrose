@@ -57,15 +57,15 @@ fn preset_spec(preset: DnsPreset) -> (bool, Vec<DnsServer>, Option<String>) {
             Some("remote".into()),
         ),
         DnsPreset::Encrypted => {
-            let mut remote = DnsServer::https("remote", "1.1.1.1");
+            let mut remote = DnsServer::https("remote", "1.1.1.1").with_id("dns-preset-remote");
             remote.detour = Some("proxy".into());
             remote.preset_managed = Some(true);
-            let mut backup = DnsServer::https("backup", "dns.google");
+            let mut backup = DnsServer::https("backup", "dns.google").with_id("dns-preset-backup");
             backup.preset_managed = Some(true);
             (false, vec![remote, backup], Some("remote".into()))
         }
         DnsPreset::System => {
-            let mut local = DnsServer::udp("local", "system");
+            let mut local = DnsServer::udp("local", "system").with_id("dns-preset-local");
             local.preset_managed = Some(true);
             (false, vec![local], Some("local".into()))
         }

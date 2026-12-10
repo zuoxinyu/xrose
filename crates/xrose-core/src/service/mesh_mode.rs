@@ -1,5 +1,5 @@
 //! Host mesh mode selection and isolated runtime policy.
-use super::{AppService, ToastLevel};
+use super::{AppService, ConfigSubdomain, ToastLevel};
 use crate::{
     Error, Result,
     adapters::{CompileContext, MeshExitRuntime},
@@ -235,6 +235,13 @@ impl AppService {
             self.inner
                 .mesh_takeover_requested
                 .store(true, std::sync::atomic::Ordering::Release);
+            self.bump_revisions(&[
+                ConfigSubdomain::WorkMode,
+                ConfigSubdomain::Nodes,
+                ConfigSubdomain::Groups,
+                ConfigSubdomain::NodeSelection,
+            ]);
+            self.bump_mesh_revision();
             self.finish_config_apply(&committed, &applied_settings);
             if edited_during_switch {
                 self.mark_dirty();

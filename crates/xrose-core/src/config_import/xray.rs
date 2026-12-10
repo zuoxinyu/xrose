@@ -802,6 +802,7 @@ fn parse_xray_dns(
                 final_candidate = Some(tag.clone());
             }
             config.servers.push(DnsServer {
+                id: crate::util::new_id("dns"),
                 tag,
                 server_type,
                 address,

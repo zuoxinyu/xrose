@@ -736,6 +736,7 @@ impl AppView {
                                                             .filter(|s| !s.is_empty())
                                                             .collect();
                                                         let server = DnsServer {
+                                                            id: xrose_core::util::new_id("dns"),
                                                             tag,
                                                             server_type,
                                                             address,

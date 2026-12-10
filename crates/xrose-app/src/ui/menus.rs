@@ -130,6 +130,7 @@ pub(super) enum Command {
     AddPeerForward(String, String),
     DeleteMesh(String),
     DeleteVersion(xrose_core::model::CoreKind, String),
+    DeleteMcpGrant(String),
 }
 
 pub(super) fn builder(
@@ -1623,6 +1624,7 @@ impl AppView {
             }
             Command::DeleteDns(id) => self.snapshot.model.dns.servers.iter().any(|s| &s.tag == id),
             Command::DeleteHost(id) => self.snapshot.model.dns.hosts.contains_key(id),
+            Command::DeleteMcpGrant(id) => self.snapshot.mcp_grants.iter().any(|g| g.id == *id),
             Command::EditSubscription(id) | Command::DeleteSubscription(id) => {
                 self.snapshot.subscriptions.iter().any(|s| &s.id == id)
                     && !busy(&format!("sub:{id}"))
@@ -1742,6 +1744,13 @@ impl AppView {
             Command::ClearTrafficStatistics => Some((self.tr("清空统计", "Clear statistics"), self.tr("删除全部历史流量统计和本次累计，此操作无法撤销。统计开关保持当前状态。", "Delete all traffic history and session totals. This cannot be undone. The collection setting is retained."))),
             Command::ClearRecording => Some((self.tr("清空录制", "Clear recording"), self.tr("删除本次会话的连接与测试记录，此操作无法撤销。", "Delete this session's connection and test records. This cannot be undone."))),
             Command::ClearLogs => Some((self.tr("清空日志", "Clear logs"), self.tr("清空日志记录，此操作无法撤销。", "Clear the log records. This cannot be undone."))),
+            Command::DeleteMcpGrant(_) => Some((
+                self.tr("删除授权", "Delete grant"),
+                self.tr(
+                    "删除后该授权的凭据立即失效，且无法恢复。",
+                    "This grant's credentials will stop working immediately and cannot be recovered.",
+                ),
+            )),
             _ => None,
         };
         if !confirmed {
@@ -2161,6 +2170,19 @@ impl AppView {
                 self.log_list.clear();
             }
             Command::ShareLogs(action, privacy) => self.share_logs(action, privacy, cx),
+            Command::DeleteMcpGrant(id) => {
+                if self
+                    .mcp_issued_grant
+                    .as_ref()
+                    .is_some_and(|issued| issued.record.id == id)
+                {
+                    self.mcp_issued_grant = None;
+                    self.mcp_copy_notice = None;
+                }
+                if let Err(err) = self.service.delete_mcp_grant(&id) {
+                    self.service.toast(ToastLevel::Error, err.to_string());
+                }
+            }
         }
         self.sync(cx);
     }

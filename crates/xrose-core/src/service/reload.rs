@@ -10,6 +10,8 @@ const EDIT_DELAY: Duration = Duration::from_millis(500);
 pub(super) struct ReloadState {
     pub(super) dirty: bool,
     pub(super) due: Option<Instant>,
+    pub(super) target_seq: u64,
+    pub(super) applied_seq: u64,
 }
 
 impl ReloadState {
@@ -86,21 +88,31 @@ impl AppService {
 
     /// Claim the operation and consume the queued edit together. A concurrent
     /// edit starts a new debounce period even while the operation is in flight.
-    pub(super) fn claim_config_apply(&self, automatic: bool) -> bool {
+    pub(super) fn claim_config_apply(&self, automatic: bool) -> Option<u64> {
         let settings = self.inner.settings.read();
         let mut busy = self.inner.busy.write();
         if busy.contains("core") {
-            return false;
+            return None;
         }
         let mut reload = self.inner.reload.lock();
         if automatic
             && (!settings.hot_reload || !self.is_running() || !reload.ready(Instant::now()))
         {
-            return false;
+            return None;
         }
         busy.insert("core".into());
         reload.due = None;
-        true
+        let seq = self.inner.apply_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        reload.target_seq = seq;
+        Some(seq)
+    }
+
+    pub(super) fn publish_apply_receipt(&self, receipt: ApplyReceipt) {
+        {
+            let mut reload = self.inner.reload.lock();
+            reload.applied_seq = reload.applied_seq.max(receipt.seq);
+        }
+        let _ = self.inner.reload_done_tx.send(receipt);
     }
 }
 

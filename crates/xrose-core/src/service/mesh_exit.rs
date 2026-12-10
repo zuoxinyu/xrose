@@ -1,5 +1,5 @@
 //! Selecting an advertised mesh exit from a manual proxy group.
-use super::{AppService, ToastLevel};
+use super::{AppService, ConfigSubdomain, ToastLevel};
 use crate::{
     Error, Result,
     mesh::MeshSecret,
@@ -98,6 +98,12 @@ impl AppService {
         }
         self.inner.latency.write().remove(&node_id);
         self.inner.downloads.write().remove(&node_id);
+        self.bump_revisions(&[
+            ConfigSubdomain::Nodes,
+            ConfigSubdomain::Groups,
+            ConfigSubdomain::NodeSelection,
+        ]);
+        self.bump_mesh_revision();
         self.refresh_doctor();
         self.mark_dirty();
         Ok(())

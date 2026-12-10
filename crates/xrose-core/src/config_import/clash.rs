@@ -242,6 +242,7 @@ pub(crate) fn parse(root: &Value) -> Result<ParsedConfig> {
                     .unwrap_or(24);
                 known_rule_set_tags.insert(tag.to_string());
                 rule_sets.push(RuleSet {
+                    id: crate::util::new_id("ruleset"),
                     tag: tag.to_string(),
                     url,
                     format,
@@ -565,6 +566,7 @@ fn parse_clash_dns(
 
                 let tag = unique_dns_tag(prefix, &mut used_tags);
                 config.servers.push(DnsServer {
+                    id: crate::util::new_id("dns"),
                     tag,
                     server_type,
                     address,

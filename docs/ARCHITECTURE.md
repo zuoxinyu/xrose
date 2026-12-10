@@ -17,7 +17,7 @@
 
 协议字段名（如 `outbounds`、`protocol`、`route`）仅允许出现在 `adapters::xray` 与 `adapters::singbox` 中。UI 层只能通过 `AppService` 同步发起操作，并从 `UiSnapshot` 读取状态，不在 `render` / `tick` 路径中执行磁盘或网络访问。
 
-面向本机 MCP Agent 与后续客户端内置 AI 辅助的接口统一复用桌面所有者持有的 `AppService`、脱敏视图与计划提交管线。组件读取、配置审查、变更提交与运行结果的契约见 [MCP 服务设计提案](MCP.md)。
+面向本机 MCP Agent 与后续客户端内置 AI 辅助的接口统一复用桌面所有者持有的 `AppService`、脱敏视图与计划提交管线（核心位于 `crates/xrose-core/src/mcp/`，stdio 桥接位于 `crates/xrose-cli/src/mcp.rs`，授权管理界面位于 `SettingsTab::Mcp`）。组件读取、配置审查、变更提交与运行结果的契约见 [MCP 服务文档](MCP.md)。
 
 ## 2. 本机直连模式
 

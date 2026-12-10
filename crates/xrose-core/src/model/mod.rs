@@ -594,6 +594,13 @@ impl AppModel {
     pub fn new_rule_id() -> String {
         new_id("rule")
     }
+
+    /// Backfills deterministic/unique stable IDs on loaded or imported components.
+    pub fn ensure_stable_ids(&mut self) -> bool {
+        let a = self.dns.ensure_server_ids();
+        let b = self.routing.ensure_rule_set_ids();
+        a || b
+    }
 }
 
 /// Matches legacy rules (saved before `preset_managed`) against built-in presets.

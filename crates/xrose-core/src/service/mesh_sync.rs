@@ -322,6 +322,7 @@ impl AppService {
             .filter(|n| !matches!(n.phase, MeshPhase::Disconnected | MeshPhase::Failed))
             .map(|n| n.profile_id)
             .collect();
+        let _write_lock = crate::mcp::owner::DirectoryWriteLock::acquire(&self.inner.paths)?;
         let mut model = self.inner.model.write();
         let mut subs = self.inner.subs.write();
         let mut mesh = self.inner.mesh.profiles.write();
@@ -344,6 +345,8 @@ impl AppService {
         if changed {
             m.updated_at = crate::util::now_unix();
         }
+        let subs_changed = s != *subs;
+        let mesh_changed = n != *mesh;
         self.inner.store.commit_mesh_sync(
             &plan.active,
             changed.then_some(&m),
@@ -355,7 +358,16 @@ impl AppService {
         *mesh = n;
         drop(mesh);
         drop(subs);
+        if changed {
+            self.inner.revisions.write().bump_all_profile();
+        }
         drop(model);
+        if subs_changed {
+            self.bump_subscriptions_revision();
+        }
+        if mesh_changed {
+            self.bump_mesh_revision();
+        }
         self.inner
             .mesh_sync
             .pending

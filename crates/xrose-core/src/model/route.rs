@@ -254,6 +254,8 @@ impl RuleSetFormat {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RuleSet {
+    #[serde(default)]
+    pub id: String,
     pub tag: String,
     pub url: String,
     #[serde(default)]
@@ -262,6 +264,17 @@ pub struct RuleSet {
     pub download_detour: bool,
     #[serde(default)]
     pub update_interval_hours: u64,
+}
+
+impl RuleSet {
+    pub fn ensure_id(&mut self) -> bool {
+        if self.id.trim().is_empty() {
+            self.id = new_id("ruleset");
+            true
+        } else {
+            false
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -468,6 +481,41 @@ impl RoutingConfig {
         }
         self.rule_groups.insert(0, group);
     }
+
+    /// Ensures every rule set has a non-empty, unique stable identifier.
+    pub fn ensure_rule_set_ids(&mut self) -> bool {
+        let mut changed = false;
+        let mut seen = std::collections::HashSet::new();
+        for set in &mut self.rule_sets {
+            if set.id.trim().is_empty() || !seen.insert(set.id.clone()) {
+                let candidate = if matches!(
+                    set.tag.as_str(),
+                    "geosite-cn" | "geoip-cn" | "geosite-geolocation-!cn"
+                ) {
+                    format!("ruleset-builtin-{}", set.tag)
+                } else {
+                    new_id("ruleset")
+                };
+                set.id = if seen.insert(candidate.clone()) {
+                    candidate
+                } else {
+                    let fresh = new_id("ruleset");
+                    seen.insert(fresh.clone());
+                    fresh
+                };
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub fn rule_set_by_id(&self, id: &str) -> Option<&RuleSet> {
+        self.rule_sets.iter().find(|set| set.id == id)
+    }
+
+    pub fn rule_set_by_id_mut(&mut self, id: &str) -> Option<&mut RuleSet> {
+        self.rule_sets.iter_mut().find(|set| set.id == id)
+    }
 }
 
 /// Insertion side, shared by drag targets and keyboard reorder commands.
@@ -512,6 +560,7 @@ fn move_relative<T>(
 pub fn default_rule_sets() -> Vec<RuleSet> {
     vec![
         RuleSet {
+            id: "ruleset-builtin-geosite-cn".into(),
             tag: "geosite-cn".into(),
             url: "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs".into(),
             format: RuleSetFormat::Binary,
@@ -519,6 +568,7 @@ pub fn default_rule_sets() -> Vec<RuleSet> {
             update_interval_hours: 168,
         },
         RuleSet {
+            id: "ruleset-builtin-geoip-cn".into(),
             tag: "geoip-cn".into(),
             url: "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-cn.srs".into(),
             format: RuleSetFormat::Binary,
@@ -526,6 +576,7 @@ pub fn default_rule_sets() -> Vec<RuleSet> {
             update_interval_hours: 168,
         },
         RuleSet {
+            id: "ruleset-builtin-geosite-geolocation-!cn".into(),
             tag: "geosite-geolocation-!cn".into(),
             url: "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-geolocation-!cn.srs".into(),
             format: RuleSetFormat::Binary,

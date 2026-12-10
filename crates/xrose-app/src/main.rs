@@ -48,6 +48,39 @@ fn main() {
     if !prepare_only && single_instance_hint && wake_running_instance(&paths, false) {
         return;
     }
+
+    // Acquire instance locks before preparing bundled assets or opening the
+    // database so concurrent GUI launches cannot race on setup or MCP ownership.
+    let mut _instance = if !prepare_only && single_instance_hint {
+        let path = paths.lock_file();
+        match SingleInstance::acquire(&path) {
+            Ok(Some(guard)) => Some(guard),
+            Ok(None) => {
+                if !wake_running_instance(&paths, true) {
+                    eprintln!("Xrose 已在运行（锁文件：{}）", path.display());
+                }
+                return;
+            }
+            Err(err) => {
+                eprintln!("无法创建单实例锁：{err}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let _mcp_lease = if !prepare_only {
+        match xrose_core::mcp::owner::InstanceLease::acquire(&paths) {
+            Ok(lease) => Some(lease),
+            Err(err) => {
+                eprintln!("无法获取实例租约：{err}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     if let Err(error) = xrose_core::bundled::prepare(&paths) {
         report_startup_error(
             &paths,
@@ -64,35 +97,23 @@ fn main() {
     let service = match AppService::with_paths(paths) {
         Ok(service) => service,
         Err(err) => {
-            if single_instance_hint && wake_running_instance(&startup_paths, false) {
+            if _instance.is_none()
+                && single_instance_hint
+                && wake_running_instance(&startup_paths, false)
+            {
                 return;
             }
             report_startup_error(&startup_paths, StartupStage::StartApp, &err, true);
             std::process::exit(1);
         }
     };
-
-    // Single instance: the lock is held for the lifetime of the process.
-    let mut _instance = if service.settings().single_instance {
-        let path = service.paths().lock_file();
-        match SingleInstance::acquire(&path) {
-            Ok(Some(guard)) => Some(guard),
-            Ok(None) => {
-                if !wake_running_instance(service.paths(), true) {
-                    eprintln!("Xrose 已在运行（锁文件：{}）", path.display());
-                }
-                return;
-            }
-            Err(err) => {
-                eprintln!("无法创建单实例锁：{err}");
-                None
-            }
-        }
-    } else {
-        None
-    };
     if let Some(guard) = _instance.as_mut() {
         guard.on_wakeup(|| tray::queue_command(tray::TrayCommand::ShowWindow));
+    }
+    if service.settings().mcp_enabled
+        && let Err(err) = service.start_mcp_owner()
+    {
+        eprintln!("启动 MCP 服务失败：{err}");
     }
 
     #[cfg(target_os = "macos")]

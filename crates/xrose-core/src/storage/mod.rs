@@ -309,7 +309,8 @@ impl Store {
             return Ok(None);
         };
         let json = self.secrets.decrypt(&payload)?;
-        let model: AppModel = serde_json::from_str(&json)?;
+        let mut model: AppModel = serde_json::from_str(&json)?;
+        model.ensure_stable_ids();
         Ok(Some(StoredProfile {
             id: id.to_string(),
             name,
@@ -330,6 +331,20 @@ impl Store {
             crate::util::new_id("profile")
         } else {
             id.to_string()
+        };
+        let mut normalized;
+        let model = if model.dns.servers.iter().any(|s| s.id.trim().is_empty())
+            || model
+                .routing
+                .rule_sets
+                .iter()
+                .any(|r| r.id.trim().is_empty())
+        {
+            normalized = model.clone();
+            normalized.ensure_stable_ids();
+            &normalized
+        } else {
+            model
         };
         let json = serde_json::to_string(model)?;
         let encrypted = self.secrets.encrypt(&json);

@@ -476,6 +476,7 @@ mod tests {
     fn portable_bundle_keeps_order_flags_dependencies_and_remaps_group_ids() {
         let mut src = AppModel::default();
         let set = RuleSet {
+            id: crate::util::new_id("ruleset"),
             tag: "example-set".into(),
             url: "https://rules.example.org/sites.srs".into(),
             ..src.routing.rule_sets[0].clone()

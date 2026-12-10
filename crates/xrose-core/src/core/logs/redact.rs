@@ -264,6 +264,13 @@ static USERINFO: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?i)[a-z][a-z0-9+.-]*://([^/?#@\s"'<>]+)@"#).unwrap());
 static ENCRYPTED: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"enc:v1:[A-Za-z0-9+/=_-]+").unwrap());
+static MCP_TOKEN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"xrose_mcp_[A-Za-z0-9_-]{8,}").unwrap());
+
+/// Replace any bearer-style MCP grant token literal with `***`.
+pub fn redact_mcp_tokens(text: &str) -> String {
+    MCP_TOKEN.replace_all(text, "***").into_owned()
+}
 static IPV4: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?-u:\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b)").unwrap());
 static IPV6: LazyLock<Regex> = LazyLock::new(|| {
@@ -319,6 +326,7 @@ impl LogRedactor {
             }
         }
         masks.extend(ENCRYPTED.find_iter(line).map(|m| (m.range(), "***".into())));
+        masks.extend(MCP_TOKEN.find_iter(line).map(|m| (m.range(), "***".into())));
         for pattern in [&*IPV6, &*IPV4] {
             for m in pattern.find_iter(line) {
                 let addr = m.as_str().trim_end_matches('.');
@@ -440,5 +448,14 @@ mod tests {
             r.message("invalid enc:v1:YWJj+/12==, retry using token=example-token"),
             "invalid ***, retry using token=***"
         );
+    }
+
+    #[test]
+    fn redacts_mcp_bearer_tokens() {
+        let token = "xrose_mcp_AbCdEfGhIjKlMnOpQrStUvWx";
+        let raw = format!("Authorization: Bearer {token} failed");
+        let rules = RedactionRules::default().build().unwrap();
+        assert_eq!(rules.message(&raw), "Authorization: Bearer *** failed");
+        assert_eq!(redact_mcp_tokens(&raw), "Authorization: Bearer *** failed");
     }
 }

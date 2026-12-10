@@ -14,6 +14,7 @@ pub mod dns;
 pub mod error;
 pub mod failed_connections;
 pub mod flow;
+pub mod mcp;
 pub mod mesh;
 pub mod model;
 pub mod paths;

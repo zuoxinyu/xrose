@@ -234,6 +234,9 @@ pub struct Settings {
     /// Daily active probing bandwidth cap in MiB (`0` disables the cap).
     #[serde(default = "default_probe_budget_mb")]
     pub daily_probe_budget_mb: u32,
+    /// Enables the local MCP owner endpoint and `xrose-cli mcp serve` bridge (off by default).
+    #[serde(default)]
+    pub mcp_enabled: bool,
 }
 
 fn default_probe_budget_mb() -> u32 {
@@ -303,6 +306,7 @@ impl Default for Settings {
             privacy_mode: true,
             traffic_statistics_enabled: false,
             daily_probe_budget_mb: default_probe_budget_mb(),
+            mcp_enabled: false,
             active_versions: BTreeMap::new(),
             binary_paths: BTreeMap::new(),
         }

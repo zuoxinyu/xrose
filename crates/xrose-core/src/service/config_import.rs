@@ -87,6 +87,7 @@ impl AppService {
             return Err(Error::config("当前配置已切换，请重新预览后导入"));
         }
         let profile_id = active_profile.ok_or_else(|| Error::config("未找到当前配置档，请重试"))?;
+        let _write_lock = crate::mcp::owner::DirectoryWriteLock::acquire(&self.inner.paths)?;
 
         let mut model_guard = self.inner.model.write();
         let mut subs_guard = self.inner.subs.write();
@@ -125,7 +126,13 @@ impl AppService {
         *model_guard = next_model;
         *subs_guard = next_subs;
         drop(subs_guard);
+        if model_changed {
+            self.inner.revisions.write().bump_all_profile();
+        }
         drop(model_guard);
+        if subs_changed {
+            self.bump_subscriptions_revision();
+        }
 
         self.inner.config_import.lock().take_if(|p| p.id == id);
 

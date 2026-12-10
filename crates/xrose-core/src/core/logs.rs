@@ -1,4 +1,5 @@
 pub(crate) mod redact;
+pub use redact::redact_mcp_tokens;
 
 use std::collections::{BTreeSet, VecDeque};
 use std::fs::{File, OpenOptions};

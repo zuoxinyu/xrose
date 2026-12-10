@@ -514,6 +514,7 @@ impl AppService {
             .await
         {
             Ok(true) => {
+                self.bump_revisions(&[ConfigSubdomain::NodeSelection]);
                 self.inner.traffic.lock().reset();
                 self.inner.connections.write().clear();
                 *self.inner.proxies.write() = Default::default();

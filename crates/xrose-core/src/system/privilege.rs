@@ -1212,7 +1212,7 @@ fn current_user_sid() -> Result<String> {
 }
 
 #[cfg(windows)]
-fn helper_security_descriptor()
+pub(crate) fn helper_security_descriptor()
 -> Result<interprocess::os::windows::security_descriptor::SecurityDescriptor> {
     let sid = current_user_sid()?;
     // An elevated process's default pipe ACL/label rejects its own unelevated
@@ -1223,6 +1223,16 @@ fn helper_security_descriptor()
     .map_err(|_| Error::other("助手管道安全描述符无效"))?;
     interprocess::os::windows::security_descriptor::SecurityDescriptor::deserialize(&sddl)
         .map_err(|_| Error::other("无法设置助手管道用户访问权限"))
+}
+
+#[cfg(windows)]
+pub(crate) fn mcp_security_descriptor()
+-> Result<interprocess::os::windows::security_descriptor::SecurityDescriptor> {
+    let sid = current_user_sid()?;
+    let sddl = widestring::U16CString::from_str(format!("D:P(A;;GA;;;{sid})"))
+        .map_err(|_| Error::other("MCP 管道安全描述符无效"))?;
+    interprocess::os::windows::security_descriptor::SecurityDescriptor::deserialize(&sddl)
+        .map_err(|_| Error::other("无法设置 MCP 管道用户访问权限"))
 }
 
 #[cfg(unix)]

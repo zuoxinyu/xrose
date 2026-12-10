@@ -56,6 +56,7 @@ pub fn section_title(
     title: impl Into<SharedString>,
     subtitle: impl Into<SharedString>,
 ) -> impl IntoElement {
+    let subtitle = subtitle.into();
     div()
         .flex()
         .flex_col()
@@ -67,12 +68,9 @@ pub fn section_title(
                 .text_color(p.fg)
                 .child(title.into()),
         )
-        .child(
-            div()
-                .text_sm()
-                .text_color(p.muted_fg)
-                .child(subtitle.into()),
-        )
+        .when(!subtitle.is_empty(), |d| {
+            d.child(div().text_sm().text_color(p.muted_fg).child(subtitle))
+        })
 }
 
 pub fn pill(text: impl Into<SharedString>, fg: Hsla, bg: Hsla) -> impl IntoElement {
@@ -295,6 +293,55 @@ pub fn icon_button_toggled(button: Button, active: bool, cx: &App) -> Button {
         .custom(icon_button_style(&p, active, cx))
         .selected(active)
         .toggled(active)
+}
+
+/// Colors `(bg, fg, border)` for a multi-select toggle chip.
+pub fn toggle_chip_colors(p: &Palette, selected: bool) -> (Hsla, Hsla, Hsla) {
+    if selected {
+        (p.accent, p.primary, p.primary.opacity(0.55))
+    } else {
+        let border = if p.is_dark {
+            p.muted_fg.opacity(0.25)
+        } else {
+            p.control_border()
+        };
+        (p.row_bg(), p.muted_fg, border)
+    }
+}
+
+/// Selectable multi-choice filter/option chip using cyan accent tint and check icon when selected.
+pub fn toggle_chip(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    selected: bool,
+    p: &Palette,
+    cx: &App,
+) -> Button {
+    let (bg, fg, border) = toggle_chip_colors(p, selected);
+    let (hover, active_bg) = if selected {
+        (
+            p.primary.opacity(SEMANTIC_ALPHA + 0.06),
+            p.primary.opacity(SEMANTIC_ALPHA + 0.12),
+        )
+    } else {
+        (p.neutral_hover(), p.neutral_active())
+    };
+    let variant = ButtonCustomVariant::new(cx)
+        .color(bg)
+        .foreground(fg)
+        .hover(hover)
+        .active(active_bg)
+        .shadow(false);
+    Button::new(id)
+        .compact()
+        .h(px(ICON_BUTTON_SIZE))
+        .px_2()
+        .border_1()
+        .border_color(border)
+        .custom(variant)
+        .toggled(selected)
+        .when(selected, |btn| btn.icon(IconName::Check))
+        .label(label.into())
 }
 
 /// Inline outcomes remain visible in forms even when system notifications are enabled.
@@ -1091,5 +1138,25 @@ mod tests {
         assert_eq!(inner.min_size.width, Some(px(0.).into()));
         assert_eq!(inner.overflow.x, Some(Overflow::Hidden));
         assert_eq!(inner.text.white_space, Some(WhiteSpace::Normal));
+    }
+
+    #[test]
+    fn toggle_chip_colors_use_accent_when_selected_and_recessed_surface_when_idle() {
+        for is_dark in [false, true] {
+            let p = test_palette(is_dark);
+
+            let (sel_bg, sel_fg, sel_border) = toggle_chip_colors(&p, true);
+            assert_eq!(sel_bg, p.accent);
+            assert_eq!(sel_fg, p.primary);
+            assert_ne!(sel_border.a, 0.);
+
+            let (idle_bg, idle_fg, idle_border) = toggle_chip_colors(&p, false);
+            assert_eq!(idle_bg, p.row_bg());
+            assert_eq!(idle_fg, p.muted_fg);
+            assert_ne!(idle_bg, p.panel);
+            assert_ne!(idle_bg, sel_bg);
+            assert_ne!(idle_fg, sel_fg);
+            assert_ne!(idle_border.a, 0.);
+        }
     }
 }

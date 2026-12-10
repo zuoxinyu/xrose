@@ -8,5 +8,7 @@ license.workspace = true
 [dependencies]
 xrose-core = { path = "../xrose-core" }
 anyhow.workspace = true
+rmcp.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
