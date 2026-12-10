@@ -220,6 +220,7 @@ impl ManualNodeForm {
             wireguard_reserved: self.wireguard_reserved.read(cx).value().to_string(),
             openvpn: Default::default(),
             openconnect: Default::default(),
+            ..Default::default()
         };
         self.vpn.write(&mut draft, lang, cx)?;
         Ok(draft)
@@ -526,7 +527,10 @@ impl AppView {
         }
 
         let transport_fields = match transport {
-            TransportKind::WebSocket | TransportKind::Http2 | TransportKind::HttpUpgrade => Some(
+            TransportKind::WebSocket
+            | TransportKind::Http2
+            | TransportKind::HttpUpgrade
+            | TransportKind::Xhttp => Some(
                 div()
                     .flex()
                     .flex_col()

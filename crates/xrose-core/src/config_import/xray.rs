@@ -198,6 +198,44 @@ fn parse_xray_outbound(
         .get("protocol")
         .and_then(Value::as_str)
         .unwrap_or_default();
+    if proto_str.eq_ignore_ascii_case("hysteria") {
+        let settings = outbound.get("settings");
+        let stream = outbound.get("streamSettings");
+        let version = settings
+            .and_then(|s| s.get("version"))
+            .and_then(Value::as_u64)
+            .or_else(|| {
+                stream
+                    .and_then(|s| s.get("hysteriaSettings"))
+                    .and_then(|h| h.get("version"))
+                    .and_then(Value::as_u64)
+            })
+            .unwrap_or(2);
+        if version != 2 {
+            return Err(format!("出站“{tag}”仅支持 Hysteria v2 导入，已跳过"));
+        }
+        let host = settings
+            .and_then(|s| s.get("address"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("出站“{tag}”缺少服务器地址"))?;
+        let port = json_u16(settings.and_then(|s| s.get("port")))
+            .filter(|p| *p > 0)
+            .ok_or_else(|| format!("出站“{tag}”缺少有效端口"))?;
+        let mut node = Node::new(tag, Protocol::Hysteria2, host, port);
+        node.credentials.password = stream
+            .and_then(|s| s.get("hysteriaSettings"))
+            .and_then(|h| h.get("auth"))
+            .and_then(Value::as_str)
+            .or_else(|| settings.and_then(|s| s.get("auth")).and_then(Value::as_str))
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        node.tls.enabled = true;
+        if let Some(stream) = stream {
+            parse_xray_stream(stream, tag, &mut node, warnings);
+        }
+        return Ok(node);
+    }
     let Some(protocol) = Protocol::parse(proto_str) else {
         return Err(format!("出站“{tag}”的协议 {proto_str} 暂不支持，已跳过"));
     };
@@ -235,6 +273,14 @@ fn parse_xray_outbound(
                     node.credentials.method = user
                         .get("security")
                         .and_then(Value::as_str)
+                        .map(str::to_string);
+                }
+                if protocol == Protocol::Vless {
+                    node.credentials.vless_encryption = user
+                        .get("encryption")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
                         .map(str::to_string);
                 }
             }
@@ -370,6 +416,105 @@ fn parse_xray_wireguard(settings: Option<&Value>, tag: &str) -> std::result::Res
 }
 
 fn parse_xray_stream(stream: &Value, tag: &str, node: &mut Node, warnings: &mut Vec<String>) {
+    let mut mask_kcp_header: Option<String> = None;
+    let mut mask_kcp_domain: Option<String> = None;
+    let mut mask_kcp_seed: Option<String> = None;
+    if let Some(finalmask) = stream.get("finalmask") {
+        if let Some(udp_list) = finalmask.get("udp").and_then(Value::as_array) {
+            for mask in udp_list {
+                let kind = mask
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                let settings = mask.get("settings");
+                match kind.as_str() {
+                    "udphop" if node.protocol == Protocol::Hysteria2 => {
+                        if let Some(ports_raw) = settings
+                            .and_then(|s| s.get("ports").or_else(|| s.get("remotePorts")))
+                            .and_then(Value::as_str)
+                        {
+                            node.credentials.server_ports = ports_raw
+                                .split(',')
+                                .filter_map(crate::model::Credentials::normalize_port_hop)
+                                .collect();
+                        }
+                        node.credentials.hop_interval_secs = settings
+                            .and_then(|s| s.get("interval").or_else(|| s.get("intervalMin")))
+                            .and_then(Value::as_u64)
+                            .and_then(|v| u32::try_from(v).ok())
+                            .filter(|v| *v > 0);
+                    }
+                    "salamander" if node.protocol == Protocol::Hysteria2 => {
+                        node.credentials.obfs = Some("salamander".into());
+                        node.credentials.obfs_password = settings
+                            .and_then(|s| s.get("password"))
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                    }
+                    "mkcp-legacy" => {
+                        mask_kcp_header = mask_kcp_header.or_else(|| {
+                            settings
+                                .and_then(|s| s.get("header"))
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+                                .map(str::to_string)
+                        });
+                        mask_kcp_domain = mask_kcp_domain.or_else(|| {
+                            settings
+                                .and_then(|s| s.get("domain"))
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                        });
+                        mask_kcp_seed = mask_kcp_seed.or_else(|| {
+                            settings
+                                .and_then(|s| s.get("seed").or_else(|| s.get("value")))
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                        });
+                    }
+                    "mkcp-aes128gcm" => {
+                        mask_kcp_seed = mask_kcp_seed.or_else(|| {
+                            settings
+                                .and_then(|s| s.get("password"))
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                        });
+                    }
+                    other if other.starts_with("header-") => {
+                        let htype = other.trim_start_matches("header-").trim();
+                        if !htype.is_empty() && mask_kcp_header.is_none() {
+                            mask_kcp_header = Some(htype.to_string());
+                        }
+                        mask_kcp_domain = mask_kcp_domain.or_else(|| {
+                            settings
+                                .and_then(|s| s.get("domain"))
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if node.protocol == Protocol::Hysteria2
+            && let Some(qp) = finalmask.get("quicParams")
+        {
+            node.credentials.up_mbps = qp
+                .get("brutalUp")
+                .and_then(Value::as_str)
+                .and_then(crate::subscription::links::parse_bandwidth_mbps);
+            node.credentials.down_mbps = qp
+                .get("brutalDown")
+                .and_then(Value::as_str)
+                .and_then(crate::subscription::links::parse_bandwidth_mbps);
+        }
+    }
+
     let network = stream
         .get("network")
         .and_then(Value::as_str)
@@ -377,6 +522,7 @@ fn parse_xray_stream(stream: &Value, tag: &str, node: &mut Node, warnings: &mut 
         .to_ascii_lowercase();
     node.transport = match network.as_str() {
         "tcp" | "raw" => Transport::Tcp,
+        "hysteria" if node.protocol == Protocol::Hysteria2 => Transport::Tcp,
         "ws" => {
             let ws = stream.get("wsSettings");
             let path = ws
@@ -442,14 +588,96 @@ fn parse_xray_stream(stream: &Value, tag: &str, node: &mut Node, warnings: &mut 
                     .map(str::to_string),
             }
         }
+        "xhttp" | "splithttp" => {
+            let xhttp = stream
+                .get("xhttpSettings")
+                .or_else(|| stream.get("splithttpSettings"));
+            let path = xhttp
+                .and_then(|s| s.get("path"))
+                .and_then(Value::as_str)
+                .unwrap_or("/")
+                .to_string();
+            let host = xhttp
+                .and_then(|s| s.get("host"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let mode = xhttp
+                .and_then(|s| s.get("mode"))
+                .and_then(Value::as_str)
+                .and_then(crate::model::XhttpMode::parse)
+                .unwrap_or_default();
+            let mut headers = BTreeMap::new();
+            if let Some(map) = xhttp
+                .and_then(|s| s.get("headers"))
+                .and_then(Value::as_object)
+            {
+                for (k, v) in map {
+                    if let Some(v) = v.as_str() {
+                        headers.insert(k.clone(), v.to_string());
+                    }
+                }
+            }
+            let extra = xhttp
+                .and_then(|s| s.get("extra"))
+                .filter(|v| !v.is_null())
+                .cloned();
+            Transport::Xhttp {
+                path,
+                host,
+                mode,
+                headers,
+                extra,
+            }
+        }
         "quic" => Transport::Quic,
-        "kcp" => Transport::Kcp {
-            seed: stream
-                .get("kcpSettings")
+        "kcp" | "mkcp" => {
+            let kcp = stream.get("kcpSettings");
+            let header_type = kcp
+                .and_then(|s| s.get("header"))
+                .and_then(|h| h.get("type"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+                .map(str::to_string)
+                .or(mask_kcp_header);
+            let header_domain = kcp
+                .and_then(|s| s.get("header"))
+                .and_then(|h| h.get("domain"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or(mask_kcp_domain);
+            let seed = kcp
                 .and_then(|s| s.get("seed"))
                 .and_then(Value::as_str)
-                .map(str::to_string),
-        },
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or(mask_kcp_seed);
+            Transport::Kcp {
+                seed,
+                header_type,
+                header_domain,
+                mtu: kcp
+                    .and_then(|s| s.get("mtu"))
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok()),
+                tti: kcp
+                    .and_then(|s| s.get("tti"))
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok()),
+                uplink_capacity: kcp
+                    .and_then(|s| s.get("uplinkCapacity"))
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok()),
+                downlink_capacity: kcp
+                    .and_then(|s| s.get("downlinkCapacity"))
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok()),
+                congestion: kcp
+                    .and_then(|s| s.get("congestion"))
+                    .and_then(Value::as_bool),
+            }
+        }
         other => {
             warnings.push(format!(
                 "出站“{tag}”的传输方式 {other} 暂不支持，已降级为 TCP"
@@ -509,6 +737,18 @@ fn parse_xray_stream(stream: &Value, tag: &str, node: &mut Node, warnings: &mut 
                             .and_then(Value::as_str)
                             .unwrap_or_default()
                             .to_string(),
+                        spider_x: reality
+                            .get("spiderX")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty() && *s != "/")
+                            .map(str::to_string),
+                        mldsa65_verify: reality
+                            .get("mldsa65Verify")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string),
                     });
                 }
             }
@@ -629,7 +869,13 @@ fn parse_xray_routing(
                     (false, false) => None,
                 };
             }
-            matchers.process_names = json_string_list(item.get("process"));
+            for proc_entry in json_string_list(item.get("process")) {
+                if proc_entry.contains('/') || proc_entry.contains('\\') {
+                    matchers.process_paths.push(proc_entry);
+                } else {
+                    matchers.process_names.push(proc_entry);
+                }
+            }
             matchers.inbound_tags = inbounds;
             matchers.protocols = json_string_list(item.get("protocol"));
 
@@ -740,13 +986,28 @@ fn parse_xray_dns(
         }
     }
 
+    let global_client_ip = dns
+        .get("clientIp")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let mut used_tags: BTreeSet<String> = BTreeSet::new();
     let mut final_candidate: Option<String> = None;
 
     if let Some(servers) = dns.get("servers").and_then(Value::as_array) {
         for (index, item) in servers.iter().enumerate() {
-            let (raw_addr, port, domains, expect_ips, raw_tag) = match item {
-                Value::String(s) => (s.as_str(), None, Vec::new(), Vec::new(), None),
+            let (raw_addr, port, domains, expect_ips, client_subnet, strategy, raw_tag) = match item
+            {
+                Value::String(s) => (
+                    s.as_str(),
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    global_client_ip.clone(),
+                    None,
+                    None,
+                ),
                 Value::Object(obj) => {
                     let Some(addr) = obj.get("address").and_then(Value::as_str) else {
                         continue;
@@ -757,12 +1018,37 @@ fn parse_xray_dns(
                         .map(normalize_xray_dns_domain)
                         .collect();
                     let expect_ips = json_string_list(obj.get("expectIPs"));
+                    let client_subnet = obj
+                        .get("clientIp")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .or_else(|| global_client_ip.clone());
+                    let strategy = obj
+                        .get("queryStrategy")
+                        .and_then(Value::as_str)
+                        .and_then(|s| match s.trim() {
+                            "UseIPv4" => Some("prefer_ipv4".to_string()),
+                            "UseIPv6" => Some("prefer_ipv6".to_string()),
+                            "UseIP" => Some("UseIP".to_string()),
+                            "AsIs" => Some("AsIs".to_string()),
+                            _ => None,
+                        });
                     let raw_tag = obj
                         .get("tag")
                         .and_then(Value::as_str)
                         .filter(|s| !s.trim().is_empty())
                         .map(str::to_string);
-                    (addr, port, domains, expect_ips, raw_tag)
+                    (
+                        addr,
+                        port,
+                        domains,
+                        expect_ips,
+                        client_subnet,
+                        strategy,
+                        raw_tag,
+                    )
                 }
                 _ => continue,
             };
@@ -808,9 +1094,9 @@ fn parse_xray_dns(
                 address,
                 domains,
                 detour,
-                strategy: None,
+                strategy,
                 expect_ips,
-                client_subnet: None,
+                client_subnet,
                 preset_managed: Some(false),
             });
         }

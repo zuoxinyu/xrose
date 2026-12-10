@@ -107,6 +107,18 @@ fn add_dns_tags(tags: &mut BTreeSet<String>, server: &DnsServer) {
     let domains = split_dns_domains(&server.domains);
     tags.extend(domains.geosites.into_iter().map(|s| format!("geosite-{s}")));
     tags.extend(domains.rule_sets);
+    for entry in &server.expect_ips {
+        let trimmed = entry.trim();
+        if let Some(code) = trimmed
+            .strip_prefix("geoip:")
+            .or_else(|| trimmed.strip_prefix("GEOIP:"))
+        {
+            let code = code.trim().to_ascii_lowercase();
+            if !code.is_empty() && code != "private" {
+                tags.insert(format!("geoip-{code}"));
+            }
+        }
+    }
 }
 
 fn add_fake_ip_filter_tags(tags: &mut BTreeSet<String>, filters: &[String]) {

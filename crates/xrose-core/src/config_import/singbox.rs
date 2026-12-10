@@ -260,8 +260,10 @@ fn parse_singbox_route(
                 _ => RuleSetFormat::Binary,
             };
             let download_detour = set
-                .get("download_detour")
+                .get("http_client")
+                .and_then(|c| c.get("detour"))
                 .and_then(Value::as_str)
+                .or_else(|| set.get("download_detour").and_then(Value::as_str))
                 .map(|d| !direct_tags.contains(d))
                 .unwrap_or(true);
             let update_interval_hours = set
@@ -675,6 +677,14 @@ fn parse_singbox_dns(
             let Some(server) = config.servers.iter_mut().find(|s| s.tag == server_tag) else {
                 continue;
             };
+            if server.strategy.is_none()
+                && let Some(strat) = rule
+                    .get("strategy")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+            {
+                server.strategy = Some(strat.trim().to_string());
+            }
             let mut added = false;
             let mut missing_set = false;
             for d in json_string_list(rule.get("domain")) {

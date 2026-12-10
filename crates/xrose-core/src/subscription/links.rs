@@ -219,9 +219,26 @@ fn parse_vmess_json(value: Value) -> Option<Node> {
             path: path.unwrap_or_else(|| "/".into()),
             host: host.clone(),
         },
+        "xhttp" | "splithttp" => Transport::Xhttp {
+            path: path.unwrap_or_else(|| "/".into()),
+            host: host.clone(),
+            mode: get("mode")
+                .or_else(|| get("type"))
+                .and_then(|m| crate::model::XhttpMode::parse(&m))
+                .unwrap_or_default(),
+            headers: BTreeMap::new(),
+            extra: None,
+        },
         "quic" => Transport::Quic,
         "kcp" => Transport::Kcp {
-            seed: get("type").or(path),
+            seed: path,
+            header_type: get("type").filter(|t| !t.eq_ignore_ascii_case("none")),
+            header_domain: host.clone(),
+            mtu: None,
+            tti: None,
+            uplink_capacity: None,
+            downlink_capacity: None,
+            congestion: None,
         },
         "tcp" | "raw" | "" => Transport::Tcp,
         _ => return None,
@@ -269,6 +286,8 @@ fn parse_standard_url(scheme: &str, rest: &str) -> Option<Node> {
                 Some("2") => Some("xtls-rprx-vision".into()),
                 _ => None,
             });
+            node.credentials.vless_encryption =
+                get("encryption").filter(|v| !v.eq_ignore_ascii_case("none"));
         }
         "trojan" | "anytls" => {
             node.credentials.password = Some(credential);
@@ -317,6 +336,8 @@ fn parse_standard_url(scheme: &str, rest: &str) -> Option<Node> {
         get("pbk").map(|public_key| RealityOptions {
             public_key,
             short_id: get("sid").unwrap_or_default(),
+            spider_x: get("spx").or_else(|| get("spiderX")),
+            mldsa65_verify: get("pqv").or_else(|| get("mldsa65Verify")),
         })
     } else {
         None
@@ -354,12 +375,42 @@ fn parse_standard_url(scheme: &str, rest: &str) -> Option<Node> {
             path: path.unwrap_or_else(|| "/".into()),
             host,
         },
+        "xhttp" | "splithttp" => Transport::Xhttp {
+            path: path.unwrap_or_else(|| "/".into()),
+            host,
+            mode: get("mode")
+                .and_then(|m| crate::model::XhttpMode::parse(&m))
+                .unwrap_or_default(),
+            headers: BTreeMap::new(),
+            extra: get("extra").and_then(|raw| serde_json::from_str(&raw).ok()),
+        },
         "quic" => Transport::Quic,
-        "kcp" => Transport::Kcp { seed: get("seed") },
+        "kcp" | "mkcp" => Transport::Kcp {
+            seed: get("seed"),
+            header_type: get("headerType").filter(|t| !t.eq_ignore_ascii_case("none")),
+            header_domain: host,
+            mtu: None,
+            tti: None,
+            uplink_capacity: None,
+            downlink_capacity: None,
+            congestion: None,
+        },
         "raw" | "tcp" | "none" => Transport::Tcp,
         _ => return None,
     };
     Some(node)
+}
+
+pub(crate) fn parse_bandwidth_mbps(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim();
+    let digits: String = trimmed.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let value = digits.parse::<u32>().ok().filter(|v| *v > 0)?;
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("gbps") || lower.ends_with('g') {
+        Some(value.saturating_mul(1000))
+    } else {
+        Some(value)
+    }
 }
 
 fn parse_hysteria2(rest: &str) -> Option<Node> {
@@ -391,6 +442,25 @@ fn parse_hysteria2(rest: &str) -> Option<Node> {
         .cloned()
         .filter(|v| !v.is_empty() && v != "none");
     node.credentials.obfs_password = params.get("obfs-password").cloned();
+    if let Some(mport) = params.get("mport").or_else(|| params.get("ports")) {
+        node.credentials.server_ports = mport
+            .split(',')
+            .filter_map(crate::model::Credentials::normalize_port_hop)
+            .collect();
+    }
+    node.credentials.hop_interval_secs = params
+        .get("mportHopInt")
+        .or_else(|| params.get("hop-interval"))
+        .and_then(|v| v.trim().trim_end_matches('s').parse::<u32>().ok())
+        .filter(|v| *v > 0);
+    node.credentials.up_mbps = params
+        .get("upmbps")
+        .or_else(|| params.get("up"))
+        .and_then(|v| parse_bandwidth_mbps(v));
+    node.credentials.down_mbps = params
+        .get("downmbps")
+        .or_else(|| params.get("down"))
+        .and_then(|v| parse_bandwidth_mbps(v));
     node.tls = TlsOptions {
         enabled: true,
         server_name: params.get("sni").or_else(|| params.get("peer")).cloned(),

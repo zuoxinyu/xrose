@@ -284,13 +284,12 @@ pub(crate) fn parse_clash_proxy(value: &Value) -> std::result::Result<Node, Stri
         insecure: yaml_bool(value, "skip-cert-verify").unwrap_or(false),
         alpn: yaml_string_list(value, "alpn"),
         fingerprint: yaml_str(value, "client-fingerprint"),
-        reality: value.get("reality-opts").and_then(|_| {
-            yaml_str(value.get("reality-opts").unwrap(), "public-key").map(|public_key| {
-                RealityOptions {
-                    public_key,
-                    short_id: yaml_str(value.get("reality-opts").unwrap(), "short-id")
-                        .unwrap_or_default(),
-                }
+        reality: value.get("reality-opts").and_then(|ro| {
+            yaml_str(ro, "public-key").map(|public_key| RealityOptions {
+                public_key,
+                short_id: yaml_str(ro, "short-id").unwrap_or_default(),
+                spider_x: yaml_str(ro, "spider-x"),
+                mldsa65_verify: yaml_str(ro, "mldsa65-verify").or_else(|| yaml_str(ro, "pqv")),
             })
         }),
     };
@@ -304,6 +303,8 @@ pub(crate) fn parse_clash_proxy(value: &Value) -> std::result::Result<Node, Stri
         Protocol::Vless => {
             node.credentials.uuid = yaml_str(value, "uuid");
             node.credentials.flow = yaml_str(value, "flow");
+            node.credentials.vless_encryption =
+                yaml_str(value, "encryption").filter(|v| !v.eq_ignore_ascii_case("none"));
         }
         Protocol::Trojan | Protocol::Anytls => {
             node.credentials.password = yaml_str(value, "password")
@@ -312,12 +313,45 @@ pub(crate) fn parse_clash_proxy(value: &Value) -> std::result::Result<Node, Stri
             node.credentials.method = yaml_str(value, "cipher");
             node.credentials.password = yaml_str(value, "password");
             node.credentials.plugin = yaml_str(value, "plugin");
+            node.udp_over_tcp = yaml_bool(value, "udp-over-tcp").unwrap_or(false);
         }
         Protocol::Hysteria2 => {
             node.credentials.password =
                 yaml_str(value, "password").or_else(|| yaml_str(value, "auth"));
             node.credentials.obfs = yaml_str(value, "obfs");
             node.credentials.obfs_password = yaml_str(value, "obfs-password");
+            let ports_raw = if let Some(s) = yaml_str(value, "ports") {
+                s.split(',').map(str::to_string).collect::<Vec<_>>()
+            } else {
+                yaml_string_list(value, "ports")
+            };
+            node.credentials.server_ports = ports_raw
+                .iter()
+                .filter_map(|p| crate::model::Credentials::normalize_port_hop(p))
+                .collect();
+            node.credentials.hop_interval_secs = yaml_u16(value, "hop-interval")
+                .map(u32::from)
+                .or_else(|| {
+                    yaml_str(value, "hop-interval")
+                        .and_then(|s| s.trim().trim_end_matches('s').parse::<u32>().ok())
+                })
+                .filter(|v| *v > 0);
+            node.credentials.up_mbps = yaml_str(value, "up")
+                .or_else(|| {
+                    value
+                        .get("up")
+                        .and_then(Value::as_u64)
+                        .map(|n| n.to_string())
+                })
+                .and_then(|s| super::links::parse_bandwidth_mbps(&s));
+            node.credentials.down_mbps = yaml_str(value, "down")
+                .or_else(|| {
+                    value
+                        .get("down")
+                        .and_then(Value::as_u64)
+                        .map(|n| n.to_string())
+                })
+                .and_then(|s| super::links::parse_bandwidth_mbps(&s));
         }
         Protocol::Tuic => {
             node.credentials.uuid = yaml_str(value, "uuid");
@@ -325,7 +359,12 @@ pub(crate) fn parse_clash_proxy(value: &Value) -> std::result::Result<Node, Stri
             node.credentials.congestion_control = yaml_str(value, "congestion-controller");
             node.credentials.udp_relay_mode = yaml_str(value, "udp-relay-mode");
         }
-        Protocol::Socks | Protocol::Http => {
+        Protocol::Socks => {
+            node.credentials.username = yaml_str(value, "username");
+            node.credentials.password = yaml_str(value, "password");
+            node.udp_over_tcp = yaml_bool(value, "udp-over-tcp").unwrap_or(false);
+        }
+        Protocol::Http => {
             node.credentials.username = yaml_str(value, "username");
             node.credentials.password = yaml_str(value, "password");
         }
@@ -435,6 +474,37 @@ pub(crate) fn parse_clash_proxy(value: &Value) -> std::result::Result<Node, Stri
                 .unwrap_or_else(|| "/".into()),
             host: value.get("http-opts").and_then(|o| yaml_str(o, "host")),
         },
+        "xhttp" | "splithttp" => {
+            let opts = value
+                .get("xhttp-opts")
+                .or_else(|| value.get("splithttp-opts"));
+            let path = opts
+                .and_then(|o| yaml_str(o, "path"))
+                .unwrap_or_else(|| "/".into());
+            let host = opts.and_then(|o| yaml_str(o, "host"));
+            let mode = opts
+                .and_then(|o| yaml_str(o, "mode"))
+                .and_then(|m| crate::model::XhttpMode::parse(&m))
+                .unwrap_or_default();
+            let mut headers = BTreeMap::new();
+            if let Some(map) = opts
+                .and_then(|o| o.get("headers"))
+                .and_then(Value::as_mapping)
+            {
+                for (k, v) in map {
+                    if let (Some(k), Some(v)) = (k.as_str(), v.as_str()) {
+                        headers.insert(k.to_string(), v.to_string());
+                    }
+                }
+            }
+            Transport::Xhttp {
+                path,
+                host,
+                mode,
+                headers,
+                extra: None,
+            }
+        }
         "quic" => Transport::Quic,
         _ => Transport::Tcp,
     };
@@ -648,7 +718,10 @@ pub(crate) fn parse_singbox_outbound(
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0) as u32;
         }
-        Protocol::Trojan | Protocol::Hysteria2 | Protocol::Anytls => {
+        Protocol::Trojan | Protocol::Anytls => {
+            node.credentials.password = string("password");
+        }
+        Protocol::Hysteria2 => {
             node.credentials.password = string("password");
             node.credentials.obfs = outbound
                 .get("obfs")
@@ -660,12 +733,46 @@ pub(crate) fn parse_singbox_outbound(
                 .and_then(|o| o.get("password"))
                 .and_then(|v| v.as_str())
                 .map(str::to_string);
+            match outbound.get("server_ports") {
+                Some(serde_json::Value::String(s)) => {
+                    node.credentials.server_ports = s
+                        .split(',')
+                        .filter_map(crate::model::Credentials::normalize_port_hop)
+                        .map(collapse_equal_port_hop)
+                        .collect();
+                }
+                Some(serde_json::Value::Array(arr)) => {
+                    node.credentials.server_ports = arr
+                        .iter()
+                        .filter_map(|v| v.as_str())
+                        .filter_map(crate::model::Credentials::normalize_port_hop)
+                        .map(collapse_equal_port_hop)
+                        .collect();
+                }
+                _ => {}
+            }
+            node.credentials.hop_interval_secs = outbound
+                .get("hop_interval")
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.trim().trim_end_matches('s').parse::<u32>().ok())
+                .filter(|v| *v > 0);
+            node.credentials.up_mbps = outbound
+                .get("up_mbps")
+                .and_then(|v| v.as_u64())
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|v| *v > 0);
+            node.credentials.down_mbps = outbound
+                .get("down_mbps")
+                .and_then(|v| v.as_u64())
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|v| *v > 0);
         }
         Protocol::Shadowsocks => {
             node.credentials.method = string("method");
             node.credentials.password = string("password");
             node.credentials.plugin = string("plugin");
             node.credentials.plugin_opts = string("plugin_opts");
+            node.udp_over_tcp = parse_singbox_uot(outbound.get("udp_over_tcp"));
         }
         Protocol::Tuic => {
             node.credentials.uuid = string("uuid");
@@ -673,7 +780,12 @@ pub(crate) fn parse_singbox_outbound(
             node.credentials.congestion_control = string("congestion_control");
             node.credentials.udp_relay_mode = string("udp_relay_mode");
         }
-        Protocol::Socks | Protocol::Http => {
+        Protocol::Socks => {
+            node.credentials.username = string("username");
+            node.credentials.password = string("password");
+            node.udp_over_tcp = parse_singbox_uot(outbound.get("udp_over_tcp"));
+        }
+        Protocol::Http => {
             node.credentials.username = string("username");
             node.credentials.password = string("password");
         }
@@ -727,6 +839,7 @@ pub(crate) fn parse_singbox_outbound(
                         .and_then(|v| v.as_str())
                         .unwrap_or_default()
                         .to_string(),
+                    ..Default::default()
                 });
         }
     }
@@ -812,6 +925,26 @@ pub(crate) fn parse_singbox_outbound(
         };
     }
     Some(Ok(node))
+}
+
+fn parse_singbox_uot(value: Option<&serde_json::Value>) -> bool {
+    match value {
+        Some(serde_json::Value::Bool(enabled)) => *enabled,
+        Some(serde_json::Value::Object(obj)) => obj
+            .get("enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
+fn collapse_equal_port_hop(norm: String) -> String {
+    if let Some((a, b)) = norm.split_once(':')
+        && a == b
+    {
+        return a.to_string();
+    }
+    norm
 }
 
 pub fn parse_singbox_json(value: &serde_json::Value) -> ParsedSubscription {
@@ -1309,5 +1442,108 @@ proxy-groups:
         let parsed = parse_subscription("not a subscription");
         assert!(parsed.nodes.is_empty());
         assert!(!parsed.warnings.is_empty());
+    }
+
+    #[test]
+    fn phase1_clash_and_singbox_parse_extended_node_options() {
+        let clash = r#"
+proxies:
+  - name: clash-hy2
+    type: hysteria2
+    server: hy2.example.com
+    port: 443
+    password: secret
+    ports: 20000-30000,40000
+    hop-interval: 25
+    up: "50 Mbps"
+    down: "200 Mbps"
+    obfs: salamander
+    obfs-password: obfs-secret
+  - name: clash-ss-uot
+    type: ss
+    server: ss.example.com
+    port: 8388
+    cipher: aes-256-gcm
+    password: pw
+    udp-over-tcp: true
+  - name: clash-xhttp
+    type: vless
+    server: xhttp.example.com
+    port: 443
+    uuid: 11111111-2222-3333-4444-555555555555
+    encryption: mlkem768x25519plus.native.example
+    tls: true
+    network: xhttp
+    reality-opts:
+      public-key: pbk-demo
+      short-id: abcd
+      spider-x: /spider
+      pqv: pqv-demo
+    xhttp-opts:
+      path: /split
+      host: cdn.example.com
+      mode: packet-up
+"#;
+        let parsed = parse_subscription(clash);
+        assert_eq!(parsed.format, SourceFormat::ClashYaml);
+        assert_eq!(parsed.nodes.len(), 3);
+        let hy2 = &parsed.nodes[0];
+        assert_eq!(hy2.credentials.server_ports, vec!["20000:30000", "40000"]);
+        assert_eq!(hy2.credentials.hop_interval_secs, Some(25));
+        assert_eq!(hy2.credentials.up_mbps, Some(50));
+        assert_eq!(hy2.credentials.down_mbps, Some(200));
+
+        let ss = &parsed.nodes[1];
+        assert!(ss.udp_over_tcp);
+
+        let vless = &parsed.nodes[2];
+        assert_eq!(
+            vless.credentials.vless_encryption.as_deref(),
+            Some("mlkem768x25519plus.native.example")
+        );
+        let reality = vless.tls.reality.as_ref().unwrap();
+        assert_eq!(reality.spider_x.as_deref(), Some("/spider"));
+        assert_eq!(reality.mldsa65_verify.as_deref(), Some("pqv-demo"));
+        assert!(matches!(
+            &vless.transport,
+            Transport::Xhttp { path, host: Some(h), mode, .. }
+                if path == "/split" && h == "cdn.example.com" && *mode == crate::model::XhttpMode::PacketUp
+        ));
+
+        let sb = r#"{
+            "outbounds": [
+                {
+                    "type": "hysteria2",
+                    "tag": "sb-hy2",
+                    "server": "hy2.example.com",
+                    "server_port": 443,
+                    "password": "pw",
+                    "server_ports": ["20000:30000", "40000:40000"],
+                    "hop_interval": "30s",
+                    "up_mbps": 100,
+                    "down_mbps": 300,
+                    "tls": {"enabled": true}
+                },
+                {
+                    "type": "shadowsocks",
+                    "tag": "sb-ss",
+                    "server": "ss.example.com",
+                    "server_port": 8388,
+                    "method": "aes-256-gcm",
+                    "password": "pw",
+                    "udp_over_tcp": {"enabled": true, "version": 2}
+                }
+            ]
+        }"#;
+        let sb_parsed = parse_subscription(sb);
+        assert_eq!(sb_parsed.nodes.len(), 2);
+        assert_eq!(
+            sb_parsed.nodes[0].credentials.server_ports,
+            vec!["20000:30000", "40000"]
+        );
+        assert_eq!(sb_parsed.nodes[0].credentials.hop_interval_secs, Some(30));
+        assert_eq!(sb_parsed.nodes[0].credentials.up_mbps, Some(100));
+        assert_eq!(sb_parsed.nodes[0].credentials.down_mbps, Some(300));
+        assert!(sb_parsed.nodes[1].udp_over_tcp);
     }
 }

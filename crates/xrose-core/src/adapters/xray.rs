@@ -210,7 +210,7 @@ impl CoreAdapter for XrayAdapter {
                 ));
                 continue;
             }
-            match node_outbound(node, &mut warnings) {
+            match node_outbound(node, ctx.core_version.as_ref(), &mut warnings) {
                 Ok(value) => outbounds.push(value),
                 Err(err) => warnings.push(format!("节点“{}”编译失败：{err}", node.name)),
             }
@@ -219,7 +219,13 @@ impl CoreAdapter for XrayAdapter {
             .iter()
             .filter_map(|o| o["tag"].as_str().map(str::to_owned))
             .collect();
-        compile_xray_chains(model, &mut outbounds, &mut valid_tags, &mut warnings);
+        compile_xray_chains(
+            model,
+            ctx.core_version.as_ref(),
+            &mut outbounds,
+            &mut valid_tags,
+            &mut warnings,
+        );
 
         if !direct
             && super::mesh::requires_proxy(model)
@@ -227,6 +233,9 @@ impl CoreAdapter for XrayAdapter {
                 .iter()
                 .any(|o| o["protocol"] != "blackhole" && o["protocol"] != "dns")
         {
+            if let Some(reason) = warnings.iter().rev().find(|w| w.contains("编译失败：")) {
+                return Err(Error::config(format!("没有可编译的出站节点（{reason}）")));
+            }
             return Err(Error::config("没有可编译的出站节点"));
         }
         outbounds.push(json!({"tag": "direct", "protocol": "freedom", "settings": {"domainStrategy": "UseIP"}}));
@@ -429,6 +438,7 @@ impl CoreAdapter for XrayAdapter {
             let mut final_address = String::from("localhost");
             let mut final_dns_tag = None;
             let mut final_dns_port = None;
+            let mut final_server_ref: Option<&crate::model::DnsServer> = None;
             for (index, server) in model.dns.servers.iter().enumerate() {
                 if ctx.mesh_transport
                     && server.tag == super::mesh::BOOTSTRAP_DNS
@@ -460,6 +470,7 @@ impl CoreAdapter for XrayAdapter {
                     if is_final {
                         final_address = address.clone();
                         final_dns_port = port;
+                        final_server_ref = Some(server);
                     }
                     let mut entry = json!({"address": address});
                     if let Some(port) = port {
@@ -492,6 +503,7 @@ impl CoreAdapter for XrayAdapter {
                                 .collect::<Vec<_>>()
                         );
                     }
+                    apply_xray_dns_server_options(&mut entry, server);
                     if direct && server.domains.is_empty() {
                         if !is_final
                             && !preserve_os_dns
@@ -525,6 +537,9 @@ impl CoreAdapter for XrayAdapter {
             }
             if let Some(tag) = final_dns_tag {
                 fallback["tag"] = json!(tag);
+            }
+            if let Some(server) = final_server_ref {
+                apply_xray_dns_server_options(&mut fallback, server);
             }
             dns_servers.push(fallback);
             dns_servers.extend(backups);
@@ -560,6 +575,37 @@ impl CoreAdapter for XrayAdapter {
             rule_sets: model.routing.rule_sets.clone(),
             default_outbound,
         })
+    }
+}
+
+fn xray_server_query_strategy(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "useipv4" | "use_ipv4" | "prefer_ipv4" | "ipv4_only" => Some("UseIPv4"),
+        "useipv6" | "use_ipv6" | "prefer_ipv6" | "ipv6_only" => Some("UseIPv6"),
+        "useip" | "use_ip" => Some("UseIP"),
+        "asis" | "as_is" => Some("AsIs"),
+        _ => None,
+    }
+}
+
+fn apply_xray_dns_server_options(entry: &mut Value, server: &crate::model::DnsServer) {
+    if !server.expect_ips.is_empty() {
+        entry["expectIPs"] = json!(server.expect_ips);
+    }
+    if let Some(subnet) = server
+        .client_subnet
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        entry["clientIp"] = json!(subnet);
+    }
+    if let Some(qs) = server
+        .strategy
+        .as_deref()
+        .and_then(xray_server_query_strategy)
+    {
+        entry["queryStrategy"] = json!(qs);
     }
 }
 
@@ -859,7 +905,7 @@ fn compile_probe_with_inbounds(hops: &[Node], inbounds: Vec<Value>) -> Result<Va
     let outbounds = if hops.is_empty() {
         vec![json!({"protocol": "freedom", "tag": "direct", "settings": {}})]
     } else if hops.len() == 1 {
-        vec![node_outbound(&hops[0], &mut Vec::new())?]
+        vec![node_outbound(&hops[0], None, &mut Vec::new())?]
     } else {
         // Place the landing hop at outbounds[0] (Xray's default routing target)
         // and the entry hop at outbounds.last() (where bind_probe_interface binds).
@@ -867,7 +913,7 @@ fn compile_probe_with_inbounds(hops: &[Node], inbounds: Vec<Value>) -> Result<Va
         let mut built = Vec::with_capacity(hops.len());
         let mut prev_tag: Option<String> = None;
         for (idx, node) in hops.iter().enumerate() {
-            let mut outbound = node_outbound(node, &mut Vec::new())?;
+            let mut outbound = node_outbound(node, None, &mut Vec::new())?;
             let tag = if idx == last_idx {
                 node.outbound_tag()
             } else {
@@ -913,6 +959,7 @@ fn set_xray_dialer_proxy(outbound: &mut Value, proxy_tag: &str) {
 
 fn compile_xray_chains(
     model: &AppModel,
+    core_version: Option<&semver::Version>,
     outbounds: &mut Vec<Value>,
     valid_tags: &mut std::collections::HashSet<String>,
     warnings: &mut Vec<String>,
@@ -1029,7 +1076,7 @@ fn compile_xray_chains(
             let mut compile_err = None;
             let last_idx = trailing_nodes.len() - 1;
             for (idx, hop_node) in trailing_nodes.iter().enumerate() {
-                match node_outbound(hop_node, warnings) {
+                match node_outbound(hop_node, core_version, warnings) {
                     Ok(mut cloned) => {
                         let tag = if idx == last_idx {
                             chain.outbound_tag()
@@ -1078,10 +1125,65 @@ fn compile_xray_chains(
     }
 }
 
-fn node_outbound(node: &Node, warnings: &mut Vec<String>) -> Result<Value> {
+fn is_xray_before(version: Option<&semver::Version>, major: u64, minor: u64, patch: u64) -> bool {
+    version.is_some_and(|v| (v.major, v.minor, v.patch) < (major, minor, patch))
+}
+
+fn is_xray_at_least(version: Option<&semver::Version>, major: u64, minor: u64, patch: u64) -> bool {
+    version.is_some_and(|v| (v.major, v.minor, v.patch) >= (major, minor, patch))
+}
+
+fn is_private_or_local_host(host: &str) -> bool {
+    let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".localhost") || lower.ends_with(".local") {
+        return true;
+    }
+    match trimmed.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 64)
+        }
+        Ok(std::net::IpAddr::V6(v6)) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+        }
+        Err(_) => false,
+    }
+}
+
+fn node_outbound(
+    node: &Node,
+    core_version: Option<&semver::Version>,
+    warnings: &mut Vec<String>,
+) -> Result<Value> {
     let address = &node.server;
     let port = node.port;
     let cred = &node.credentials;
+    if matches!(node.protocol, Protocol::Vless | Protocol::Trojan) {
+        let encrypted = node.tls.enabled
+            || node.tls.reality.is_some()
+            || (node.protocol == Protocol::Vless && cred.has_vless_encryption());
+        if !encrypted && !is_private_or_local_host(address) {
+            if is_xray_at_least(core_version, 26, 9, 9) {
+                return Err(Error::config(format!(
+                    "Xray 26.9.9+ 拒绝连接未加密的公网 {} 节点，请启用 TLS / Reality 或配置 VLESS Encryption",
+                    node.protocol.display_name()
+                )));
+            } else if core_version.is_none() {
+                warnings.push(format!(
+                    "节点“{}”为未加密公网 {}，Xray 26.9.9+ 默认拒绝启动，建议开启 TLS / Reality 或 VLESS Encryption",
+                    node.name,
+                    node.protocol.display_name()
+                ));
+            }
+        }
+    }
     let mut outbound = match node.protocol {
         Protocol::Vmess => {
             let uuid = cred
@@ -1110,9 +1212,15 @@ fn node_outbound(node: &Node, warnings: &mut Vec<String>) -> Result<Value> {
                 .uuid
                 .as_ref()
                 .ok_or_else(|| Error::config("缺少 uuid"))?;
+            let encryption = cred
+                .vless_encryption
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("none");
             let mut user = json!({
                 "id": uuid,
-                "encryption": "none",
+                "encryption": encryption,
                 "level": 0
             });
             if let Some(flow) = &cred.flow {
@@ -1146,6 +1254,12 @@ fn node_outbound(node: &Node, warnings: &mut Vec<String>) -> Result<Value> {
                 .password
                 .as_ref()
                 .ok_or_else(|| Error::config("缺少密码"))?;
+            if cred.plugin.as_deref().is_some_and(|p| !p.trim().is_empty()) {
+                warnings.push(format!(
+                    "节点“{}”配置了 Shadowsocks SIP003 插件，Xray 不支持该插件，已忽略（建议切换至 sing-box）",
+                    node.name
+                ));
+            }
             json!({
                 "tag": node.outbound_tag(),
                 "protocol": "shadowsocks",
@@ -1190,11 +1304,99 @@ fn node_outbound(node: &Node, warnings: &mut Vec<String>) -> Result<Value> {
                     "publicKey":wg.public_key,"preSharedKey":wg.pre_shared_key,"allowedIPs":wg.allowed_ips}]}}),
             );
         }
-        Protocol::Hysteria2
-        | Protocol::Tuic
-        | Protocol::Anytls
-        | Protocol::Openvpn
-        | Protocol::Openconnect => {
+        Protocol::Hysteria2 => {
+            if is_xray_before(core_version, 26, 0, 0) {
+                return Err(Error::config(
+                    "Xray 原生 Hysteria2 需要 Xray 26.0.0 或更新版本，请更新内核或切换至 sing-box",
+                ));
+            }
+            let password = cred
+                .password
+                .as_ref()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| Error::config("缺少密码"))?;
+            let mut outbound = json!({
+                "tag": node.outbound_tag(),
+                "protocol": "hysteria",
+                "settings": {
+                    "version": 2,
+                    "address": address,
+                    "port": port
+                }
+            });
+            let mut stream = Map::new();
+            stream.insert("network".into(), json!("hysteria"));
+            stream.insert(
+                "hysteriaSettings".into(),
+                json!({ "version": 2, "auth": password }),
+            );
+            stream.insert("security".into(), json!("tls"));
+            let mut tls = json!({
+                "allowInsecure": node.tls.insecure,
+                "alpn": if node.tls.alpn.is_empty() {
+                    vec!["h3".to_string()]
+                } else {
+                    node.tls.alpn.clone()
+                }
+            });
+            if let Some(sni) = node.tls.server_name.as_deref().filter(|s| !s.is_empty()) {
+                tls["serverName"] = json!(sni);
+            }
+            if let Some(fp) = node.tls.fingerprint.as_deref().filter(|s| !s.is_empty()) {
+                tls["fingerprint"] = json!(fp);
+            }
+            stream.insert("tlsSettings".into(), tls);
+
+            let mut finalmask = Map::new();
+            let mut udp_masks = Vec::new();
+            let hop_ports: Vec<String> = cred
+                .server_ports
+                .iter()
+                .filter_map(|p| crate::model::Credentials::normalize_port_hop(p))
+                .map(|p| p.replace(':', "-"))
+                .collect();
+            if !hop_ports.is_empty() {
+                udp_masks.push(json!({
+                    "type": "udphop",
+                    "settings": {
+                        "ports": hop_ports.join(","),
+                        "interval": cred.hop_interval_secs.unwrap_or(30).max(5)
+                    }
+                }));
+            }
+            if cred
+                .obfs
+                .as_deref()
+                .is_some_and(|o| o.eq_ignore_ascii_case("salamander"))
+            {
+                udp_masks.push(json!({
+                    "type": "salamander",
+                    "settings": {
+                        "password": cred.obfs_password.clone().unwrap_or_default()
+                    }
+                }));
+            }
+            if !udp_masks.is_empty() {
+                finalmask.insert("udp".into(), json!(udp_masks));
+            }
+            let mut quic_params = Map::new();
+            if let Some(up) = cred.up_mbps.filter(|v| *v > 0) {
+                quic_params.insert("brutalUp".into(), json!(format!("{up} mbps")));
+            }
+            if let Some(down) = cred.down_mbps.filter(|v| *v > 0) {
+                quic_params.insert("brutalDown".into(), json!(format!("{down} mbps")));
+            }
+            if !quic_params.is_empty() {
+                quic_params.insert("congestion".into(), json!("brutal"));
+                finalmask.insert("quicParams".into(), Value::Object(quic_params));
+            }
+            if !finalmask.is_empty() {
+                stream.insert("finalmask".into(), Value::Object(finalmask));
+            }
+            outbound["streamSettings"] = Value::Object(stream);
+            return Ok(outbound);
+        }
+        Protocol::Tuic | Protocol::Anytls | Protocol::Openvpn | Protocol::Openconnect => {
             return Err(Error::other(format!(
                 "{} 仅 sing-box 支持",
                 node.protocol.display_name()
@@ -1208,7 +1410,7 @@ fn node_outbound(node: &Node, warnings: &mut Vec<String>) -> Result<Value> {
         || node.tls.reality.is_some()
         || node.transport != Transport::Tcp
     {
-        outbound["streamSettings"] = stream_settings(node, warnings)?;
+        outbound["streamSettings"] = stream_settings(node, core_version)?;
     }
     Ok(outbound)
 }
@@ -1221,8 +1423,9 @@ fn auth_users(cred: &crate::model::Credentials) -> Value {
     }
 }
 
-fn stream_settings(node: &Node, warnings: &mut Vec<String>) -> Result<Value> {
+fn stream_settings(node: &Node, core_version: Option<&semver::Version>) -> Result<Value> {
     let mut stream = Map::new();
+    let mut kcp_finalmask_udp: Option<Vec<Value>> = None;
     let (network, settings) = match &node.transport {
         Transport::Tcp => ("tcp", Value::Null),
         Transport::WebSocket {
@@ -1260,13 +1463,99 @@ fn stream_settings(node: &Node, warnings: &mut Vec<String>) -> Result<Value> {
             }
             ("httpupgrade", value)
         }
-        Transport::Quic => ("quic", json!({"security": "none", "key": ""})),
-        Transport::Kcp { seed } => {
-            let mut value = json!({"header": {"type": "none"}});
-            if let Some(seed) = seed {
-                value["seed"] = json!(seed);
+        Transport::Xhttp {
+            path,
+            host,
+            mode,
+            headers,
+            extra,
+        } => {
+            let mut map = Map::new();
+            map.insert("path".into(), json!(path));
+            map.insert("mode".into(), json!(mode.as_str()));
+            if let Some(host) = host.as_deref().filter(|h| !h.is_empty()) {
+                map.insert("host".into(), json!(host));
             }
-            ("kcp", value)
+            if !headers.is_empty() {
+                map.insert("headers".into(), json!(headers));
+            }
+            if let Some(extra_val) = extra {
+                if let Some(obj) = extra_val.as_object() {
+                    if obj.contains_key("extra") {
+                        for (k, v) in obj {
+                            map.insert(k.clone(), v.clone());
+                        }
+                    } else {
+                        map.insert("extra".into(), Value::Object(obj.clone()));
+                    }
+                } else if !extra_val.is_null() {
+                    map.insert("extra".into(), extra_val.clone());
+                }
+            }
+            ("xhttp", Value::Object(map))
+        }
+        Transport::Quic => ("quic", json!({"security": "none", "key": ""})),
+        Transport::Kcp {
+            seed,
+            header_type,
+            header_domain,
+            mtu,
+            tti,
+            uplink_capacity,
+            downlink_capacity,
+            congestion,
+        } => {
+            let mut map = Map::new();
+            if let Some(v) = mtu {
+                map.insert("mtu".into(), json!(v));
+            }
+            if let Some(v) = tti {
+                map.insert("tti".into(), json!(v));
+            }
+            if let Some(v) = uplink_capacity {
+                map.insert("uplinkCapacity".into(), json!(v));
+            }
+            if let Some(v) = downlink_capacity {
+                map.insert("downlinkCapacity".into(), json!(v));
+            }
+            if let Some(v) = congestion {
+                map.insert("congestion".into(), json!(v));
+            }
+            let ht = header_type
+                .as_deref()
+                .map(str::trim)
+                .filter(|h| !h.is_empty() && !h.eq_ignore_ascii_case("none"));
+            let hd = header_domain
+                .as_deref()
+                .map(str::trim)
+                .filter(|d| !d.is_empty());
+            let sd = seed.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            if is_xray_before(core_version, 26, 0, 0) {
+                let mut header = json!({"type": ht.unwrap_or("none")});
+                if let Some(domain) = hd {
+                    header["domain"] = json!(domain);
+                }
+                map.insert("header".into(), header);
+                if let Some(seed_val) = sd {
+                    map.insert("seed".into(), json!(seed_val));
+                }
+            } else if ht.is_some() || hd.is_some() || sd.is_some() {
+                let mut settings = Map::new();
+                if let Some(h) = ht {
+                    settings.insert("header".into(), json!(h));
+                }
+                if let Some(domain) = hd {
+                    settings.insert("domain".into(), json!(domain));
+                }
+                if let Some(seed_val) = sd {
+                    settings.insert("seed".into(), json!(seed_val));
+                }
+                kcp_finalmask_udp = Some(vec![json!({
+                    "type": "mkcp-legacy",
+                    "settings": Value::Object(settings)
+                })]);
+            }
+            ("kcp", Value::Object(map))
         }
     };
     stream.insert("network".into(), json!(network));
@@ -1280,10 +1569,17 @@ fn stream_settings(node: &Node, warnings: &mut Vec<String>) -> Result<Value> {
             "fingerprint": node.tls.fingerprint.clone().unwrap_or_else(|| "chrome".into()),
             "publicKey": reality.public_key,
             "shortId": reality.short_id,
-            "spiderX": "/"
+            "spiderX": reality
+                .spider_x
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("/")
         });
         if let Some(sni) = &node.tls.server_name {
             reality_settings["serverName"] = json!(sni);
+        }
+        if let Some(pqv) = reality.mldsa65_verify.as_deref().filter(|s| !s.is_empty()) {
+            reality_settings["mldsa65Verify"] = json!(pqv);
         }
         stream.insert("realitySettings".into(), reality_settings);
     } else if node.tls.enabled {
@@ -1300,8 +1596,8 @@ fn stream_settings(node: &Node, warnings: &mut Vec<String>) -> Result<Value> {
         }
         stream.insert("tlsSettings".into(), tls);
     }
-    if let Transport::Kcp { .. } = node.transport {
-        warnings.push(format!("节点“{}”使用 KCP，Xray 支持有限", node.name));
+    if let Some(udp_masks) = kcp_finalmask_udp {
+        stream.insert("finalmask".into(), json!({"udp": udp_masks}));
     }
     Ok(Value::Object(stream))
 }
@@ -1364,8 +1660,17 @@ fn xray_rule(model: &AppModel, rule: &RouteRule, warnings: &mut Vec<String>) -> 
     if let Some(network) = network_str(m) {
         object.insert("network".into(), json!(network));
     }
-    if !m.process_names.is_empty() {
-        object.insert("process".into(), json!(m.process_names));
+    let mut processes: Vec<String> = m
+        .process_names
+        .iter()
+        .chain(m.process_paths.iter())
+        .map(|p| super::mesh::transport_process_path(CoreKind::Xray, p))
+        .filter(|p| !p.is_empty())
+        .collect();
+    if !processes.is_empty() {
+        let mut seen = std::collections::HashSet::new();
+        processes.retain(|p| seen.insert(p.clone()));
+        object.insert("process".into(), json!(processes));
     }
     if !m.inbound_tags.is_empty() {
         object.insert("inboundTag".into(), json!(m.inbound_tags));
@@ -1910,6 +2215,295 @@ mod tests {
         assert_eq!(
             probe_outs[1]["streamSettings"]["sockopt"]["interface"],
             "en0"
+        );
+    }
+
+    #[test]
+    fn phase1_xray_dns_process_paths_and_plugin_warnings_compile() {
+        let (mut model, settings, ctx) = sample();
+        let mut dns_cn = crate::model::DnsServer::udp("cn", "223.5.5.5");
+        dns_cn.domains = vec!["geosite:cn".into()];
+        dns_cn.expect_ips = vec!["geoip:cn".into(), "geoip:private".into()];
+        dns_cn.client_subnet = Some("198.51.100.0/24".into());
+        dns_cn.strategy = Some("prefer_ipv4".into());
+
+        let mut dns_final =
+            crate::model::DnsServer::https("remote", "https://dns.example/dns-query");
+        dns_final.expect_ips = vec!["geoip:!cn".into()];
+        dns_final.client_subnet = Some("203.0.113.0/24".into());
+        dns_final.strategy = Some("UseIPv6".into());
+
+        model.dns.servers = vec![dns_cn, dns_final];
+        model.dns.final_server = Some("remote".into());
+
+        let mut ss = Node::new("SS-Plugin", Protocol::Shadowsocks, "ss.example.com", 8388);
+        ss.credentials.method = Some("aes-256-gcm".into());
+        ss.credentials.password = Some("pw".into());
+        ss.credentials.plugin = Some("obfs-local".into());
+        model.add_nodes([ss]);
+
+        model.routing.rules.push(RouteRule::new(
+            "app-by-path",
+            crate::model::Matchers {
+                process_names: vec!["curl".into()],
+                process_paths: vec![r"\\?\C:\Tools\app.exe".into(), "/usr/bin/app".into()],
+                ..Default::default()
+            },
+            crate::model::RouteAction::direct(),
+        ));
+
+        let compiled = XrayAdapter.compile(&model, &settings, &ctx).unwrap();
+        let servers = compiled.json["dns"]["servers"].as_array().unwrap();
+        let cn_entry = servers
+            .iter()
+            .find(|s| s["address"] == "223.5.5.5")
+            .unwrap();
+        assert_eq!(cn_entry["expectIPs"], json!(["geoip:cn", "geoip:private"]));
+        assert_eq!(cn_entry["clientIp"], "198.51.100.0/24");
+        assert_eq!(cn_entry["queryStrategy"], "UseIPv4");
+        let final_entry = servers
+            .iter()
+            .find(|s| {
+                s["address"] == "https+local://dns.example/dns-query"
+                    || s["address"] == "https://dns.example/dns-query"
+            })
+            .unwrap();
+        assert_eq!(final_entry["expectIPs"], json!(["geoip:!cn"]));
+        assert_eq!(final_entry["clientIp"], "203.0.113.0/24");
+        assert_eq!(final_entry["queryStrategy"], "UseIPv6");
+
+        let rules = compiled.json["routing"]["rules"].as_array().unwrap();
+        assert!(
+            rules
+                .iter()
+                .any(|r| { r["process"] == json!(["curl", "C:/Tools/app.exe", "/usr/bin/app"]) })
+        );
+        assert!(
+            compiled
+                .warnings
+                .iter()
+                .any(|w| w.contains("SS-Plugin") && w.contains("SIP003"))
+        );
+    }
+
+    #[test]
+    fn phase1_xray_xhttp_vless_encryption_reality_and_mkcp_compile() {
+        let (mut model, settings, mut ctx) = sample();
+        model.nodes.clear();
+        for g in &mut model.groups {
+            g.members.clear();
+            g.selected = None;
+        }
+
+        let mut xhttp_node = Node::new("XHTTP", Protocol::Vless, "xhttp.example.com", 443);
+        xhttp_node.credentials.uuid = Some("11111111-2222-3333-4444-555555555555".into());
+        xhttp_node.credentials.vless_encryption =
+            Some("mlkem768x25519plus.native.0rtt.example".into());
+        xhttp_node.tls.enabled = true;
+        xhttp_node.tls.server_name = Some("cdn.example.com".into());
+        xhttp_node.tls.reality = Some(crate::model::RealityOptions {
+            public_key: "pbk-example".into(),
+            short_id: "01ab".into(),
+            spider_x: Some("/crawl".into()),
+            mldsa65_verify: Some("pqv-example".into()),
+        });
+        xhttp_node.transport = Transport::Xhttp {
+            path: "/split".into(),
+            host: Some("edge.example.com".into()),
+            mode: crate::model::XhttpMode::PacketUp,
+            headers: std::collections::BTreeMap::from([("X-Mode".into(), "test".into())]),
+            extra: Some(json!({ "noGRPCHeader": true })),
+        };
+
+        let mut kcp_node = Node::new("mKCP", Protocol::Vmess, "kcp.example.com", 20443);
+        kcp_node.credentials.uuid = Some("22222222-2222-3333-4444-555555555555".into());
+        kcp_node.transport = Transport::Kcp {
+            seed: Some("kcp-seed".into()),
+            header_type: Some("dns".into()),
+            header_domain: Some("dns.example.com".into()),
+            mtu: Some(1350),
+            tti: Some(40),
+            uplink_capacity: Some(12),
+            downlink_capacity: Some(80),
+            congestion: Some(true),
+        };
+        model.add_nodes([xhttp_node.clone(), kcp_node.clone()]);
+
+        ctx.core_version = Some(semver::Version::new(26, 10, 31));
+        let modern = XrayAdapter.compile(&model, &settings, &ctx).unwrap();
+        let outs = modern.json["outbounds"].as_array().unwrap();
+        let xhttp_out = outs
+            .iter()
+            .find(|o| o["tag"] == xhttp_node.outbound_tag())
+            .unwrap();
+        assert_eq!(
+            xhttp_out["settings"]["vnext"][0]["users"][0]["encryption"],
+            "mlkem768x25519plus.native.0rtt.example"
+        );
+        assert_eq!(xhttp_out["streamSettings"]["network"], "xhttp");
+        assert_eq!(
+            xhttp_out["streamSettings"]["xhttpSettings"]["mode"],
+            "packet-up"
+        );
+        assert_eq!(
+            xhttp_out["streamSettings"]["xhttpSettings"]["extra"]["noGRPCHeader"],
+            true
+        );
+        assert_eq!(
+            xhttp_out["streamSettings"]["realitySettings"]["spiderX"],
+            "/crawl"
+        );
+        assert_eq!(
+            xhttp_out["streamSettings"]["realitySettings"]["mldsa65Verify"],
+            "pqv-example"
+        );
+
+        let kcp_out = outs
+            .iter()
+            .find(|o| o["tag"] == kcp_node.outbound_tag())
+            .unwrap();
+        assert_eq!(kcp_out["streamSettings"]["kcpSettings"]["mtu"], 1350);
+        assert_eq!(
+            kcp_out["streamSettings"]["finalmask"]["udp"][0]["type"],
+            "mkcp-legacy"
+        );
+        assert_eq!(
+            kcp_out["streamSettings"]["finalmask"]["udp"][0]["settings"]["header"],
+            "dns"
+        );
+        assert_eq!(
+            kcp_out["streamSettings"]["finalmask"]["udp"][0]["settings"]["seed"],
+            "kcp-seed"
+        );
+        assert!(modern.warnings.iter().all(|w| !w.contains("Xray 支持有限")));
+
+        ctx.core_version = Some(semver::Version::new(25, 12, 8));
+        let legacy = XrayAdapter.compile(&model, &settings, &ctx).unwrap();
+        let legacy_kcp = legacy.json["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["tag"] == kcp_node.outbound_tag())
+            .unwrap();
+        assert_eq!(
+            legacy_kcp["streamSettings"]["kcpSettings"]["header"]["type"],
+            "dns"
+        );
+        assert_eq!(
+            legacy_kcp["streamSettings"]["kcpSettings"]["seed"],
+            "kcp-seed"
+        );
+        assert!(legacy_kcp["streamSettings"].get("finalmask").is_none());
+    }
+
+    #[test]
+    fn phase1_xray_native_hysteria2_and_26_9_9_plaintext_guard() {
+        let (mut model, settings, mut ctx) = sample();
+        model.nodes.clear();
+        for g in &mut model.groups {
+            g.members.clear();
+            g.selected = None;
+        }
+
+        let mut hy2 = Node::new("Hy2-Native", Protocol::Hysteria2, "hy2.example.com", 443);
+        hy2.credentials.password = Some("pw-hy2".into());
+        hy2.credentials.obfs = Some("salamander".into());
+        hy2.credentials.obfs_password = Some("salamander-pw".into());
+        hy2.credentials.server_ports = vec!["20000:30000".into(), "40000".into()];
+        hy2.credentials.hop_interval_secs = Some(25);
+        hy2.credentials.up_mbps = Some(50);
+        hy2.credentials.down_mbps = Some(200);
+        hy2.tls.enabled = true;
+        hy2.tls.server_name = Some("hy2.example.com".into());
+
+        let mut plain_vless = Node::new("PlainPublic", Protocol::Vless, "203.0.113.10", 80);
+        plain_vless.credentials.uuid = Some("33333333-2222-3333-4444-555555555555".into());
+        plain_vless.tls.enabled = false;
+
+        let mut plain_local = Node::new("PlainLocal", Protocol::Trojan, "127.0.0.1", 8080);
+        plain_local.credentials.password = Some("local-pw".into());
+        plain_local.tls.enabled = false;
+
+        model.add_nodes([hy2.clone(), plain_vless.clone(), plain_local.clone()]);
+
+        ctx.core_version = Some(semver::Version::new(26, 10, 31));
+        let compiled = XrayAdapter.compile(&model, &settings, &ctx).unwrap();
+        let outs = compiled.json["outbounds"].as_array().unwrap();
+        let hy2_out = outs
+            .iter()
+            .find(|o| o["tag"] == hy2.outbound_tag())
+            .unwrap();
+        assert_eq!(hy2_out["protocol"], "hysteria");
+        assert_eq!(hy2_out["settings"]["version"], 2);
+        assert_eq!(hy2_out["streamSettings"]["network"], "hysteria");
+        assert_eq!(
+            hy2_out["streamSettings"]["hysteriaSettings"]["auth"],
+            "pw-hy2"
+        );
+        assert_eq!(
+            hy2_out["streamSettings"]["finalmask"]["udp"][0]["type"],
+            "udphop"
+        );
+        assert_eq!(
+            hy2_out["streamSettings"]["finalmask"]["udp"][0]["settings"]["ports"],
+            "20000-30000,40000"
+        );
+        assert_eq!(
+            hy2_out["streamSettings"]["finalmask"]["udp"][0]["settings"]["interval"],
+            25
+        );
+        assert_eq!(
+            hy2_out["streamSettings"]["finalmask"]["udp"][1]["type"],
+            "salamander"
+        );
+        assert_eq!(
+            hy2_out["streamSettings"]["finalmask"]["quicParams"]["congestion"],
+            "brutal"
+        );
+        assert_eq!(
+            hy2_out["streamSettings"]["finalmask"]["quicParams"]["brutalUp"],
+            "50 mbps"
+        );
+        assert!(
+            !outs.iter().any(|o| o["tag"] == plain_vless.outbound_tag()),
+            "26.9.9+ must reject unencrypted public VLESS"
+        );
+        assert!(
+            outs.iter().any(|o| o["tag"] == plain_local.outbound_tag()),
+            "loopback plaintext remains allowed"
+        );
+        assert!(
+            compiled
+                .warnings
+                .iter()
+                .any(|w| w.contains("26.9.9+") && w.contains("PlainPublic"))
+        );
+
+        // Xray < 26.0.0 rejects native Hysteria2 with version upgrade hint.
+        ctx.core_version = Some(semver::Version::new(25, 12, 8));
+        let legacy = XrayAdapter.compile(&model, &settings, &ctx).unwrap();
+        assert!(
+            legacy
+                .warnings
+                .iter()
+                .any(|w| w.contains("Hy2-Native") && w.contains("26.0.0"))
+        );
+        assert!(
+            legacy.json["outbounds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|o| o["tag"] == plain_vless.outbound_tag())
+        );
+
+        // Unknown version emits diagnostic warning for plaintext public VLESS.
+        ctx.core_version = None;
+        let unknown = XrayAdapter.compile(&model, &settings, &ctx).unwrap();
+        assert!(
+            unknown
+                .warnings
+                .iter()
+                .any(|w| w.contains("PlainPublic") && w.contains("26.9.9+"))
         );
     }
 }

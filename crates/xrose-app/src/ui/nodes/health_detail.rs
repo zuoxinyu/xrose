@@ -114,7 +114,8 @@ fn format_transport_extra(node: &Node, hide_ips: bool, lang: Language) -> Option
     match &node.transport {
         Transport::WebSocket { path, host, .. }
         | Transport::Http2 { path, host }
-        | Transport::HttpUpgrade { path, host } => {
+        | Transport::HttpUpgrade { path, host }
+        | Transport::Xhttp { path, host, .. } => {
             if !path.is_empty() && path != "/" {
                 parts.push(format!("path {}", if hide_ips { "•••" } else { path }));
             }
@@ -1096,6 +1097,7 @@ mod tests {
         vless.tls.reality = Some(RealityOptions {
             public_key: "pub".into(),
             short_id: "01".into(),
+            ..Default::default()
         });
         assert_eq!(
             format_protocol_summary(&vless, Language::Zh),

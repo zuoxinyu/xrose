@@ -16,7 +16,7 @@ pub use mesh_mode::{MeshDnsMode, MeshExitTarget, MeshModeConfig};
 pub use node::{
     AnytlsOptions, ChainHop, Credentials, FallbackScope, GroupKind, HealthProfile, Network, Node,
     NodeDraft, NodeSource, NodeSwitchPolicy, OutboundGroup, Protocol, RealityOptions, SwitchMode,
-    TlsOptions, Transport, TransportKind, WireguardOptions,
+    TlsOptions, Transport, TransportKind, WireguardOptions, XhttpMode,
 };
 pub use route::{
     DomainStrategy, Matchers, Placement, RouteAction, RouteActionKind, RoutePreset, RouteRule,
@@ -68,7 +68,7 @@ impl CoreKind {
                 native_selector: false,
                 native_urltest: true,
                 native_rule_set: true,
-                hysteria2: false,
+                hysteria2: true,
                 tuic: false,
                 anytls: false,
                 wireguard: true,
@@ -523,7 +523,7 @@ impl AppModel {
     pub fn validate(&self, core: CoreKind) -> Vec<String> {
         let mut issues = Vec::new();
         if self.work_mode == WorkMode::Proxy {
-            if self.nodes.iter().all(|n| !n.usable_with(core)) {
+            if self.nodes.iter().all(|n| !self.node_usable_with(n, core)) {
                 issues.push(format!(
                     "没有可用于 {} 的节点（检查协议支持或节点是否被禁用）",
                     core.display_name()

@@ -614,16 +614,24 @@ mod tests {
     #[test]
     fn node_usable_with_checks_hop_core_support_and_resolves_probe_hops() {
         let mut model = AppModel::new("fixture");
-        let hy2 = sample_node("Hy2", Protocol::Hysteria2, "203.0.113.10");
+        let tuic = sample_node("TUIC", Protocol::Tuic, "203.0.113.10");
+        let hy2 = sample_node("Hy2", Protocol::Hysteria2, "203.0.113.13");
         let vless = sample_node("VLESS", Protocol::Vless, "203.0.113.11");
         let socks = sample_node("US-SOCKS", Protocol::Socks, "203.0.113.12");
-        model.add_nodes([hy2.clone(), vless.clone(), socks.clone()]);
+        model.add_nodes([tuic.clone(), hy2.clone(), vless.clone(), socks.clone()]);
 
         let mut relay = OutboundGroup::new("Relay", GroupKind::Selector);
-        relay.members = vec![hy2.id.clone(), vless.id.clone()];
-        relay.selected = Some(hy2.id.clone());
+        relay.members = vec![tuic.id.clone(), vless.id.clone()];
+        relay.selected = Some(tuic.id.clone());
         model.groups.push(relay.clone());
 
+        let chain_tuic = Node::new_chain(
+            "TUIC->SOCKS",
+            vec![
+                ChainHop::Node(tuic.id.clone()),
+                ChainHop::Node(socks.id.clone()),
+            ],
+        );
         let chain_hy2 = Node::new_chain(
             "Hy2->SOCKS",
             vec![
@@ -638,13 +646,16 @@ mod tests {
                 ChainHop::Node(socks.id.clone()),
             ],
         );
+        model.nodes.push(chain_tuic.clone());
         model.nodes.push(chain_hy2.clone());
         model.nodes.push(chain_group.clone());
 
+        assert!(model.node_usable_with(&chain_tuic, CoreKind::SingBox));
+        assert!(!model.node_usable_with(&chain_tuic, CoreKind::Xray));
         assert!(model.node_usable_with(&chain_hy2, CoreKind::SingBox));
-        assert!(!model.node_usable_with(&chain_hy2, CoreKind::Xray));
+        assert!(model.node_usable_with(&chain_hy2, CoreKind::Xray));
 
-        // Group hop falls back to VLESS under Xray because Hy2 isn't supported there.
+        // Group hop falls back to VLESS under Xray because TUIC isn't supported there.
         assert!(model.node_usable_with(&chain_group, CoreKind::Xray));
         let hops_xray = model
             .resolve_probe_hops(&chain_group, CoreKind::Xray)
@@ -656,7 +667,7 @@ mod tests {
         let hops_sb = model
             .resolve_probe_hops(&chain_group, CoreKind::SingBox)
             .unwrap();
-        assert_eq!(hops_sb[0].id, hy2.id);
+        assert_eq!(hops_sb[0].id, tuic.id);
         assert_eq!(hops_sb[1].id, socks.id);
     }
 

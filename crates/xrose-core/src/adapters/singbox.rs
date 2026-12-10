@@ -241,7 +241,7 @@ impl CoreAdapter for SingBoxAdapter {
             let account = (inbound.allow_lan && settings.lan_auth).then_some(&settings.lan_account);
             match inbound.kind {
                 InboundKind::Tun => {
-                    let mut tun = tun_inbound(inbound);
+                    let mut tun = tun_inbound(inbound, ctx.core_version.as_ref());
                     if ctx.mesh.active {
                         let mut excludes = inbound.tun.route_exclude_addresses.clone();
                         excludes.extend(ctx.mesh.routes.iter().map(|r| r.cidr.clone()));
@@ -625,6 +625,7 @@ impl CoreAdapter for SingBoxAdapter {
                 &compiled_rule_sets,
                 &mut warnings,
                 ctx.mesh_transport,
+                ctx.core_version.as_ref(),
             );
             dns_section = dns;
             route["default_domain_resolver"] = json!(bootstrap_tag);
@@ -721,16 +722,18 @@ impl CoreAdapter for SingBoxAdapter {
     }
 }
 
-fn tun_inbound(inbound: &Inbound) -> Value {
+fn tun_inbound(inbound: &Inbound, core_version: Option<&semver::Version>) -> Value {
     let mut value = json!({
         "type": "tun",
         "tag": inbound.tag,
         "address": [inbound.tun.inet4_address, inbound.tun.inet6_address],
         "mtu": inbound.tun.mtu,
-        "stack": inbound.tun.stack.as_str(),
         "auto_route": inbound.tun.auto_route,
         "strict_route": inbound.tun.strict_route
     });
+    if !is_singbox_at_least(core_version, 1, 15) {
+        value["stack"] = json!(inbound.tun.stack.as_str());
+    }
     if let Some(name) = &inbound.tun.interface_name {
         if !name.is_empty() {
             value["interface_name"] = json!(name);
@@ -775,7 +778,7 @@ fn compile_probe_with_inbounds(hops: &[Node], inbounds: Vec<Value>) -> Result<Va
         let mut prev_tag: Option<String> = None;
         let mut final_tag = String::new();
         for (idx, node) in hops.iter().enumerate() {
-            let mut outbound = node_outbound(node, &mut [])?;
+            let mut outbound = node_outbound(node, &mut Vec::new())?;
             let tag = if idx == last_idx {
                 node.outbound_tag()
             } else {
@@ -1047,8 +1050,25 @@ fn compile_singbox_chains(
     filtered_entries
 }
 
-fn node_outbound(node: &Node, warnings: &mut [String]) -> Result<Value> {
-    let _ = warnings;
+fn node_outbound(node: &Node, warnings: &mut Vec<String>) -> Result<Value> {
+    match &node.transport {
+        Transport::Xhttp { .. } => {
+            return Err(Error::config(
+                "sing-box 不支持 XHTTP 传输，请切换至 Xray 内核",
+            ));
+        }
+        Transport::Kcp { .. } => {
+            return Err(Error::config(
+                "sing-box 不支持 mKCP 传输，请切换至 Xray 内核",
+            ));
+        }
+        _ => {}
+    }
+    if node.protocol == Protocol::Vless && node.credentials.has_vless_encryption() {
+        return Err(Error::config(
+            "sing-box 不支持 VLESS Encryption，请切换至 Xray 内核",
+        ));
+    }
     let mut outbound = match node.protocol {
         Protocol::Vmess => {
             let uuid = node
@@ -1130,6 +1150,21 @@ fn node_outbound(node: &Node, warnings: &mut [String]) -> Result<Value> {
                     }
                 }
             }
+            if node.udp_over_tcp {
+                if node
+                    .credentials
+                    .plugin
+                    .as_deref()
+                    .is_some_and(|p| !p.trim().is_empty())
+                {
+                    warnings.push(format!(
+                        "节点“{}”同时启用了 SIP003 plugin 与 udp_over_tcp，sing-box 不允许混用，已忽略 udp_over_tcp",
+                        node.name
+                    ));
+                } else {
+                    value["udp_over_tcp"] = json!({"enabled": true, "version": 2});
+                }
+            }
             value
         }
         Protocol::Hysteria2 => {
@@ -1152,6 +1187,31 @@ fn node_outbound(node: &Node, warnings: &mut [String]) -> Result<Value> {
                         "password": node.credentials.obfs_password.clone().unwrap_or_default()
                     });
                 }
+            }
+            let server_ports: Vec<String> = node
+                .credentials
+                .server_ports
+                .iter()
+                .filter_map(|p| crate::model::Credentials::normalize_port_hop(p))
+                .map(|p| {
+                    if p.contains(':') {
+                        p
+                    } else {
+                        format!("{p}:{p}")
+                    }
+                })
+                .collect();
+            if !server_ports.is_empty() {
+                value["server_ports"] = json!(server_ports);
+                if let Some(hop) = node.credentials.hop_interval_secs.filter(|v| *v > 0) {
+                    value["hop_interval"] = json!(format!("{hop}s"));
+                }
+            }
+            if let Some(up) = node.credentials.up_mbps.filter(|v| *v > 0) {
+                value["up_mbps"] = json!(up);
+            }
+            if let Some(down) = node.credentials.down_mbps.filter(|v| *v > 0) {
+                value["down_mbps"] = json!(down);
             }
             value
         }
@@ -1190,6 +1250,9 @@ fn node_outbound(node: &Node, warnings: &mut [String]) -> Result<Value> {
             }
             if let Some(pass) = &node.credentials.password {
                 value["password"] = json!(pass);
+            }
+            if node.udp_over_tcp {
+                value["udp_over_tcp"] = json!({"enabled": true, "version": 2});
             }
             value
         }
@@ -1239,7 +1302,7 @@ fn node_outbound(node: &Node, warnings: &mut [String]) -> Result<Value> {
             }
         }
     }
-    if let Some(tls) = tls_json(node) {
+    if let Some(tls) = tls_json(node, warnings) {
         outbound["tls"] = tls;
     }
     if node.protocol == Protocol::Anytls && !matches!(node.transport, Transport::Tcp) {
@@ -1253,7 +1316,7 @@ fn node_outbound(node: &Node, warnings: &mut [String]) -> Result<Value> {
     Ok(outbound)
 }
 
-fn tls_json(node: &Node) -> Option<Value> {
+fn tls_json(node: &Node, warnings: &mut Vec<String>) -> Option<Value> {
     let tls = &node.tls;
     let required = matches!(
         node.protocol,
@@ -1273,6 +1336,20 @@ fn tls_json(node: &Node) -> Option<Value> {
         value["utls"] = json!({"enabled": true, "fingerprint": fp});
     }
     if let Some(reality) = &tls.reality {
+        if reality
+            .spider_x
+            .as_deref()
+            .is_some_and(|s| !s.is_empty() && s != "/")
+            || reality
+                .mldsa65_verify
+                .as_deref()
+                .is_some_and(|s| !s.is_empty())
+        {
+            warnings.push(format!(
+                "节点“{}”包含 Reality spiderX / mldsa65Verify 参数，sing-box 不支持，已忽略",
+                node.name
+            ));
+        }
         if value.get("utls").is_none() {
             value["utls"] = json!({"enabled": true, "fingerprint": "chrome"});
         }
@@ -1328,7 +1405,7 @@ fn transport_json(node: &Node) -> Option<Value> {
             Some(value)
         }
         Transport::Quic => Some(json!({"type": "quic"})),
-        Transport::Kcp { .. } => None,
+        Transport::Xhttp { .. } | Transport::Kcp { .. } => None,
     }
 }
 
@@ -1362,14 +1439,24 @@ fn rule_set_json(set: &RuleSet, ctx: &CompileContext, default_group: &str) -> Va
             "path": local_path.to_string_lossy()
         });
     }
-    json!({
+    let detour = if set.download_detour {
+        default_group
+    } else {
+        "direct"
+    };
+    let mut value = json!({
         "type": "remote",
         "tag": set.tag,
         "format": set.format.as_str(),
         "url": set.url,
-        "download_detour": if set.download_detour { default_group } else { "direct" },
         "update_interval": format!("{}h", set.update_interval_hours.max(1))
-    })
+    });
+    if use_http_client_rule_set(ctx.core_version.as_ref()) {
+        value["http_client"] = json!({ "detour": detour });
+    } else {
+        value["download_detour"] = json!(detour);
+    }
+    value
 }
 
 fn singbox_rule(
@@ -1655,6 +1742,111 @@ fn fake_ip_filter_matchers(
     matchers
 }
 
+fn is_singbox_at_least(version: Option<&semver::Version>, major: u64, minor: u64) -> bool {
+    version.is_some_and(|v| (v.major, v.minor) >= (major, minor))
+}
+
+fn use_http_client_rule_set(version: Option<&semver::Version>) -> bool {
+    version.is_none_or(|v| (v.major, v.minor) >= (1, 14))
+}
+
+fn singbox_dns_strategy(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "prefer_ipv4" | "useipv4" | "use_ipv4" => Some("prefer_ipv4"),
+        "prefer_ipv6" | "useipv6" | "use_ipv6" => Some("prefer_ipv6"),
+        "ipv4_only" | "ipv4" => Some("ipv4_only"),
+        "ipv6_only" | "ipv6" => Some("ipv6_only"),
+        "auto" | "useip" => Some("prefer_ipv4"),
+        _ => None,
+    }
+}
+
+fn apply_singbox_dns_rule_extras(
+    rule: &mut Value,
+    server: &crate::model::DnsServer,
+    compiled_rule_sets: &std::collections::BTreeSet<String>,
+    direct_fakeip: bool,
+    core_version: Option<&semver::Version>,
+    warnings: &mut Vec<String>,
+) {
+    let legacy_allowed = !direct_fakeip && !is_singbox_at_least(core_version, 1, 15);
+    if let Some(strategy) = server.strategy.as_deref().and_then(singbox_dns_strategy) {
+        if legacy_allowed {
+            if let Some(obj) = rule.as_object_mut() {
+                obj.insert("action".into(), json!("route"));
+                obj.insert("strategy".into(), json!(strategy));
+            }
+        } else {
+            warnings.push(format!(
+                "DNS 服务器“{}”的解析策略在当前 sing-box DNS 规则模式下已忽略",
+                server.tag
+            ));
+        }
+    }
+    if !server.expect_ips.is_empty() {
+        if !legacy_allowed {
+            warnings.push(format!(
+                "DNS 服务器“{}”的 expect_ips 在当前 sing-box DNS 模式下无法安全生效，已忽略",
+                server.tag
+            ));
+            return;
+        }
+        let mut ip_cidrs = Vec::new();
+        let mut geoip_sets = Vec::new();
+        let mut ip_is_private = false;
+        for entry in &server.expect_ips {
+            let trimmed = entry.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(code) = trimmed
+                .strip_prefix("geoip:")
+                .or_else(|| trimmed.strip_prefix("GEOIP:"))
+            {
+                let code = code.trim().to_ascii_lowercase();
+                if code == "private" {
+                    ip_is_private = true;
+                } else if !code.is_empty() {
+                    let tag = format!("geoip-{code}");
+                    if compiled_rule_sets.contains(&tag) {
+                        geoip_sets.push(tag);
+                    }
+                }
+            } else if trimmed.parse::<ipnet::IpNet>().is_ok() {
+                ip_cidrs.push(trimmed.to_string());
+            } else if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+                let prefix = if ip.is_ipv4() { 32 } else { 128 };
+                ip_cidrs.push(format!("{ip}/{prefix}"));
+            }
+        }
+        if let Some(obj) = rule.as_object_mut() {
+            if !ip_cidrs.is_empty() {
+                obj.insert("ip_cidr".into(), json!(ip_cidrs));
+            }
+            if ip_is_private {
+                obj.insert("ip_is_private".into(), json!(true));
+            }
+            if !geoip_sets.is_empty() {
+                let mut sets: Vec<String> = obj
+                    .get("rule_set")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for tag in geoip_sets {
+                    if !sets.contains(&tag) {
+                        sets.push(tag);
+                    }
+                }
+                obj.insert("rule_set".into(), json!(sets));
+            }
+        }
+    }
+}
+
 fn build_dns(
     model: &AppModel,
     default_group: &str,
@@ -1662,10 +1854,12 @@ fn build_dns(
     compiled_rule_sets: &std::collections::BTreeSet<String>,
     warnings: &mut Vec<String>,
     mesh_transport: bool,
+    core_version: Option<&semver::Version>,
 ) -> (Value, String) {
     let mut servers: Vec<Value> = Vec::new();
     let mut rules: Vec<Value> = Vec::new();
     let fake_enabled = model.dns.fake_ip;
+    let direct_fakeip = fake_enabled && model.work_mode == crate::model::WorkMode::Direct;
 
     // Bootstrap proxy endpoints and encrypted resolver hostnames without cycles.
     let local = model.dns.servers.iter().find(|s| {
@@ -1714,14 +1908,6 @@ fn build_dns(
             "inet6_range": "fc00::/18"
         }));
     }
-
-    let strategy = match model.routing.domain_strategy {
-        DomainStrategy::PreferIpv4 | DomainStrategy::IpIfNonMatch | DomainStrategy::IpOnDemand => {
-            "prefer_ipv4"
-        }
-        DomainStrategy::PreferIpv6 => "prefer_ipv6",
-        DomainStrategy::AsIs => "prefer_ipv4",
-    };
 
     for server in &model.dns.servers {
         if server.is_fakeip() {
@@ -1815,6 +2001,21 @@ fn build_dns(
         .cloned()
         .unwrap_or_else(|| local_tag.clone());
 
+    let final_server_strategy = model
+        .dns
+        .servers
+        .iter()
+        .find(|s| s.tag == final_tag && !s.is_fakeip())
+        .and_then(|s| s.strategy.as_deref())
+        .and_then(singbox_dns_strategy);
+    let strategy = match model.routing.domain_strategy {
+        DomainStrategy::PreferIpv4 | DomainStrategy::IpIfNonMatch | DomainStrategy::IpOnDemand => {
+            "prefer_ipv4"
+        }
+        DomainStrategy::PreferIpv6 => "prefer_ipv6",
+        DomainStrategy::AsIs => final_server_strategy.unwrap_or("prefer_ipv4"),
+    };
+
     let filter_matchers = if fake_enabled {
         fake_ip_filter_matchers(&model.dns.fake_ip_filter, compiled_rule_sets, warnings)
     } else {
@@ -1822,7 +2023,16 @@ fn build_dns(
     };
 
     for server in &model.dns.servers {
-        if server.is_fakeip() || server.domains.is_empty() {
+        if server.is_fakeip() {
+            continue;
+        }
+        if server.domains.is_empty() {
+            if !server.expect_ips.is_empty() {
+                warnings.push(format!(
+                    "DNS 服务器“{}”未限定域名，sing-box 不支持对其单独过滤 expect_ips，已忽略",
+                    server.tag
+                ));
+            }
             continue;
         }
         let mut sets = split_dns_domains(&server.domains);
@@ -1852,6 +2062,15 @@ fn build_dns(
                 effective != "direct" && effective == default_group
             })
             .unwrap_or(false);
+        let mut server_rule = dns_server_rule(&sets, &server.tag);
+        apply_singbox_dns_rule_extras(
+            &mut server_rule,
+            server,
+            compiled_rule_sets,
+            direct_fakeip,
+            core_version,
+            warnings,
+        );
         if fake_enabled && goes_through_proxy {
             if filter_matchers.is_empty() {
                 rules.push(dns_server_rule(&sets, &fake_tag));
@@ -1871,14 +2090,14 @@ fn build_dns(
                     "action": "route",
                     "server": fake_tag
                 }));
-                rules.push(dns_server_rule(&sets, &server.tag));
+                rules.push(server_rule);
             }
         } else {
-            rules.push(dns_server_rule(&sets, &server.tag));
+            rules.push(server_rule);
         }
     }
 
-    if fake_enabled && model.work_mode == crate::model::WorkMode::Direct {
+    if direct_fakeip {
         for matcher in &filter_matchers {
             let mut rule = matcher.clone();
             if let Some(obj) = rule.as_object_mut() {
@@ -1890,12 +2109,15 @@ fn build_dns(
         rules.push(json!({"query_type": ["A", "AAAA"], "action": "route", "server": fake_tag}));
     }
 
-    let dns = json!({
+    let mut dns = json!({
         "servers": servers,
         "rules": rules,
         "final": final_tag,
         "strategy": strategy
     });
+    if model.dns.independent_cache && !is_singbox_at_least(core_version, 1, 15) {
+        dns["independent_cache"] = json!(true);
+    }
     (dns, local_tag)
 }
 
@@ -2722,6 +2944,7 @@ mod tests {
         entry.tls.reality = Some(RealityOptions {
             public_key: crate::util::encode_base64(&[1; 32]),
             short_id: "0011".into(),
+            ..Default::default()
         });
         let entry = entry.clone();
         let mut exit = Node::new("TUIC", Protocol::Tuic, "exit.test", 8443);
@@ -3022,5 +3245,221 @@ mod tests {
                     .and_then(|v| v.as_array())
                     .is_some_and(|a| a.iter().any(|v| v.as_str() == Some("keep.example")))
         }));
+    }
+
+    #[test]
+    fn phase1_singbox_version_gates_rule_sets_and_tun_stack() {
+        let (mut model, mut settings, mut ctx) = sample();
+        settings.tun_enabled = true;
+        model.inbounds.push(crate::model::Inbound::new(
+            "tun-in",
+            crate::model::InboundKind::Tun,
+            0,
+        ));
+        model.routing.rule_sets.push(crate::model::RuleSet {
+            id: "rs-test".into(),
+            tag: "custom-phase1".into(),
+            url: "https://rules.example.org/custom-phase1.srs".into(),
+            format: crate::model::RuleSetFormat::Binary,
+            download_detour: true,
+            update_interval_hours: 12,
+        });
+        model.routing.rules.push(crate::model::RouteRule::new(
+            "custom-rs",
+            crate::model::Matchers {
+                rule_sets: vec!["custom-phase1".into()],
+                ..Default::default()
+            },
+            crate::model::RouteAction::direct(),
+        ));
+
+        // Legacy < 1.14 uses download_detour and retains TUN stack + independent_cache.
+        ctx.core_version = Some(semver::Version::new(1, 13, 8));
+        let v13 = SingBoxAdapter.compile(&model, &settings, &ctx).unwrap();
+        let tun_13 = v13.json["inbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["type"] == "tun")
+            .unwrap();
+        assert!(tun_13.get("stack").is_some());
+        assert_eq!(v13.json["dns"]["independent_cache"], true);
+        let rs_13 = v13.json["route"]["rule_set"].as_array().unwrap();
+        let rs_priv_13 = rs_13.iter().find(|r| r["tag"] == "custom-phase1").unwrap();
+        assert_eq!(rs_priv_13["download_detour"], "group-proxy");
+        assert!(rs_priv_13.get("http_client").is_none());
+
+        // 1.14.4 uses http_client.detour and retains stack + independent_cache.
+        ctx.core_version = Some(semver::Version::new(1, 14, 4));
+        let v14 = SingBoxAdapter.compile(&model, &settings, &ctx).unwrap();
+        let tun_14 = v14.json["inbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["type"] == "tun")
+            .unwrap();
+        assert!(tun_14.get("stack").is_some());
+        assert_eq!(v14.json["dns"]["independent_cache"], true);
+        let rs_priv_14 = v14.json["route"]["rule_set"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["tag"] == "custom-phase1")
+            .unwrap();
+        assert_eq!(rs_priv_14["http_client"]["detour"], "group-proxy");
+        assert!(rs_priv_14.get("download_detour").is_none());
+
+        // 1.15.0-alpha.17 uses http_client.detour and omits deprecated TUN stack & independent_cache.
+        ctx.core_version = Some(semver::Version::parse("1.15.0-alpha.17").unwrap());
+        let v15 = SingBoxAdapter.compile(&model, &settings, &ctx).unwrap();
+        let tun_15 = v15.json["inbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["type"] == "tun")
+            .unwrap();
+        assert!(tun_15.get("stack").is_none());
+        assert!(v15.json["dns"].get("independent_cache").is_none());
+    }
+
+    #[test]
+    fn phase1_singbox_uot_hy2_ports_dns_extras_and_xray_exclusions() {
+        let (mut model, settings, mut ctx) = sample();
+        model.dns.fake_ip = false;
+
+        let mut ss = Node::new("SS-UoT", Protocol::Shadowsocks, "ss.example.com", 8388);
+        ss.credentials.method = Some("aes-256-gcm".into());
+        ss.credentials.password = Some("pw".into());
+        ss.udp_over_tcp = true;
+
+        let mut hy2 = Node::new("Hy2-Hop", Protocol::Hysteria2, "hy2.example.com", 8443);
+        hy2.credentials.password = Some("hy2-pw".into());
+        hy2.credentials.server_ports = vec!["20000:30000".into(), "40000".into()];
+        hy2.credentials.hop_interval_secs = Some(20);
+        hy2.credentials.up_mbps = Some(40);
+        hy2.credentials.down_mbps = Some(150);
+
+        let mut xhttp_node = Node::new("XHTTP-Only", Protocol::Vless, "x.example.com", 443);
+        xhttp_node.credentials.uuid = Some("22222222-2222-3333-4444-555555555555".into());
+        xhttp_node.tls.enabled = true;
+        xhttp_node.transport = Transport::Xhttp {
+            path: "/split".into(),
+            host: None,
+            mode: crate::model::XhttpMode::StreamUp,
+            headers: std::collections::BTreeMap::new(),
+            extra: None,
+        };
+
+        let mut kcp_node = Node::new("mKCP-Only", Protocol::Vmess, "k.example.com", 20000);
+        kcp_node.credentials.uuid = Some("33333333-2222-3333-4444-555555555555".into());
+        kcp_node.transport = Transport::Kcp {
+            seed: Some("s".into()),
+            header_type: Some("dtls".into()),
+            header_domain: None,
+            mtu: None,
+            tti: None,
+            uplink_capacity: None,
+            downlink_capacity: None,
+            congestion: None,
+        };
+
+        let mut enc_node = Node::new("VLESS-Enc", Protocol::Vless, "e.example.com", 443);
+        enc_node.credentials.uuid = Some("44444444-2222-3333-4444-555555555555".into());
+        enc_node.credentials.vless_encryption = Some("mlkem768x25519plus.native.example".into());
+
+        // Add spiderX / pqv onto default node to check Reality warning.
+        model.nodes[0].tls.reality = Some(crate::model::RealityOptions {
+            public_key: "pbk".into(),
+            short_id: "01".into(),
+            spider_x: Some("/custom".into()),
+            mldsa65_verify: Some("pqv".into()),
+        });
+
+        model.add_nodes([
+            ss.clone(),
+            hy2.clone(),
+            xhttp_node.clone(),
+            kcp_node.clone(),
+            enc_node.clone(),
+        ]);
+
+        if let Some(cn) = model.dns.servers.iter_mut().find(|s| s.tag == "cn") {
+            cn.strategy = Some("prefer_ipv4".into());
+            cn.expect_ips = vec!["geoip:cn".into(), "geoip:private".into()];
+        }
+
+        ctx.core_version = Some(semver::Version::new(1, 14, 4));
+        let compiled = SingBoxAdapter.compile(&model, &settings, &ctx).unwrap();
+        let outs = compiled.json["outbounds"].as_array().unwrap();
+
+        let ss_out = outs.iter().find(|o| o["tag"] == ss.outbound_tag()).unwrap();
+        assert_eq!(
+            ss_out["udp_over_tcp"],
+            json!({"enabled": true, "version": 2})
+        );
+
+        let hy2_out = outs
+            .iter()
+            .find(|o| o["tag"] == hy2.outbound_tag())
+            .unwrap();
+        assert_eq!(
+            hy2_out["server_ports"],
+            json!(["20000:30000", "40000:40000"])
+        );
+        assert_eq!(hy2_out["hop_interval"], "20s");
+        assert_eq!(hy2_out["up_mbps"], 40);
+        assert_eq!(hy2_out["down_mbps"], 150);
+
+        assert!(!outs.iter().any(|o| o["tag"] == xhttp_node.outbound_tag()));
+        assert!(!outs.iter().any(|o| o["tag"] == kcp_node.outbound_tag()));
+        assert!(!outs.iter().any(|o| o["tag"] == enc_node.outbound_tag()));
+        assert!(compiled.warnings.iter().any(|w| w.contains("XHTTP")));
+        assert!(compiled.warnings.iter().any(|w| w.contains("mKCP")));
+        assert!(
+            compiled
+                .warnings
+                .iter()
+                .any(|w| w.contains("VLESS Encryption"))
+        );
+        assert!(compiled.warnings.iter().any(|w| w.contains("spiderX")));
+
+        assert!(
+            compiled.json["route"]["rule_set"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|rs| rs["tag"] == "geoip-cn")
+        );
+        let cn_rule = compiled.json["dns"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["server"] == "cn")
+            .unwrap();
+        assert_eq!(cn_rule["action"], "route");
+        assert_eq!(cn_rule["strategy"], "prefer_ipv4");
+        assert_eq!(cn_rule["ip_is_private"], true);
+
+        // Standalone probes must refuse XHTTP / mKCP / VLESS Encryption on sing-box.
+        assert!(super::super::compile_probe(CoreKind::SingBox, &xhttp_node, 18080).is_err());
+        assert!(super::super::compile_probe(CoreKind::SingBox, &kcp_node, 18081).is_err());
+        assert!(super::super::compile_probe(CoreKind::SingBox, &enc_node, 18082).is_err());
+
+        // sing-box 1.15 degrades legacy DNS expect_ips/strategy cleanly.
+        ctx.core_version = Some(semver::Version::new(1, 15, 0));
+        let compiled_15 = SingBoxAdapter.compile(&model, &settings, &ctx).unwrap();
+        assert!(
+            compiled_15
+                .warnings
+                .iter()
+                .any(|w| w.contains("expect_ips"))
+        );
+        let cn_rule_15 = compiled_15.json["dns"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["server"] == "cn")
+            .unwrap();
+        assert!(cn_rule_15.get("ip_is_private").is_none());
     }
 }

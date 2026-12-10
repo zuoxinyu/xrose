@@ -1439,4 +1439,175 @@ hosts:
         assert_eq!(res.nodes_added, 2);
         assert_eq!(target.nodes.len(), 2);
     }
+
+    #[test]
+    fn imports_phase1_xray_features_and_singbox_http_client_ruleset() {
+        let xray_json = r#"{
+            "dns": {
+                "clientIp": "203.0.113.0/24",
+                "servers": [
+                    {
+                        "address": "223.5.5.5",
+                        "domains": ["geosite:cn"],
+                        "expectIPs": ["geoip:cn"],
+                        "queryStrategy": "UseIPv4"
+                    },
+                    {
+                        "address": "https://dns.example/dns-query",
+                        "clientIp": "198.51.100.0/24"
+                    }
+                ]
+            },
+            "outbounds": [
+                {
+                    "tag": "hy2-xray",
+                    "protocol": "hysteria",
+                    "settings": {"version": 2, "address": "hy2.example.com", "port": 443},
+                    "streamSettings": {
+                        "network": "hysteria",
+                        "hysteriaSettings": {"version": 2, "auth": "hy2-auth"},
+                        "security": "tls",
+                        "tlsSettings": {"serverName": "hy2.example.com", "alpn": ["h3"]},
+                        "finalmask": {
+                            "udp": [
+                                {"type": "udphop", "settings": {"ports": "20000-30000,40000", "interval": 25}},
+                                {"type": "salamander", "settings": {"password": "mask-pw"}}
+                            ],
+                            "quicParams": {"congestion": "brutal", "brutalUp": "60 mbps", "brutalDown": "250 mbps"}
+                        }
+                    }
+                },
+                {
+                    "tag": "vless-xhttp",
+                    "protocol": "vless",
+                    "settings": {"vnext": [{"address": "x.example.com", "port": 443, "users": [{"id": "11111111-2222-3333-4444-555555555555", "encryption": "mlkem768x25519plus.native.demo"}]}]},
+                    "streamSettings": {
+                        "network": "xhttp",
+                        "xhttpSettings": {"path": "/split", "host": "cdn.example.com", "mode": "stream-one", "extra": {"scMaxEachPostBytes": 1000000}},
+                        "security": "reality",
+                        "realitySettings": {"publicKey": "pbk-x", "shortId": "12", "spiderX": "/sp", "mldsa65Verify": "pqv-x"}
+                    }
+                },
+                {
+                    "tag": "vmess-kcp",
+                    "protocol": "vmess",
+                    "settings": {"vnext": [{"address": "k.example.com", "port": 20000, "users": [{"id": "22222222-2222-3333-4444-555555555555"}]}]},
+                    "streamSettings": {
+                        "network": "kcp",
+                        "kcpSettings": {"mtu": 1350, "tti": 50, "uplinkCapacity": 10, "downlinkCapacity": 50, "congestion": true},
+                        "finalmask": {"udp": [{"type": "mkcp-legacy", "settings": {"header": "wechat-video", "seed": "seed-1"}}]}
+                    }
+                }
+            ],
+            "routing": {
+                "rules": [
+                    {"type": "field", "process": ["curl", "/usr/bin/custom-app"], "outboundTag": "hy2-xray"}
+                ]
+            }
+        }"#;
+        let prepared = prepare(xray_json, Some("xray.json".into())).unwrap();
+        let profile = &prepared.parsed.profiles[0];
+        assert!(
+            prepared
+                .summary()
+                .warnings
+                .iter()
+                .all(|w| !w.contains("hy2-xray"))
+        );
+
+        let hy2 = profile.nodes.iter().find(|n| n.name == "hy2-xray").unwrap();
+        assert_eq!(hy2.protocol, Protocol::Hysteria2);
+        assert_eq!(hy2.credentials.password.as_deref(), Some("hy2-auth"));
+        assert_eq!(hy2.credentials.server_ports, vec!["20000:30000", "40000"]);
+        assert_eq!(hy2.credentials.hop_interval_secs, Some(25));
+        assert_eq!(hy2.credentials.obfs.as_deref(), Some("salamander"));
+        assert_eq!(hy2.credentials.up_mbps, Some(60));
+        assert_eq!(hy2.credentials.down_mbps, Some(250));
+
+        let xhttp = profile
+            .nodes
+            .iter()
+            .find(|n| n.name == "vless-xhttp")
+            .unwrap();
+        assert_eq!(
+            xhttp.credentials.vless_encryption.as_deref(),
+            Some("mlkem768x25519plus.native.demo")
+        );
+        let reality = xhttp.tls.reality.as_ref().unwrap();
+        assert_eq!(reality.spider_x.as_deref(), Some("/sp"));
+        assert_eq!(reality.mldsa65_verify.as_deref(), Some("pqv-x"));
+        assert!(matches!(
+            &xhttp.transport,
+            crate::model::Transport::Xhttp { path, host: Some(h), mode, extra: Some(_), .. }
+                if path == "/split" && h == "cdn.example.com" && *mode == crate::model::XhttpMode::StreamOne
+        ));
+
+        let kcp = profile
+            .nodes
+            .iter()
+            .find(|n| n.name == "vmess-kcp")
+            .unwrap();
+        assert!(matches!(
+            &kcp.transport,
+            crate::model::Transport::Kcp {
+                seed: Some(s),
+                header_type: Some(ht),
+                mtu: Some(1350),
+                tti: Some(50),
+                uplink_capacity: Some(10),
+                downlink_capacity: Some(50),
+                congestion: Some(true),
+                ..
+            } if s == "seed-1" && ht == "wechat-video"
+        ));
+
+        let routing = profile.routing.as_ref().unwrap();
+        assert_eq!(routing.rules[0].matchers.process_names, vec!["curl"]);
+        assert_eq!(
+            routing.rules[0].matchers.process_paths,
+            vec!["/usr/bin/custom-app"]
+        );
+
+        let dns = profile.dns.as_ref().unwrap();
+        assert_eq!(dns.servers[0].expect_ips, vec!["geoip:cn"]);
+        assert_eq!(
+            dns.servers[0].client_subnet.as_deref(),
+            Some("203.0.113.0/24")
+        );
+        assert_eq!(dns.servers[0].strategy.as_deref(), Some("prefer_ipv4"));
+        assert_eq!(
+            dns.servers[1].client_subnet.as_deref(),
+            Some("198.51.100.0/24")
+        );
+
+        // Verify sing-box 1.14+ http_client.detour and rule strategy import.
+        let sb_json = r#"{
+            "dns": {
+                "servers": [
+                    {"type": "local", "tag": "local"},
+                    {"type": "udp", "tag": "cn", "server": "223.5.5.5"}
+                ],
+                "rules": [
+                    {"domain_suffix": ["example.cn"], "action": "route", "strategy": "ipv4_only", "server": "cn"}
+                ]
+            },
+            "outbounds": [{"type": "socks", "tag": "s1", "server": "s.example", "server_port": 1080}],
+            "route": {
+                "rule_set": [
+                    {"type": "remote", "tag": "custom-cn", "format": "binary", "url": "https://example.com/cn.srs", "http_client": {"detour": "direct"}, "update_interval": "24h"}
+                ],
+                "rules": [{"rule_set": ["custom-cn"], "outbound": "direct"}]
+            }
+        }"#;
+        let sb_prepared = prepare(sb_json, Some("sb14.json".into())).unwrap();
+        let sb_profile = &sb_prepared.parsed.profiles[0];
+        let rs = &sb_profile.routing.as_ref().unwrap().rule_sets[0];
+        assert!(!rs.download_detour);
+        assert_eq!(
+            sb_profile.dns.as_ref().unwrap().servers[1]
+                .strategy
+                .as_deref(),
+            Some("ipv4_only")
+        );
+    }
 }

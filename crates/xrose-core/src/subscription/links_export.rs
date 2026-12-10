@@ -74,8 +74,26 @@ fn export_vmess(node: &Node) -> Option<String> {
             host.as_deref().unwrap_or(""),
             path.as_str(),
         ),
+        Transport::Xhttp {
+            path, host, mode, ..
+        } => (
+            "xhttp",
+            mode.as_str(),
+            host.as_deref().unwrap_or(""),
+            path.as_str(),
+        ),
         Transport::Quic => ("quic", "", "", ""),
-        Transport::Kcp { seed } => ("kcp", seed.as_deref().unwrap_or("none"), "", ""),
+        Transport::Kcp {
+            seed,
+            header_type,
+            header_domain,
+            ..
+        } => (
+            "kcp",
+            header_type.as_deref().unwrap_or("none"),
+            header_domain.as_deref().unwrap_or(""),
+            seed.as_deref().unwrap_or(""),
+        ),
     };
     let value = serde_json::json!({
         "v": "2",
@@ -109,7 +127,15 @@ fn export_standard(node: &Node, scheme: &str) -> Option<String> {
     };
     let mut params: Vec<(String, String)> = Vec::new();
     if scheme == "vless" {
-        params.push(("encryption".into(), "none".into()));
+        params.push((
+            "encryption".into(),
+            node.credentials
+                .vless_encryption
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("none")
+                .to_string(),
+        ));
     }
     let security = if node.tls.reality.is_some() {
         "reality"
@@ -191,6 +217,28 @@ fn export_hysteria2(node: &Node) -> Option<String> {
             params.push(("obfs-password".into(), p.clone()));
         }
     }
+    if !node.credentials.server_ports.is_empty() {
+        let mport = node
+            .credentials
+            .server_ports
+            .iter()
+            .filter_map(|p| crate::model::Credentials::normalize_port_hop(p))
+            .map(|p| p.replace(':', "-"))
+            .collect::<Vec<_>>()
+            .join(",");
+        if !mport.is_empty() {
+            params.push(("mport".into(), mport));
+        }
+    }
+    if let Some(hop) = node.credentials.hop_interval_secs.filter(|v| *v > 0) {
+        params.push(("mportHopInt".into(), hop.to_string()));
+    }
+    if let Some(up) = node.credentials.up_mbps.filter(|v| *v > 0) {
+        params.push(("upmbps".into(), up.to_string()));
+    }
+    if let Some(down) = node.credentials.down_mbps.filter(|v| *v > 0) {
+        params.push(("downmbps".into(), down.to_string()));
+    }
     Some(format!(
         "hysteria2://{}@{}:{}?{}#{}",
         percent_encode(&password),
@@ -263,6 +311,12 @@ fn push_tls_params(node: &Node, params: &mut Vec<(String, String)>) {
         if !reality.short_id.is_empty() {
             params.push(("sid".into(), reality.short_id.clone()));
         }
+        if let Some(spx) = reality.spider_x.as_deref().filter(|s| !s.is_empty()) {
+            params.push(("spx".into(), spx.to_string()));
+        }
+        if let Some(pqv) = reality.mldsa65_verify.as_deref().filter(|s| !s.is_empty()) {
+            params.push(("pqv".into(), pqv.to_string()));
+        }
     }
 }
 
@@ -294,11 +348,41 @@ fn push_transport_params(node: &Node, params: &mut Vec<(String, String)>) {
                 params.push(("host".into(), host.clone()));
             }
         }
+        Transport::Xhttp {
+            path,
+            host,
+            mode,
+            extra,
+            ..
+        } => {
+            params.push(("type".into(), "xhttp".into()));
+            params.push(("path".into(), path.clone()));
+            if let Some(host) = host.as_deref().filter(|h| !h.is_empty()) {
+                params.push(("host".into(), host.to_string()));
+            }
+            if *mode != crate::model::XhttpMode::Auto {
+                params.push(("mode".into(), mode.as_str().into()));
+            }
+            if let Some(extra) = extra.as_ref().filter(|v| !v.is_null()) {
+                params.push(("extra".into(), extra.to_string()));
+            }
+        }
         Transport::Quic => params.push(("type".into(), "quic".into())),
-        Transport::Kcp { seed } => {
+        Transport::Kcp {
+            seed,
+            header_type,
+            header_domain,
+            ..
+        } => {
             params.push(("type".into(), "kcp".into()));
-            if let Some(seed) = seed {
-                params.push(("seed".into(), seed.clone()));
+            if let Some(ht) = header_type.as_deref().filter(|s| !s.is_empty()) {
+                params.push(("headerType".into(), ht.to_string()));
+            }
+            if let Some(hd) = header_domain.as_deref().filter(|s| !s.is_empty()) {
+                params.push(("host".into(), hd.to_string()));
+            }
+            if let Some(seed) = seed.as_deref().filter(|s| !s.is_empty()) {
+                params.push(("seed".into(), seed.to_string()));
             }
         }
     }
@@ -415,5 +499,82 @@ mod tests {
         node.credentials.password = Some("secret".into());
         let parsed = roundtrip(node);
         assert_eq!(parsed.credentials.password.as_deref(), Some("secret"));
+    }
+
+    #[test]
+    fn phase1_share_link_roundtrips_xhttp_vless_encryption_kcp_and_hy2() {
+        let mut vless = Node::new("XHTTP-VLESS", Protocol::Vless, "xhttp.example.com", 443);
+        vless.credentials.uuid = Some("11111111-2222-3333-4444-555555555555".into());
+        vless.credentials.vless_encryption = Some("mlkem768x25519plus.native.0rtt.test".into());
+        vless.tls.enabled = true;
+        vless.tls.server_name = Some("cdn.example.com".into());
+        vless.tls.reality = Some(crate::model::RealityOptions {
+            public_key: "pbk-test".into(),
+            short_id: "01ab".into(),
+            spider_x: Some("/crawl".into()),
+            mldsa65_verify: Some("pqv-test".into()),
+        });
+        vless.transport = Transport::Xhttp {
+            path: "/split".into(),
+            host: Some("edge.example.com".into()),
+            mode: crate::model::XhttpMode::PacketUp,
+            headers: Default::default(),
+            extra: Some(serde_json::json!({"noGRPCHeader": true})),
+        };
+        let vless_restored = roundtrip(vless.clone());
+        assert_eq!(
+            vless_restored.credentials.vless_encryption,
+            vless.credentials.vless_encryption
+        );
+        assert_eq!(vless_restored.tls.reality, vless.tls.reality);
+        assert!(matches!(
+            vless_restored.transport,
+            Transport::Xhttp {
+                path,
+                host: Some(h),
+                mode: crate::model::XhttpMode::PacketUp,
+                extra: Some(ext),
+                ..
+            } if path == "/split" && h == "edge.example.com" && ext["noGRPCHeader"] == true
+        ));
+
+        let mut kcp = Node::new("KCP-VLESS", Protocol::Vless, "kcp.example.com", 20000);
+        kcp.credentials.uuid = Some("22222222-2222-3333-4444-555555555555".into());
+        kcp.transport = Transport::Kcp {
+            seed: Some("seed-value".into()),
+            header_type: Some("dtls".into()),
+            header_domain: Some("kcp.example.com".into()),
+            mtu: None,
+            tti: None,
+            uplink_capacity: None,
+            downlink_capacity: None,
+            congestion: None,
+        };
+        let kcp_restored = roundtrip(kcp);
+        assert!(matches!(
+            kcp_restored.transport,
+            Transport::Kcp {
+                seed: Some(s),
+                header_type: Some(ht),
+                header_domain: Some(hd),
+                ..
+            } if s == "seed-value" && ht == "dtls" && hd == "kcp.example.com"
+        ));
+
+        let mut hy2 = Node::new("Hy2-Hop", Protocol::Hysteria2, "hy2.example.com", 443);
+        hy2.credentials.password = Some("pw".into());
+        hy2.credentials.server_ports = vec!["20000:30000".into(), "40000".into()];
+        hy2.credentials.hop_interval_secs = Some(25);
+        hy2.credentials.up_mbps = Some(50);
+        hy2.credentials.down_mbps = Some(200);
+        hy2.tls.enabled = true;
+        let hy2_restored = roundtrip(hy2);
+        assert_eq!(
+            hy2_restored.credentials.server_ports,
+            vec!["20000:30000", "40000"]
+        );
+        assert_eq!(hy2_restored.credentials.hop_interval_secs, Some(25));
+        assert_eq!(hy2_restored.credentials.up_mbps, Some(50));
+        assert_eq!(hy2_restored.credentials.down_mbps, Some(200));
     }
 }

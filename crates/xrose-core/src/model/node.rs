@@ -126,7 +126,7 @@ impl Protocol {
             return core.capabilities().anytls;
         }
         match core {
-            CoreKind::Xray => !matches!(self, Protocol::Hysteria2 | Protocol::Tuic),
+            CoreKind::Xray => !matches!(self, Protocol::Tuic),
             CoreKind::SingBox => true,
         }
     }
@@ -170,11 +170,16 @@ impl Network {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
 pub struct RealityOptions {
     pub public_key: String,
     #[serde(default)]
     pub short_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spider_x: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mldsa65_verify: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -184,9 +189,43 @@ pub struct TlsOptions {
     pub server_name: Option<String>,
     pub insecure: bool,
     pub alpn: Vec<String>,
-    /// uTLS fingerprint, e.g. `chrome`. Xray only.
+    /// uTLS fingerprint, e.g. `chrome`.
     pub fingerprint: Option<String>,
     pub reality: Option<RealityOptions>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum XhttpMode {
+    #[default]
+    Auto,
+    #[serde(rename = "packet-up", alias = "packet_up")]
+    PacketUp,
+    #[serde(rename = "stream-up", alias = "stream_up")]
+    StreamUp,
+    #[serde(rename = "stream-one", alias = "stream_one")]
+    StreamOne,
+}
+
+impl XhttpMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::PacketUp => "packet-up",
+            Self::StreamUp => "stream-up",
+            Self::StreamOne => "stream-one",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => Some(Self::Auto),
+            "packet-up" | "packet_up" => Some(Self::PacketUp),
+            "stream-up" | "stream_up" => Some(Self::StreamUp),
+            "stream-one" | "stream_one" => Some(Self::StreamOne),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -218,10 +257,36 @@ pub enum Transport {
         #[serde(default)]
         host: Option<String>,
     },
+    Xhttp {
+        #[serde(default = "default_ws_path")]
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+        #[serde(default)]
+        mode: XhttpMode,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        headers: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        extra: Option<serde_json::Value>,
+    },
     Quic,
     Kcp {
         #[serde(default)]
         seed: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        header_type: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        header_domain: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mtu: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tti: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        uplink_capacity: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        downlink_capacity: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        congestion: Option<bool>,
     },
 }
 
@@ -237,6 +302,7 @@ impl Transport {
             Transport::Grpc { .. } => "grpc",
             Transport::Http2 { .. } => "h2",
             Transport::HttpUpgrade { .. } => "httpupgrade",
+            Transport::Xhttp { .. } => "xhttp",
             Transport::Quic => "quic",
             Transport::Kcp { .. } => "kcp",
         }
@@ -251,11 +317,21 @@ pub struct Credentials {
     pub username: Option<String>,
     pub method: Option<String>,
     pub flow: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vless_encryption: Option<String>,
     pub alter_id: u32,
     pub plugin: Option<String>,
     pub plugin_opts: Option<String>,
     pub obfs: Option<String>,
     pub obfs_password: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub server_ports: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hop_interval_secs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub up_mbps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub down_mbps: Option<u32>,
     pub congestion_control: Option<String>,
     pub udp_relay_mode: Option<String>,
     pub wireguard: Option<WireguardOptions>,
@@ -265,12 +341,46 @@ pub struct Credentials {
 }
 
 impl Credentials {
+    pub fn has_vless_encryption(&self) -> bool {
+        self.vless_encryption.as_deref().is_some_and(|s| {
+            let trimmed = s.trim();
+            !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("none")
+        })
+    }
+
+    pub fn normalize_port_hop(raw: &str) -> Option<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some((a, b)) = trimmed.split_once('-').or_else(|| trimmed.split_once(':')) {
+            let start = a.trim().parse::<u16>().ok()?;
+            let end = b.trim().parse::<u16>().ok()?;
+            if start == 0 || end == 0 || start > end {
+                return None;
+            }
+            Some(format!("{start}:{end}"))
+        } else {
+            let port = trimmed.parse::<u16>().ok()?;
+            if port == 0 {
+                return None;
+            }
+            Some(port.to_string())
+        }
+    }
+
     /// Hash of the secret material, used for de-duplication without leaking it.
     pub fn secret_fingerprint(&self) -> String {
         let mut secret = String::new();
-        for v in [&self.uuid, &self.password, &self.username, &self.method]
-            .into_iter()
-            .flatten()
+        for v in [
+            &self.uuid,
+            &self.password,
+            &self.username,
+            &self.method,
+            &self.vless_encryption,
+        ]
+        .into_iter()
+        .flatten()
         {
             secret.push_str(v);
         }
@@ -388,6 +498,8 @@ pub struct Node {
     #[serde(default)]
     pub udp: bool,
     #[serde(default)]
+    pub udp_over_tcp: bool,
+    #[serde(default)]
     pub subscription_id: Option<String>,
     #[serde(default)]
     pub source: NodeSource,
@@ -418,6 +530,7 @@ impl Node {
             transport: Transport::default(),
             enabled: true,
             udp: true,
+            udp_over_tcp: false,
             subscription_id: None,
             source: NodeSource::Manual,
             sort: 0,
@@ -438,6 +551,7 @@ impl Node {
             transport: Transport::default(),
             enabled: true,
             udp: true,
+            udp_over_tcp: false,
             subscription_id: None,
             source: NodeSource::Manual,
             sort: 0,
@@ -527,7 +641,25 @@ impl Node {
         if self.is_chain() {
             return self.enabled && self.chain_hops.len() >= 2;
         }
-        self.enabled && self.protocol.supported_by(core) && !self.server.is_empty() && self.port > 0
+        if !self.enabled
+            || !self.protocol.supported_by(core)
+            || self.server.is_empty()
+            || self.port == 0
+        {
+            return false;
+        }
+        if core == crate::model::CoreKind::SingBox {
+            if matches!(
+                self.transport,
+                Transport::Xhttp { .. } | Transport::Kcp { .. }
+            ) {
+                return false;
+            }
+            if self.protocol == Protocol::Vless && self.credentials.has_vless_encryption() {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -543,18 +675,20 @@ pub enum TransportKind {
     Grpc,
     Http2,
     HttpUpgrade,
+    Xhttp,
     Quic,
     Kcp,
 }
 
 impl TransportKind {
-    pub fn all() -> [TransportKind; 5] {
+    pub fn all() -> [TransportKind; 6] {
         [
             TransportKind::Tcp,
             TransportKind::WebSocket,
             TransportKind::Grpc,
             TransportKind::Http2,
             TransportKind::HttpUpgrade,
+            TransportKind::Xhttp,
         ]
     }
 
@@ -565,6 +699,7 @@ impl TransportKind {
             TransportKind::Grpc => "grpc",
             TransportKind::Http2 => "h2",
             TransportKind::HttpUpgrade => "httpupgrade",
+            TransportKind::Xhttp => "xhttp",
             TransportKind::Quic => "quic",
             TransportKind::Kcp => "kcp",
         }
@@ -577,6 +712,7 @@ impl TransportKind {
             TransportKind::Grpc => "gRPC",
             TransportKind::Http2 => "HTTP/2",
             TransportKind::HttpUpgrade => "HTTPUpgrade",
+            TransportKind::Xhttp => "XHTTP",
             TransportKind::Quic => "QUIC",
             TransportKind::Kcp => "mKCP",
         }
@@ -589,6 +725,7 @@ impl TransportKind {
             "grpc" => Some(TransportKind::Grpc),
             "h2" | "http" | "http2" => Some(TransportKind::Http2),
             "httpupgrade" | "http-upgrade" => Some(TransportKind::HttpUpgrade),
+            "xhttp" | "splithttp" | "split-http" => Some(TransportKind::Xhttp),
             "quic" => Some(TransportKind::Quic),
             "kcp" | "mkcp" => Some(TransportKind::Kcp),
             _ => None,
@@ -602,6 +739,7 @@ impl TransportKind {
             Transport::Grpc { .. } => TransportKind::Grpc,
             Transport::Http2 { .. } => TransportKind::Http2,
             Transport::HttpUpgrade { .. } => TransportKind::HttpUpgrade,
+            Transport::Xhttp { .. } => TransportKind::Xhttp,
             Transport::Quic => TransportKind::Quic,
             Transport::Kcp { .. } => TransportKind::Kcp,
         }
@@ -628,6 +766,8 @@ pub struct NodeDraft {
     pub method: String,
     /// VLESS flow, e.g. `xtls-rprx-vision`.
     pub flow: String,
+    /// VLESS client encryption string (`none` or `mlkem768x25519plus...`).
+    pub vless_encryption: String,
     pub tls_enabled: bool,
     pub sni: String,
     /// Comma or whitespace separated ALPN list.
@@ -636,13 +776,25 @@ pub struct NodeDraft {
     pub insecure: bool,
     pub reality_public_key: String,
     pub reality_short_id: String,
+    pub reality_spider_x: String,
+    pub reality_mldsa65_verify: String,
     pub transport: TransportKind,
+    pub xhttp_mode: XhttpMode,
     pub transport_path: String,
     pub transport_host: String,
     pub transport_service_name: String,
     pub udp: bool,
+    pub udp_over_tcp: bool,
     /// Comma separated tags.
     pub tags: String,
+    pub kcp_header_type: String,
+    pub kcp_header_domain: String,
+    pub kcp_mtu: String,
+    pub kcp_tti: String,
+    pub kcp_uplink_capacity: String,
+    pub kcp_downlink_capacity: String,
+    pub kcp_congestion: bool,
+    pub kcp_seed: String,
     pub wireguard_private_key: String,
     pub wireguard_public_key: String,
     pub wireguard_pre_shared_key: String,
@@ -666,6 +818,7 @@ impl Default for NodeDraft {
             username: String::new(),
             method: String::new(),
             flow: String::new(),
+            vless_encryption: String::new(),
             tls_enabled: true,
             sni: String::new(),
             alpn: String::new(),
@@ -673,12 +826,24 @@ impl Default for NodeDraft {
             insecure: false,
             reality_public_key: String::new(),
             reality_short_id: String::new(),
+            reality_spider_x: String::new(),
+            reality_mldsa65_verify: String::new(),
             transport: TransportKind::Tcp,
+            xhttp_mode: XhttpMode::Auto,
             transport_path: "/".into(),
             transport_host: String::new(),
             transport_service_name: String::new(),
             udp: true,
+            udp_over_tcp: false,
             tags: String::new(),
+            kcp_header_type: String::new(),
+            kcp_header_domain: String::new(),
+            kcp_mtu: String::new(),
+            kcp_tti: String::new(),
+            kcp_uplink_capacity: String::new(),
+            kcp_downlink_capacity: String::new(),
+            kcp_congestion: false,
+            kcp_seed: String::new(),
             wireguard_private_key: String::new(),
             wireguard_public_key: String::new(),
             wireguard_pre_shared_key: String::new(),
@@ -694,16 +859,75 @@ impl Default for NodeDraft {
 
 impl From<&Node> for NodeDraft {
     fn from(node: &Node) -> Self {
-        let (path, host, service_name) = match &node.transport {
+        let (path, host, service_name, xhttp_mode) = match &node.transport {
             Transport::WebSocket { path, host, .. }
             | Transport::Http2 { path, host }
             | Transport::HttpUpgrade { path, host } => (
                 path.clone(),
                 host.clone().unwrap_or_default(),
                 String::new(),
+                XhttpMode::default(),
             ),
-            Transport::Grpc { service_name } => ("/".into(), String::new(), service_name.clone()),
-            _ => ("/".into(), String::new(), String::new()),
+            Transport::Xhttp {
+                path, host, mode, ..
+            } => (
+                path.clone(),
+                host.clone().unwrap_or_default(),
+                String::new(),
+                *mode,
+            ),
+            Transport::Grpc { service_name } => (
+                "/".into(),
+                String::new(),
+                service_name.clone(),
+                XhttpMode::default(),
+            ),
+            _ => (
+                "/".into(),
+                String::new(),
+                String::new(),
+                XhttpMode::default(),
+            ),
+        };
+        let (
+            kcp_seed,
+            kcp_header_type,
+            kcp_header_domain,
+            kcp_mtu,
+            kcp_tti,
+            kcp_uplink_capacity,
+            kcp_downlink_capacity,
+            kcp_congestion,
+        ) = match &node.transport {
+            Transport::Kcp {
+                seed,
+                header_type,
+                header_domain,
+                mtu,
+                tti,
+                uplink_capacity,
+                downlink_capacity,
+                congestion,
+            } => (
+                seed.clone().unwrap_or_default(),
+                header_type.clone().unwrap_or_default(),
+                header_domain.clone().unwrap_or_default(),
+                mtu.map(|v| v.to_string()).unwrap_or_default(),
+                tti.map(|v| v.to_string()).unwrap_or_default(),
+                uplink_capacity.map(|v| v.to_string()).unwrap_or_default(),
+                downlink_capacity.map(|v| v.to_string()).unwrap_or_default(),
+                congestion.unwrap_or(false),
+            ),
+            _ => (
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                false,
+            ),
         };
         let wg = node.credentials.wireguard.clone().unwrap_or_default();
         Self {
@@ -730,6 +954,11 @@ impl From<&Node> for NodeDraft {
             username: node.credentials.username.clone().unwrap_or_default(),
             method: node.credentials.method.clone().unwrap_or_default(),
             flow: node.credentials.flow.clone().unwrap_or_default(),
+            vless_encryption: node
+                .credentials
+                .vless_encryption
+                .clone()
+                .unwrap_or_default(),
             tls_enabled: node.tls.enabled,
             sni: node.tls.server_name.clone().unwrap_or_default(),
             alpn: node.tls.alpn.join(", "),
@@ -747,12 +976,34 @@ impl From<&Node> for NodeDraft {
                 .as_ref()
                 .map(|r| r.short_id.clone())
                 .unwrap_or_default(),
+            reality_spider_x: node
+                .tls
+                .reality
+                .as_ref()
+                .and_then(|r| r.spider_x.clone())
+                .unwrap_or_default(),
+            reality_mldsa65_verify: node
+                .tls
+                .reality
+                .as_ref()
+                .and_then(|r| r.mldsa65_verify.clone())
+                .unwrap_or_default(),
             transport: TransportKind::from_transport(&node.transport),
+            xhttp_mode,
             transport_path: path,
             transport_host: host,
             transport_service_name: service_name,
             udp: node.udp,
+            udp_over_tcp: node.udp_over_tcp,
             tags: node.tags.join(", "),
+            kcp_header_type,
+            kcp_header_domain,
+            kcp_mtu,
+            kcp_tti,
+            kcp_uplink_capacity,
+            kcp_downlink_capacity,
+            kcp_congestion,
+            kcp_seed,
         }
     }
 }
@@ -761,8 +1012,8 @@ impl NodeDraft {
     pub const VLESS_FLOWS: &[&str] = &["", "xtls-rprx-vision", "xtls-rprx-vision-udp443"];
 
     /// Updates editable parameters while retaining identity and fields absent from the form.
-    pub fn apply_to(&self, original: &Node, core: crate::model::CoreKind) -> crate::Result<Node> {
-        let mut node = self.into_node(core)?;
+    pub fn apply_to(&self, original: &Node, _core: crate::model::CoreKind) -> crate::Result<Node> {
+        let mut node = self.into_node_with_core(None)?;
         node.id = original.id.clone();
         node.enabled = original.enabled;
         node.subscription_id = original.subscription_id.clone();
@@ -781,6 +1032,7 @@ impl NodeDraft {
                 credentials.method = node.credentials.method;
             }
             credentials.flow = node.credentials.flow;
+            credentials.vless_encryption = node.credentials.vless_encryption;
             credentials.wireguard = node.credentials.wireguard;
             credentials.openvpn = node.credentials.openvpn;
             credentials.openconnect = node.credentials.openconnect;
@@ -792,7 +1044,26 @@ impl NodeDraft {
                 ) => {
                     *headers = old.clone();
                 }
-                (Transport::Kcp { seed }, Transport::Kcp { seed: old }) => *seed = old.clone(),
+                (
+                    Transport::Xhttp { headers, extra, .. },
+                    Transport::Xhttp {
+                        headers: old_headers,
+                        extra: old_extra,
+                        ..
+                    },
+                ) => {
+                    *headers = old_headers.clone();
+                    *extra = old_extra.clone();
+                }
+                (
+                    Transport::Kcp { congestion, .. },
+                    Transport::Kcp {
+                        congestion: old_congestion,
+                        ..
+                    },
+                ) if !self.kcp_congestion => {
+                    *congestion = *old_congestion;
+                }
                 _ => {}
             }
             // Imported HTTPS proxies can carry TLS even though the manual proxy form omits it.
@@ -804,6 +1075,13 @@ impl NodeDraft {
     }
 
     pub fn into_node(&self, core: crate::model::CoreKind) -> crate::error::Result<Node> {
+        self.into_node_with_core(Some(core))
+    }
+
+    fn into_node_with_core(
+        &self,
+        core: Option<crate::model::CoreKind>,
+    ) -> crate::error::Result<Node> {
         if self.protocol == Protocol::Chain {
             return Err(crate::error::Error::config("代理链请使用代理链编辑器创建"));
         }
@@ -826,12 +1104,36 @@ impl NodeDraft {
             return Err(crate::error::Error::other("端口必须是 1-65535"));
         }
         let protocol = self.protocol;
-        if !protocol.supported_by(core) {
-            return Err(crate::error::Error::other(format!(
-                "{} 不支持 {}，请切换到 sing-box 后再添加",
-                core.display_name(),
-                protocol.display_name()
-            )));
+        let vless_encryption = none_if_empty(self.vless_encryption.trim());
+        let has_vless_encryption = protocol == Protocol::Vless
+            && vless_encryption
+                .as_deref()
+                .is_some_and(|v| !v.eq_ignore_ascii_case("none"));
+        if let Some(core) = core {
+            if !protocol.supported_by(core) {
+                return Err(crate::error::Error::other(format!(
+                    "{} 不支持 {}，请切换到 sing-box 后再添加",
+                    core.display_name(),
+                    protocol.display_name()
+                )));
+            }
+            if core == crate::model::CoreKind::SingBox {
+                if self.transport == TransportKind::Xhttp {
+                    return Err(crate::error::Error::other(
+                        "sing-box 不支持 XHTTP 传输，请切换到 Xray 后再添加",
+                    ));
+                }
+                if self.transport == TransportKind::Kcp {
+                    return Err(crate::error::Error::other(
+                        "sing-box 不支持 mKCP 传输，请切换到 Xray 后再添加",
+                    ));
+                }
+                if has_vless_encryption {
+                    return Err(crate::error::Error::other(
+                        "sing-box 不支持 VLESS Encryption，请留空或切换到 Xray",
+                    ));
+                }
+            }
         }
 
         let mut node = Node::new(
@@ -846,6 +1148,8 @@ impl NodeDraft {
         );
         node.source = NodeSource::Manual;
         node.udp = self.udp;
+        node.udp_over_tcp =
+            self.udp_over_tcp && matches!(protocol, Protocol::Shadowsocks | Protocol::Socks);
         node.tags = split_list(&self.tags);
 
         // --- credentials ------------------------------------------------
@@ -863,6 +1167,7 @@ impl NodeDraft {
                         }
                         credentials.flow = Some(flow.to_string());
                     }
+                    credentials.vless_encryption = vless_encryption;
                 }
             }
             Protocol::Trojan | Protocol::Hysteria2 | Protocol::Anytls => {
@@ -944,6 +1249,8 @@ impl NodeDraft {
         // --- TLS / Reality ----------------------------------------------
         let reality_key = self.reality_public_key.trim();
         let reality_short = self.reality_short_id.trim();
+        let reality_spider_x = none_if_empty(self.reality_spider_x.trim());
+        let reality_mldsa65_verify = none_if_empty(self.reality_mldsa65_verify.trim());
         let mut tls = TlsOptions::default();
         if !protocol.is_plain_proxy() && protocol != Protocol::Wireguard {
             // Hysteria2/TUIC/AnyTLS require TLS; Reality also implies TLS.
@@ -961,7 +1268,11 @@ impl NodeDraft {
             tls.insecure = self.insecure;
             tls.alpn = split_list(&self.alpn);
             tls.fingerprint = none_if_empty(self.fingerprint.trim());
-            if !reality_key.is_empty() || !reality_short.is_empty() {
+            if !reality_key.is_empty()
+                || !reality_short.is_empty()
+                || reality_spider_x.is_some()
+                || reality_mldsa65_verify.is_some()
+            {
                 if reality_key.is_empty() {
                     return Err(crate::error::Error::other(
                         "Reality 需要填写公钥（public key），可从分享链接的 pbk 参数获取",
@@ -970,6 +1281,8 @@ impl NodeDraft {
                 tls.reality = Some(RealityOptions {
                     public_key: reality_key.to_string(),
                     short_id: reality_short.to_string(),
+                    spider_x: reality_spider_x,
+                    mldsa65_verify: reality_mldsa65_verify,
                 });
                 tls.enabled = true;
             }
@@ -997,8 +1310,27 @@ impl NodeDraft {
             }
             TransportKind::Http2 => Transport::Http2 { path, host },
             TransportKind::HttpUpgrade => Transport::HttpUpgrade { path, host },
+            TransportKind::Xhttp => Transport::Xhttp {
+                path,
+                host,
+                mode: self.xhttp_mode,
+                headers: BTreeMap::new(),
+                extra: None,
+            },
             TransportKind::Quic => Transport::Quic,
-            TransportKind::Kcp => Transport::Kcp { seed: None },
+            TransportKind::Kcp => Transport::Kcp {
+                seed: none_if_empty(self.kcp_seed.trim()),
+                header_type: none_if_empty(self.kcp_header_type.trim()),
+                header_domain: none_if_empty(self.kcp_header_domain.trim()),
+                mtu: parse_optional_positive_u32(&self.kcp_mtu, "mKCP MTU")?,
+                tti: parse_optional_positive_u32(&self.kcp_tti, "mKCP TTI")?,
+                uplink_capacity: parse_optional_u32(&self.kcp_uplink_capacity, "mKCP 上行带宽")?,
+                downlink_capacity: parse_optional_u32(
+                    &self.kcp_downlink_capacity,
+                    "mKCP 下行带宽",
+                )?,
+                congestion: self.kcp_congestion.then_some(true),
+            },
         };
         if matches!(
             protocol,
@@ -1084,6 +1416,25 @@ impl NodeDraft {
         }
         Ok(password.to_string())
     }
+}
+
+fn parse_optional_u32(raw: &str, label: &str) -> crate::error::Result<Option<u32>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    trimmed
+        .parse::<u32>()
+        .map(Some)
+        .map_err(|_| crate::error::Error::other(format!("{label} 必须是整数")))
+}
+
+fn parse_optional_positive_u32(raw: &str, label: &str) -> crate::error::Result<Option<u32>> {
+    let value = parse_optional_u32(raw, label)?;
+    if matches!(value, Some(0)) {
+        return Err(crate::error::Error::other(format!("{label} 必须大于 0")));
+    }
+    Ok(value)
 }
 
 fn none_if_empty(value: &str) -> Option<String> {
@@ -1361,9 +1712,23 @@ mod tests {
                 path: "/upgrade".into(),
                 host: None,
             },
+            Transport::Xhttp {
+                path: "/xhttp".into(),
+                host: Some("xhttp.example.com".into()),
+                mode: XhttpMode::PacketUp,
+                headers: BTreeMap::from([("X-Xhttp".into(), "1".into())]),
+                extra: Some(serde_json::json!({ "noGRPCHeader": true })),
+            },
             Transport::Quic,
             Transport::Kcp {
                 seed: Some("fixture-seed".into()),
+                header_type: Some("dtls".into()),
+                header_domain: Some("kcp.example.com".into()),
+                mtu: Some(1350),
+                tti: Some(50),
+                uplink_capacity: Some(10),
+                downlink_capacity: Some(50),
+                congestion: Some(true),
             },
         ];
         for transport in transports {
@@ -1377,6 +1742,8 @@ mod tests {
             node.tls.reality = Some(RealityOptions {
                 public_key: "fixture-key".into(),
                 short_id: "abcd".into(),
+                spider_x: Some("/spider".into()),
+                mldsa65_verify: Some("pqv-fixture".into()),
             });
             node.tags = vec!["tag with spaces".into(), "other".into()];
             node.source = NodeSource::Subscription;
@@ -1548,10 +1915,53 @@ mod tests {
             password: "secret".into(),
             ..Default::default()
         };
-        let node = draft.into_node(CoreKind::SingBox).unwrap();
-        assert!(node.tls.enabled, "Hysteria2 is always TLS");
-        let err = draft.into_node(CoreKind::Xray).unwrap_err().to_string();
+        let sb_node = draft.into_node(CoreKind::SingBox).unwrap();
+        assert!(sb_node.tls.enabled, "Hysteria2 is always TLS");
+        assert!(sb_node.usable_with(CoreKind::SingBox));
+        assert!(
+            draft
+                .into_node(CoreKind::Xray)
+                .unwrap()
+                .usable_with(CoreKind::Xray)
+        );
+
+        let tuic = NodeDraft {
+            protocol: Protocol::Tuic,
+            server: "tuic.example.com".into(),
+            port: 8443,
+            uuid: "11111111-2222-3333-4444-555555555555".into(),
+            password: "secret".into(),
+            ..Default::default()
+        };
+        assert!(tuic.into_node(CoreKind::SingBox).is_ok());
+        let err = tuic.into_node(CoreKind::Xray).unwrap_err().to_string();
         assert!(err.contains("sing-box"), "actionable hint: {err}");
+
+        let mut xhttp = vless_draft();
+        xhttp.transport = TransportKind::Xhttp;
+        xhttp.xhttp_mode = XhttpMode::PacketUp;
+        let xhttp_node = xhttp.into_node(CoreKind::Xray).unwrap();
+        assert!(xhttp_node.usable_with(CoreKind::Xray));
+        assert!(!xhttp_node.usable_with(CoreKind::SingBox));
+        let err = xhttp.into_node(CoreKind::SingBox).unwrap_err().to_string();
+        assert!(err.contains("Xray"), "actionable hint: {err}");
+
+        let mut kcp = vless_draft();
+        kcp.transport = TransportKind::Kcp;
+        kcp.tls_enabled = false;
+        kcp.kcp_header_type = "dtls".into();
+        let kcp_node = kcp.into_node(CoreKind::Xray).unwrap();
+        assert!(!kcp_node.usable_with(CoreKind::SingBox));
+        assert!(kcp.into_node(CoreKind::SingBox).is_err());
+
+        let mut encrypted = vless_draft();
+        encrypted.transport = TransportKind::Tcp;
+        encrypted.tls_enabled = false;
+        encrypted.vless_encryption = "mlkem768x25519plus.native.0rtt.example".into();
+        let enc_node = encrypted.into_node(CoreKind::Xray).unwrap();
+        assert!(enc_node.usable_with(CoreKind::Xray));
+        assert!(!enc_node.usable_with(CoreKind::SingBox));
+        assert!(encrypted.into_node(CoreKind::SingBox).is_err());
     }
 
     #[test]
