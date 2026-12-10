@@ -178,12 +178,50 @@ fn mac_route(value: &str) -> Option<String> {
         .map(|net| net.to_string())
 }
 
-pub fn set_dns(root: &Path, id: &str, suffix: &str, address: &str) -> Result<()> {
+pub fn install_ipv6_routes(interface: &str, cidrs: &[String]) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    for cidr in cidrs {
+        run("ip", &["-6", "route", "replace", cidr, "dev", interface])?;
+    }
+    #[cfg(target_os = "macos")]
+    for cidr in cidrs {
+        if run(
+            "/sbin/route",
+            &["-n", "add", "-inet6", "-net", cidr, "-interface", interface],
+        )
+        .is_err()
+        {
+            run(
+                "/sbin/route",
+                &[
+                    "-n",
+                    "change",
+                    "-inet6",
+                    "-net",
+                    cidr,
+                    "-interface",
+                    interface,
+                ],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum DnsUnixJournal {
+    WithInterface(String, String, String),
+    Legacy(String, String),
+}
+
+pub fn set_dns(root: &Path, id: &str, interface: &str, suffix: &str, address: &str) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
+        let _ = interface;
         let path = Path::new("/etc/resolver").join(suffix);
         let content = format!("# Xrose mesh {id}\nnameserver {address}\n");
-        crate::util::atomic_write_json(&root.join("dns-unix.json"), &(suffix, address))?;
+        crate::util::atomic_write_json(&root.join("dns-unix.json"), &(suffix, address, interface))?;
         std::fs::create_dir_all("/etc/resolver")?;
         use std::io::Write;
         match std::fs::OpenOptions::new()
@@ -202,19 +240,14 @@ pub fn set_dns(root: &Path, id: &str, suffix: &str, address: &str) -> Result<()>
     }
     #[cfg(target_os = "linux")]
     {
+        let _ = id;
         // Detect unavailable resolved before journaling an interface mutation,
         // so missing DNS integration can degrade to IP/proxy access.
         run("resolvectl", &["status"])?;
-        let profile = super::super::MeshProfile {
-            id: id.into(),
-            provider: super::super::MeshProvider::Tailscale,
-            ..Default::default()
-        };
-        let interface = profile.interface_name();
-        crate::util::atomic_write_json(&root.join("dns-unix.json"), &(suffix, address))?;
-        run("resolvectl", &["default-route", &interface, "no"])?;
-        run("resolvectl", &["domain", &interface, &format!("~{suffix}")])?;
-        run("resolvectl", &["dns", &interface, address])?;
+        crate::util::atomic_write_json(&root.join("dns-unix.json"), &(suffix, address, interface))?;
+        run("resolvectl", &["default-route", interface, "no"])?;
+        run("resolvectl", &["domain", interface, &format!("~{suffix}")])?;
+        run("resolvectl", &["dns", interface, address])?;
     }
     Ok(())
 }
@@ -224,7 +257,13 @@ pub fn cleanup_dns(root: &Path, id: &str) -> Result<()> {
     if !journal.exists() {
         return Ok(());
     }
-    let (suffix, address): (String, String) = serde_json::from_slice(&std::fs::read(&journal)?)?;
+    let parsed: DnsUnixJournal = serde_json::from_slice(&std::fs::read(&journal)?)?;
+    let (suffix, address, recorded_interface) = match parsed {
+        DnsUnixJournal::WithInterface(suffix, address, interface) => {
+            (suffix, address, Some(interface))
+        }
+        DnsUnixJournal::Legacy(suffix, address) => (suffix, address, None),
+    };
     if !super::super::coexist::valid_suffix(&suffix)
         || !address
             .parse::<std::net::IpAddr>()
@@ -234,6 +273,7 @@ pub fn cleanup_dns(root: &Path, id: &str) -> Result<()> {
     }
     #[cfg(target_os = "macos")]
     {
+        let _ = (id, recorded_interface);
         let path = Path::new("/etc/resolver").join(&suffix);
         if std::fs::read_to_string(&path).ok().as_deref()
             == Some(&format!("# Xrose mesh {id}\nnameserver {address}\n"))
@@ -243,12 +283,14 @@ pub fn cleanup_dns(root: &Path, id: &str) -> Result<()> {
     }
     #[cfg(target_os = "linux")]
     {
-        let interface = super::super::MeshProfile {
-            id: id.into(),
-            provider: super::super::MeshProvider::Tailscale,
-            ..Default::default()
-        }
-        .interface_name();
+        let interface = recorded_interface.unwrap_or_else(|| {
+            super::super::MeshProfile {
+                id: id.into(),
+                provider: super::super::MeshProvider::Tailscale,
+                ..Default::default()
+            }
+            .interface_name()
+        });
         if Path::new("/sys/class/net").join(&interface).exists() {
             run("resolvectl", &["revert", &interface])?;
         }
@@ -280,5 +322,21 @@ mod tests {
         assert_eq!(mac_route("fe80::%utun123/64"), Some("fe80::/64".into()));
         assert_eq!(mac_route("default"), Some("0.0.0.0/0".into()));
         assert!(mac_route("garbage").is_none());
+    }
+    #[test]
+    fn parses_legacy_and_interface_scoped_unix_dns_journals() {
+        let legacy: DnsUnixJournal =
+            serde_json::from_str(r#"["example.ts.net","127.0.0.153"]"#).unwrap();
+        assert!(matches!(
+            legacy,
+            DnsUnixJournal::Legacy(sfx, addr) if sfx == "example.ts.net" && addr == "127.0.0.153"
+        ));
+        let scoped: DnsUnixJournal =
+            serde_json::from_str(r#"["corp.et.net","127.0.0.154","xmet0001"]"#).unwrap();
+        assert!(matches!(
+            scoped,
+            DnsUnixJournal::WithInterface(sfx, addr, iface)
+                if sfx == "corp.et.net" && addr == "127.0.0.154" && iface == "xmet0001"
+        ));
     }
 }

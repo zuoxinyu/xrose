@@ -4,10 +4,17 @@ pub mod coexist;
 pub mod controller;
 pub mod driver;
 pub mod easytier;
+mod easytier_dns;
 mod easytier_exit;
 mod easytier_gateway;
 mod easytier_options;
-pub use easytier_options::{EasyTierDeviceOptions, EasyTierOptions, P2pPolicy, TcpAcceleration};
+pub use easytier_options::{
+    EasyTierAcl, EasyTierAclAction, EasyTierAclChainType, EasyTierAclGroup, EasyTierAclGroupView,
+    EasyTierAclProtocol, EasyTierAclRule, EasyTierAclView, EasyTierCompression,
+    EasyTierDeviceOptions, EasyTierEncryption, EasyTierOptions, EasyTierOptionsView,
+    EasyTierSecureMode, EasyTierSecureModeView, EasyTierVpnPortal, P2pPolicy, TcpAcceleration,
+    derive_x25519_public_key, generate_x25519_private_key, validate_x25519_public_key,
+};
 mod forwards;
 pub mod ipc;
 pub mod platform;
@@ -27,6 +34,11 @@ pub const DNS_ADDRESS: &str = if cfg!(target_os = "macos") {
     "127.0.0.1"
 } else {
     "127.0.0.153"
+};
+pub const EASYTIER_DNS_ADDRESS: &str = if cfg!(target_os = "macos") {
+    "127.0.0.1"
+} else {
+    "127.0.0.154"
 };
 pub const EASYTIER_VERSION: &str = "2.6.4";
 pub const TAILSCALE_CORE_VERSION: &str = "1.14.4";
@@ -138,6 +150,9 @@ pub struct MeshProfile {
     pub peers: Vec<String>,
     /// Empty selects automatic allocation. Otherwise an IPv4 host/prefix.
     pub ipv4: String,
+    /// Optional static virtual IPv6 host/prefix for EasyTier.
+    #[serde(default)]
+    pub ipv6: String,
     /// Explicit remote subnet allowlist. Never accepts a default route.
     pub remote_subnets: Vec<String>,
     pub control_url: String,
@@ -196,6 +211,7 @@ impl Default for MeshProfile {
             network_secret: MeshSecret::default(),
             peers: Vec::new(),
             ipv4: String::new(),
+            ipv6: String::new(),
             remote_subnets: Vec::new(),
             control_url: String::new(),
             exit_node: String::new(),
@@ -272,7 +288,7 @@ impl MeshProfile {
             for peer in &self.peers {
                 let u =
                     url::Url::parse(peer).map_err(|_| Error::config("EasyTier 入口地址无效"))?;
-                if !["tcp", "udp", "quic", "ws", "wss", "wg"].contains(&u.scheme())
+                if !["tcp", "udp", "quic", "ws", "wss", "wg", "faketcp"].contains(&u.scheme())
                     || u.host_str().is_none()
                     || !u.username().is_empty()
                     || u.password().is_some()
@@ -280,7 +296,47 @@ impl MeshProfile {
                     || u.fragment().is_some()
                 {
                     return Err(Error::config(
-                        "EasyTier 入口必须是 tcp/udp/quic/ws/wss/wg 地址，且不能包含用户凭据",
+                        "EasyTier 入口必须是 tcp/udp/quic/ws/wss/wg/faketcp 地址，且不能包含用户凭据",
+                    ));
+                }
+            }
+            let mut reserved_ports = Vec::new();
+            for listener in &self.easytier.listeners {
+                let (u, is_tcp_based) = easytier_options::valid_listener_url(listener)?;
+                let port = u.port().unwrap_or(0);
+                let protocol = if is_tcp_based {
+                    ForwardProtocol::Tcp
+                } else {
+                    ForwardProtocol::Udp
+                };
+                reserved_ports.push((protocol, port));
+            }
+            if self.easytier.vpn_portal.enabled {
+                if let Ok(listen) = self
+                    .easytier
+                    .vpn_portal
+                    .wireguard_listen
+                    .trim()
+                    .parse::<std::net::SocketAddr>()
+                {
+                    reserved_ports.push((ForwardProtocol::Udp, listen.port()));
+                }
+            }
+            for (protocol, port) in reserved_ports {
+                if (protocol == ForwardProtocol::Tcp
+                    && self.outbound_port != 0
+                    && port == self.outbound_port)
+                    || self
+                        .port_forwards
+                        .iter()
+                        .any(|rule| rule.protocol == protocol && rule.listen.port() == port)
+                    || self
+                        .service_forwards
+                        .iter()
+                        .any(|rule| rule.protocol == protocol && rule.port == port)
+                {
+                    return Err(Error::config(
+                        "EasyTier 监听或 VPN 门户端口与转发/出口端口冲突",
                     ));
                 }
             }
@@ -320,11 +376,31 @@ impl MeshProfile {
                 return Err(Error::config("虚拟 IPv4 必须是有效单播地址"));
             }
         }
-        for net in &self.remote_subnets {
-            let n = coexist::safe_network(net)?;
-            if self.provider == MeshProvider::EasyTier && n.addr().is_ipv6() {
-                return Err(Error::config("EasyTier 远端网段仅支持 IPv4"));
+        if !self.ipv6.is_empty() {
+            if self.provider == MeshProvider::Tailscale {
+                return Err(Error::config(
+                    "Tailscale 虚拟 IPv6 由控制服务器自动分配，请留空",
+                ));
             }
+            let ip = self
+                .ipv6
+                .parse::<ipnet::Ipv6Net>()
+                .map_err(|_| Error::config("虚拟 IPv6 格式应为地址/前缀"))?;
+            let v6 = ip.addr();
+            if ip.prefix_len() < 32
+                || v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+                || v6.to_ipv4_mapped().is_some()
+            {
+                return Err(Error::config(
+                    "虚拟 IPv6 必须是有效单播地址（前缀不少于 /32）",
+                ));
+            }
+        }
+        for net in &self.remote_subnets {
+            let _ = coexist::safe_network(net)?;
         }
         for net in &self.advertised_subnets {
             let net = coexist::safe_network(net)?;
@@ -347,10 +423,24 @@ impl MeshProfile {
             if self.provider == MeshProvider::EasyTier {
                 let ip = self
                     .exit_node
-                    .parse::<std::net::Ipv4Addr>()
-                    .map_err(|_| Error::config("EasyTier 出口节点必须是虚拟 IPv4 地址"))?;
-                if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() || ip.is_broadcast()
-                {
+                    .parse::<std::net::IpAddr>()
+                    .map_err(|_| Error::config("EasyTier 出口节点必须是虚拟 IPv4 或 IPv6 地址"))?;
+                let invalid = match ip {
+                    std::net::IpAddr::V4(v4) => {
+                        v4.is_unspecified()
+                            || v4.is_loopback()
+                            || v4.is_multicast()
+                            || v4.is_broadcast()
+                    }
+                    std::net::IpAddr::V6(v6) => {
+                        v6.is_unspecified()
+                            || v6.is_loopback()
+                            || v6.is_multicast()
+                            || (v6.segments()[0] & 0xffc0) == 0xfe80
+                            || v6.to_ipv4_mapped().is_some()
+                    }
+                };
+                if invalid {
                     return Err(Error::config("出口节点地址无效"));
                 }
             } else if self.exit_node.len() > 253
@@ -401,12 +491,16 @@ impl MeshProfile {
                     return Err(Error::config("服务转发不能指向自身监听地址"));
                 }
             }
+            if let Ok(address) = self.ipv6.parse::<ipnet::Ipv6Net>() {
+                if rule.target.ip() == std::net::IpAddr::V6(address.addr())
+                    && rule.target.port() == rule.port
+                {
+                    return Err(Error::config("服务转发不能指向自身监听地址"));
+                }
+            }
         }
         for (index, rule) in self.port_forwards.iter().enumerate() {
             rule.validate()?;
-            if self.provider == MeshProvider::EasyTier && rule.target.ip().is_ipv6() {
-                return Err(Error::config("EasyTier 转发目标仅支持 IPv4"));
-            }
             if (rule.listen.port() == self.outbound_port
                 && (rule.listen.ip().is_loopback() || rule.listen.ip().is_unspecified()))
                 || self.port_forwards[..index].iter().any(|other| {
@@ -450,12 +544,13 @@ impl MeshProfile {
             hostname: self.hostname.clone(),
             auto_connect: self.auto_connect,
             auto_reconnect: self.auto_reconnect,
-            easytier: self.easytier.clone(),
+            easytier: self.easytier.summary(),
             tailscale: self.tailscale.summary(),
             network_name: self.network_name.clone(),
             has_secret: !self.network_secret.0.is_empty(),
             peers: self.peers.clone(),
             ipv4: self.ipv4.clone(),
+            ipv6: self.ipv6.clone(),
             remote_subnets: self.remote_subnets.clone(),
             control_url: self.control_url.clone(),
             exit_node: self.exit_node.clone(),
@@ -569,13 +664,15 @@ pub struct MeshProfileView {
     #[serde(default = "crate::model::default_true")]
     pub auto_reconnect: bool,
     #[serde(default)]
-    pub easytier: EasyTierOptions,
+    pub easytier: EasyTierOptionsView,
     #[serde(default)]
     pub tailscale: TailscaleOptionsView,
     pub network_name: String,
     pub has_secret: bool,
     pub peers: Vec<String>,
     pub ipv4: String,
+    #[serde(default)]
+    pub ipv6: String,
     pub remote_subnets: Vec<String>,
     pub control_url: String,
     pub exit_node: String,
@@ -733,16 +830,34 @@ impl MeshPeer {
 
     /// First usable device address supported by the provider's dialer.
     pub fn dial_address(&self, provider: MeshProvider) -> Option<std::net::IpAddr> {
-        self.addresses
+        let valid = |ip: &std::net::IpAddr| {
+            let v6_invalid = match ip {
+                std::net::IpAddr::V4(_) => false,
+                std::net::IpAddr::V6(v6) => {
+                    (v6.segments()[0] & 0xffc0) == 0xfe80 || v6.to_ipv4_mapped().is_some()
+                }
+            };
+            !ip.is_unspecified()
+                && !ip.is_loopback()
+                && !ip.is_multicast()
+                && *ip != std::net::Ipv4Addr::BROADCAST
+                && !v6_invalid
+        };
+        let mut addrs = self
+            .addresses
             .iter()
             .filter_map(|s| s.parse::<std::net::IpAddr>().ok())
-            .find(|ip| {
-                !ip.is_unspecified()
-                    && !ip.is_loopback()
-                    && !ip.is_multicast()
-                    && *ip != std::net::Ipv4Addr::BROADCAST
-                    && (ip.is_ipv4() || provider == MeshProvider::Tailscale)
-            })
+            .filter(valid);
+        match provider {
+            MeshProvider::Tailscale => addrs.next(),
+            MeshProvider::EasyTier => {
+                let list: Vec<_> = addrs.collect();
+                list.iter()
+                    .copied()
+                    .find(|ip| ip.is_ipv4())
+                    .or_else(|| list.into_iter().next())
+            }
+        }
     }
 }
 
@@ -853,9 +968,18 @@ impl MeshSnapshot {
                 let profile = self.profiles.iter().find(|p| {
                     p.id == n.profile_id && p.provider == n.provider && !p.advertise_exit_node
                 });
-                n.peers
-                    .iter()
-                    .filter_map(move |peer| Some((profile?, peer, peer.exit_address(n.provider)?)))
+                let local_has_v6 = profile.is_some_and(|p| !p.ipv6.trim().is_empty())
+                    || n.addresses
+                        .iter()
+                        .any(|a| a.parse::<std::net::Ipv6Addr>().is_ok());
+                n.peers.iter().filter_map(move |peer| {
+                    let profile = profile?;
+                    let addr = peer.exit_address(n.provider)?;
+                    if n.provider == MeshProvider::EasyTier && addr.is_ipv6() && !local_has_v6 {
+                        return None;
+                    }
+                    Some((profile, peer, addr))
+                })
             })
     }
 }
@@ -1214,5 +1338,169 @@ mod tests {
         }
         p.tailscale.control_proxy = MeshSecret("socks5://127.0.0.1:1080".into());
         assert!(p.validate().is_ok());
+    }
+
+    #[test]
+    fn easytier_ipv6_portal_secure_mode_and_acl_validation_and_redaction() {
+        let priv_key = easytier_options::generate_x25519_private_key().unwrap();
+        let pub_key = easytier_options::derive_x25519_public_key(&priv_key).unwrap();
+        let peer_pub = easytier_options::derive_x25519_public_key(
+            &easytier_options::generate_x25519_private_key().unwrap(),
+        )
+        .unwrap();
+
+        let mut peer_public_keys = std::collections::BTreeMap::new();
+        peer_public_keys.insert("tcp://192.0.2.1:11010".into(), peer_pub);
+
+        let mut p = MeshProfile {
+            provider: MeshProvider::EasyTier,
+            network_name: "fixture-v6".into(),
+            network_secret: MeshSecret("fixture-net-secret".into()),
+            peers: vec!["faketcp://192.0.2.1:11010".into()],
+            ipv4: "10.126.126.2/24".into(),
+            ipv6: "fd00:126::2/64".into(),
+            remote_subnets: vec!["2001:db8:2::/48".into(), "192.168.50.0/24".into()],
+            exit_node: "fd00:126::1".into(),
+            port_forwards: vec![PortForward::parse("tcp://[::1]:8080/[fd00:126::3]:80").unwrap()],
+            easytier: EasyTierOptions {
+                data_compression: EasyTierCompression::Zstd,
+                encryption_algorithm: EasyTierEncryption::ChaCha20,
+                listeners: vec![
+                    "tcp://0.0.0.0:11010".into(),
+                    "udp://[::]:11010".into(),
+                    "faketcp://0.0.0.0:11012".into(),
+                ],
+                mapped_listeners: vec!["tcp://203.0.113.9:11010".into()],
+                relay_network_whitelist: vec!["office-*".into(), "branch".into()],
+                foreign_relay_bps_limit: Some(1024 * 1024),
+                magic_dns: true,
+                magic_dns_zone: "corp.et.net".into(),
+                vpn_portal: EasyTierVpnPortal {
+                    enabled: true,
+                    wireguard_listen: "0.0.0.0:22022".into(),
+                    client_cidr: "10.14.14.0/24".into(),
+                },
+                secure_mode: EasyTierSecureMode {
+                    enabled: true,
+                    private_key: MeshSecret(priv_key.clone()),
+                    clear_private_key: false,
+                },
+                peer_public_keys,
+                acl: EasyTierAcl {
+                    default_inbound: EasyTierAclAction::Drop,
+                    default_outbound: EasyTierAclAction::Allow,
+                    default_forward: EasyTierAclAction::Drop,
+                    groups: vec![EasyTierAclGroup {
+                        name: "ops".into(),
+                        secret: MeshSecret("group-secret-fixture".into()),
+                        member: true,
+                    }],
+                    rules: vec![EasyTierAclRule {
+                        name: "allow-ssh".into(),
+                        chain: EasyTierAclChainType::Inbound,
+                        action: EasyTierAclAction::Allow,
+                        priority: 500,
+                        enabled: true,
+                        stateful: true,
+                        protocol: EasyTierAclProtocol::Tcp,
+                        ports: vec!["22".into(), "8000-8080".into()],
+                        source_ports: vec![],
+                        source_ips: vec!["fd00:126::/64".into()],
+                        destination_ips: vec![],
+                        source_groups: vec!["ops".into()],
+                        destination_groups: vec![],
+                        rate_limit: 0,
+                        burst_limit: 0,
+                    }],
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(p.validate().is_ok());
+
+        let view = p.summary();
+        assert!(view.easytier.secure_mode.has_private_key);
+        assert_eq!(
+            view.easytier.secure_mode.public_key.as_deref(),
+            Some(pub_key.as_str())
+        );
+        assert!(view.easytier.acl.groups[0].has_secret);
+        let view_json = serde_json::to_string(&view).unwrap();
+        assert!(!view_json.contains(&priv_key));
+        assert!(!view_json.contains("group-secret-fixture"));
+        assert!(!format!("{p:?}").contains(&priv_key));
+        assert!(!format!("{p:?}").contains("group-secret-fixture"));
+
+        // IPv6 exit is exposed only when local profile/runtime has IPv6.
+        let ipv6_peer = MeshPeer {
+            id: "v6-exit".into(),
+            addresses: vec!["fd00:126::1".into()],
+            offers_exit: true,
+            online: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            ipv6_peer.exit_address(MeshProvider::EasyTier),
+            Some("fd00:126::1".parse().unwrap())
+        );
+        let mesh = MeshSnapshot {
+            profiles: vec![
+                MeshProfile {
+                    id: p.id.clone(),
+                    advertise_exit_node: false,
+                    ..Default::default()
+                }
+                .summary(),
+            ],
+            networks: vec![MeshRuntimeView {
+                profile_id: p.id.clone(),
+                provider: MeshProvider::EasyTier,
+                phase: MeshPhase::Connected,
+                peers: vec![ipv6_peer.clone()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(mesh.exits().count(), 0);
+        let mesh_v6 = MeshSnapshot {
+            profiles: vec![
+                MeshProfile {
+                    id: p.id.clone(),
+                    ipv6: "fd00:126::2/64".into(),
+                    advertise_exit_node: false,
+                    ..Default::default()
+                }
+                .summary(),
+            ],
+            ..mesh
+        };
+        assert_eq!(mesh_v6.exits().count(), 1);
+
+        // Rejection cases: reserved group name, bad IPv6, port conflict with VPN portal, Tailscale ipv6.
+        p.easytier.acl.groups[0].name = easytier::EXIT_GROUP.into();
+        assert!(p.validate().is_err());
+        p.easytier.acl.groups[0].name = "ops".into();
+
+        p.port_forwards
+            .push(PortForward::parse("udp://127.0.0.1:22022/10.126.126.9:53").unwrap());
+        assert!(p.validate().is_err());
+        p.port_forwards.pop();
+
+        p.ipv6 = "fe80::1/64".into();
+        assert!(p.validate().is_err());
+        p.ipv6 = "fd00:126::2/64".into();
+
+        p.advertised_subnets = vec!["2001:db8:3::/48".into()];
+        assert!(p.validate().is_err());
+        p.advertised_subnets.clear();
+        assert!(p.validate().is_ok());
+
+        let ts_v6 = MeshProfile {
+            provider: MeshProvider::Tailscale,
+            ipv6: "fd7a:115c:a1e0::1/128".into(),
+            ..Default::default()
+        };
+        assert!(ts_v6.validate().is_err());
     }
 }

@@ -232,6 +232,19 @@ impl RedactionRules {
     pub(crate) fn mesh_profile(&mut self, mesh: &MeshProfile) {
         self.secret(&mesh.network_secret.0);
         self.secret(&mesh.outbound_secret.0);
+        self.secret(&mesh.easytier.secure_mode.private_key.0);
+        for group in &mesh.easytier.acl.groups {
+            self.secret(&group.secret.0);
+        }
+        if mesh.provider == crate::mesh::MeshProvider::EasyTier
+            && mesh.easytier.vpn_portal.enabled
+            && !mesh.network_name.is_empty()
+        {
+            use base64::{Engine, prelude::BASE64_STANDARD};
+            let seed = format!("{}{}", mesh.network_name, mesh.network_secret.0);
+            let wg = easytier::tunnel::wireguard::WgConfig::new_for_portal(&seed, &seed);
+            self.secret(&BASE64_STANDARD.encode(wg.peer_secret_key()));
+        }
         self.secret(&mesh.tailscale.auth_key.0);
         self.secret(&mesh.tailscale.control_proxy.0);
         if let Ok(url) = url::Url::parse(mesh.tailscale.control_proxy.0.trim()) {
@@ -254,9 +267,23 @@ impl RedactionRules {
                 "$XROSE_TAILDROP",
             );
         }
-        for endpoint in &mesh.peers {
+        for endpoint in mesh
+            .peers
+            .iter()
+            .chain(&mesh.easytier.listeners)
+            .chain(&mesh.easytier.mapped_listeners)
+        {
             if let Ok(url) = url::Url::parse(endpoint)
                 && let Some(host) = url.host_str()
+                && host
+                    .trim_matches(['[', ']'])
+                    .parse::<IpAddr>()
+                    .is_ok_and(|ip| !ip.is_unspecified() && !ip.is_loopback())
+            {
+                self.host(host, true);
+            } else if let Ok(url) = url::Url::parse(endpoint)
+                && let Some(host) = url.host_str()
+                && host.trim_matches(['[', ']']).parse::<IpAddr>().is_err()
             {
                 self.host(host, true);
             }
@@ -581,5 +608,52 @@ mod tests {
         assert!(!out.contains("proxy%2Dpw"));
         assert!(!out.contains("proxy-pw"));
         assert!(!out.contains("ctrl-proxy.example.com"));
+    }
+
+    #[test]
+    fn redacts_easytier_secure_mode_acl_and_vpn_portal_secrets() {
+        use base64::{Engine, prelude::BASE64_STANDARD};
+        let priv_key = crate::mesh::generate_x25519_private_key().unwrap();
+        let portal_seed = "portal-netportal-net-secret";
+        let wg = easytier::tunnel::wireguard::WgConfig::new_for_portal(portal_seed, portal_seed);
+        let portal_client_key = BASE64_STANDARD.encode(wg.peer_secret_key());
+
+        let mut rules = RedactionRules::default();
+        rules.mesh_profile(&MeshProfile {
+            provider: crate::mesh::MeshProvider::EasyTier,
+            network_name: "portal-net".into(),
+            network_secret: MeshSecret("portal-net-secret".into()),
+            easytier: crate::mesh::EasyTierOptions {
+                vpn_portal: crate::mesh::EasyTierVpnPortal {
+                    enabled: true,
+                    wireguard_listen: "203.0.113.15:22022".into(),
+                    client_cidr: "10.14.14.0/24".into(),
+                },
+                secure_mode: crate::mesh::EasyTierSecureMode {
+                    enabled: true,
+                    private_key: MeshSecret(priv_key.clone()),
+                    clear_private_key: false,
+                },
+                acl: crate::mesh::EasyTierAcl {
+                    groups: vec![crate::mesh::EasyTierAclGroup {
+                        name: "ops".into(),
+                        secret: MeshSecret("acl-group-fixture-secret".into()),
+                        member: true,
+                    }],
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let r = rules.build().unwrap();
+        let raw = format!(
+            "priv={priv_key} acl=acl-group-fixture-secret wg={portal_client_key} ep=203.0.113.15:22022"
+        );
+        let out = r.message(&raw);
+        assert!(!out.contains(&priv_key));
+        assert!(!out.contains("acl-group-fixture-secret"));
+        assert!(!out.contains(&portal_client_key));
+        assert!(!out.contains("203.0.113.15"));
     }
 }

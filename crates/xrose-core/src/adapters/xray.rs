@@ -356,7 +356,23 @@ impl CoreAdapter for XrayAdapter {
         }
         if !ctx.mesh.dns.is_empty() {
             rules.push(json!({"type":"field","domain":ctx.mesh.dns.iter().map(|d|format!("domain:{}",d.suffix)).collect::<Vec<_>>(),"outboundTag":"direct"}));
-            rules.push(json!({"type":"field","ip":["127.0.0.153/32"],"outboundTag":"direct"}));
+            let mut dns_cidrs = Vec::new();
+            for resolver in &ctx.mesh.dns {
+                if let Ok(ip) = resolver.address.parse::<std::net::IpAddr>()
+                    && ip.is_loopback()
+                    && ip != std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+                    && ip != std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+                {
+                    let cidr = format!("{ip}/{}", if ip.is_ipv4() { 32 } else { 128 });
+                    if !dns_cidrs.contains(&cidr) {
+                        dns_cidrs.push(cidr);
+                    }
+                }
+            }
+            if dns_cidrs.is_empty() {
+                dns_cidrs.push("127.0.0.153/32".into());
+            }
+            rules.push(json!({"type":"field","ip":dns_cidrs,"outboundTag":"direct"}));
         }
         let tun_dns_tags: Vec<_> = model
             .inbounds
@@ -853,6 +869,16 @@ fn tun_inbound(
         excludes.extend(ctx.mesh.routes.iter().map(|r| r.cidr.clone()));
         if ctx.mesh.active {
             excludes.push("127.0.0.153/32".into());
+            excludes.push("127.0.0.154/32".into());
+            for resolver in &ctx.mesh.dns {
+                if let Ok(ip) = resolver.address.parse::<std::net::IpAddr>()
+                    && ip.is_loopback()
+                    && ip != std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+                    && ip != std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+                {
+                    excludes.push(format!("{ip}/{}", if ip.is_ipv4() { 32 } else { 128 }));
+                }
+            }
         }
         for cidr in excludes {
             let excluded = cidr

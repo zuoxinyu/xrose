@@ -322,6 +322,17 @@ impl CoreAdapter for SingBoxAdapter {
                         let mut excludes = inbound.tun.route_exclude_addresses.clone();
                         excludes.extend(ctx.mesh.routes.iter().map(|r| r.cidr.clone()));
                         excludes.push("127.0.0.153/32".into());
+                        excludes.push("127.0.0.154/32".into());
+                        for resolver in &ctx.mesh.dns {
+                            if let Ok(ip) = resolver.address.parse::<std::net::IpAddr>()
+                                && ip.is_loopback()
+                                && ip != std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+                                && ip != std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+                            {
+                                excludes
+                                    .push(format!("{ip}/{}", if ip.is_ipv4() { 32 } else { 128 }));
+                            }
+                        }
                         excludes.sort();
                         excludes.dedup();
                         tun["route_exclude_address"] = json!(excludes);
@@ -676,12 +687,26 @@ impl CoreAdapter for SingBoxAdapter {
             .collect();
         if !mesh_dns.is_empty() {
             // Each mesh resolves its own suffix before ordinary fake-IP rules.
+            let mut dns_cidrs = Vec::new();
             for (resolver, tag) in &mesh_dns {
                 rules.push(
                     json!({"domain_suffix":[resolver.suffix],"action":"resolve","server":tag}),
                 );
+                if let Ok(ip) = resolver.address.parse::<std::net::IpAddr>()
+                    && ip.is_loopback()
+                    && ip != std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+                    && ip != std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+                {
+                    let cidr = format!("{ip}/{}", if ip.is_ipv4() { 32 } else { 128 });
+                    if !dns_cidrs.contains(&cidr) {
+                        dns_cidrs.push(cidr);
+                    }
+                }
             }
-            rules.push(json!({"ip_cidr":["127.0.0.153/32"],"action":"route","outbound":"direct"}));
+            if dns_cidrs.is_empty() {
+                dns_cidrs.push("127.0.0.153/32".into());
+            }
+            rules.push(json!({"ip_cidr":dns_cidrs,"action":"route","outbound":"direct"}));
         }
         for (index, route) in ctx.mesh.routes.iter().enumerate() {
             let tag = format!("xrose-mesh-{index}");

@@ -1,4 +1,4 @@
-//! Bounded userspace exit forwarding into the authenticated local policy router.
+//! Bounded dual-stack userspace exit forwarding into the authenticated local policy router.
 //! Peer ACLs run before this filter. Captured traffic never uses host destination sockets.
 use super::{
     ExitBridge,
@@ -13,7 +13,7 @@ use easytier::{
 use std::{
     collections::HashMap,
     io,
-    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -26,6 +26,7 @@ use tokio_smoltcp::{self as stack, smoltcp};
 use tokio_util::task::AbortOnDropHandle;
 
 const STACK_ADDRESS: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 1);
+const STACK_ADDRESS_V6: Ipv6Addr = Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 1);
 const MAX_FLOWS: usize = 128;
 const MAX_DATAGRAM: usize = 8192;
 const MAX_FRAGMENTS: usize = 32;
@@ -37,7 +38,8 @@ type Input = (u32, Vec<u8>);
 
 struct Filter {
     input: mpsc::Sender<Input>,
-    address: Ipv4Addr,
+    address_v4: Option<Ipv4Addr>,
+    address_v6: Option<Ipv6Addr>,
 }
 #[async_trait::async_trait]
 impl PeerPacketFilter for Filter {
@@ -50,46 +52,71 @@ impl PeerPacketFilter for Filter {
         {
             return Some(packet);
         }
-        let dns = ipv4(packet.payload()).is_some_and(|ip| {
-            ip.destination == self.address
-                && matches!(ip.protocol, 6 | 17)
-                && ip.fragment_offset == 0
-                && ip.payload.get(2..4) == Some(&53u16.to_be_bytes())
+        let payload = packet.payload();
+        let dns_v4 = self.address_v4.is_some_and(|addr| {
+            ipv4(payload).is_some_and(|ip| {
+                ip.destination == addr
+                    && matches!(ip.protocol, 6 | 17)
+                    && ip.fragment_offset == 0
+                    && ip.payload.get(2..4) == Some(&53u16.to_be_bytes())
+            })
         });
-        if !header.is_exit_node() && !dns {
+        let dns_v6 = self.address_v6.is_some_and(|addr| {
+            ipv6(payload).is_some_and(|ip| {
+                ip.destination == addr
+                    && matches!(ip.protocol, 6 | 17)
+                    && ip.payload.get(2..4) == Some(&53u16.to_be_bytes())
+            })
+        });
+        if !header.is_exit_node() && !dns_v4 && !dns_v6 {
             return Some(packet);
         }
-        if packet.payload().len() <= MAX_DATAGRAM {
+        if payload.len() <= MAX_DATAGRAM {
             let _ = self
                 .input
-                .try_send((header.from_peer_id.get(), packet.payload().to_vec()));
+                .try_send((header.from_peer_id.get(), payload.to_vec()));
         }
-        // Queue saturation, unsupported protocols and malformed packets fail closed.
+        // Queue saturation, unsupported protocols, IPv6 extension headers, and malformed packets fail closed.
         None
     }
 }
 
 pub(super) struct Gateway {
     task: AbortOnDropHandle<()>,
-    address: Ipv4Addr,
+    address_v4: Option<Ipv4Addr>,
+    address_v6: Option<Ipv6Addr>,
 }
 impl Gateway {
     pub async fn start(
         peer: Arc<PeerManager>,
-        address: Ipv4Addr,
+        address_v4: Option<Ipv4Addr>,
+        address_v6: Option<Ipv6Addr>,
         bridge: ExitBridge,
     ) -> Result<Self> {
+        if address_v4.is_none() && address_v6.is_none() {
+            return Err(Error::config("EasyTier 虚拟地址未就绪"));
+        }
         bridge.validate()?;
         let (input, packets) = mpsc::channel(128);
-        peer.add_packet_process_pipeline(Box::new(Filter { input, address }))
-            .await;
+        peer.add_packet_process_pipeline(Box::new(Filter {
+            input,
+            address_v4,
+            address_v6,
+        }))
+        .await;
         Ok(Self {
             task: AbortOnDropHandle::new(tokio::spawn(run(peer, bridge, packets))),
-            address,
+            address_v4,
+            address_v6,
         })
     }
-    pub fn check_address(&self, address: Ipv4Addr) -> Result<()> {
-        if self.address != address || self.task.is_finished() {
+    pub fn check_addresses(
+        &self,
+        address_v4: Option<Ipv4Addr>,
+        address_v6: Option<Ipv6Addr>,
+    ) -> Result<()> {
+        if self.address_v4 != address_v4 || self.address_v6 != address_v6 || self.task.is_finished()
+        {
             return Err(Error::other(
                 "出口分流已停止或虚拟地址已变化，请重新连接组网",
             ));
@@ -102,8 +129,8 @@ impl Gateway {
 struct Flow {
     peer: u32,
     protocol: u8,
-    source: SocketAddrV4,
-    destination: SocketAddrV4,
+    source: SocketAddr,
+    destination: SocketAddr,
 }
 struct Slot {
     flow: Flow,
@@ -273,6 +300,54 @@ fn ipv4(data: &[u8]) -> Option<Ipv4<'_>> {
         payload: &data[header..total],
     })
 }
+
+struct Ipv6<'a> {
+    source: Ipv6Addr,
+    destination: Ipv6Addr,
+    protocol: u8,
+    total: usize,
+    payload: &'a [u8],
+}
+impl Ipv6<'_> {
+    fn sockets(&self) -> Option<(SocketAddrV6, SocketAddrV6)> {
+        let ports = self.payload.get(..4)?;
+        Some((
+            SocketAddrV6::new(self.source, u16::from_be_bytes([ports[0], ports[1]]), 0, 0),
+            SocketAddrV6::new(
+                self.destination,
+                u16::from_be_bytes([ports[2], ports[3]]),
+                0,
+                0,
+            ),
+        ))
+    }
+}
+
+/// Strictly fail-closed IPv6 parser: rejects any packet with IPv6 extension headers.
+fn ipv6(data: &[u8]) -> Option<Ipv6<'_>> {
+    if data.len() < 40 || data[0] >> 4 != 6 {
+        return None;
+    }
+    let payload_len = usize::from(u16::from_be_bytes([data[4], data[5]]));
+    let total = 40usize.checked_add(payload_len)?;
+    if total > data.len() || total > MAX_DATAGRAM {
+        return None;
+    }
+    let protocol = data[6];
+    if !matches!(protocol, 6 | 17) {
+        return None;
+    }
+    let src: [u8; 16] = data[8..24].try_into().ok()?;
+    let dst: [u8; 16] = data[24..40].try_into().ok()?;
+    Some(Ipv6 {
+        source: Ipv6Addr::from(src),
+        destination: Ipv6Addr::from(dst),
+        protocol,
+        total,
+        payload: &data[40..total],
+    })
+}
+
 fn checksum(data: &[u8]) -> u16 {
     let mut sum = 0u32;
     for word in data.chunks(2) {
@@ -347,29 +422,91 @@ fn rewrite(packet: &mut [u8], source: bool, address: Ipv4Addr, port: u16) -> Opt
     Some(())
 }
 
-async fn run(peer: Arc<PeerManager>, bridge: ExitBridge, mut packets: mpsc::Receiver<Input>) {
-    let (input, received) = mpsc::channel(64);
-    let (output, mut replies) = mpsc::channel(64);
+fn rewrite_v6(packet: &mut [u8], source: bool, address: Ipv6Addr, port: u16) -> Option<()> {
+    let ip = ipv6(packet)?;
+    let protocol = ip.protocol;
+    let minimum = if protocol == 6 {
+        20
+    } else if protocol == 17 {
+        8
+    } else {
+        return None;
+    };
+    if ip.payload.len() < minimum {
+        return None;
+    }
+    let address_offset = if source { 8 } else { 24 };
+    let port_offset = 40 + if source { 0 } else { 2 };
+    let check_offset = 40 + if protocol == 6 { 16 } else { 6 };
+    let original = u16::from_be_bytes([packet[check_offset], packet[check_offset + 1]]);
+    // RFC 8200 §8.1 prohibits zero UDP checksums in IPv6.
+    if protocol == 17 && original == 0 {
+        return None;
+    }
+    let value = adjust(
+        original,
+        &packet[address_offset..address_offset + 16],
+        &address.octets(),
+    );
+    let value = adjust(
+        value,
+        &packet[port_offset..port_offset + 2],
+        &port.to_be_bytes(),
+    );
+    let value = if protocol == 17 && value == 0 {
+        0xffff
+    } else {
+        value
+    };
+    packet[check_offset..check_offset + 2].copy_from_slice(&value.to_be_bytes());
+    packet[port_offset..port_offset + 2].copy_from_slice(&port.to_be_bytes());
+    packet[address_offset..address_offset + 16].copy_from_slice(&address.octets());
+    Some(())
+}
+
+fn make_exit_stack(
+    address: smoltcp::wire::IpCidr,
+    gateway: smoltcp::wire::IpAddress,
+    incoming: mpsc::Receiver<io::Result<Vec<u8>>>,
+    outgoing: mpsc::Sender<Vec<u8>>,
+) -> Arc<stack::Net> {
     let mut caps = smoltcp::phy::DeviceCapabilities::default();
     caps.medium = smoltcp::phy::Medium::Ip;
     caps.max_transmission_unit = 1280;
     caps.max_burst_size = Some(8);
     let mut interface = smoltcp::iface::Config::new(smoltcp::wire::HardwareAddress::Ip);
     interface.random_seed = uuid::Uuid::new_v4().as_u128() as u64;
-    let mut config = stack::NetConfig::new(
-        interface,
-        smoltcp::wire::IpCidr::new(STACK_ADDRESS.into(), 32),
-        vec![STACK_ADDRESS.into()],
-    );
+    let mut config = stack::NetConfig::new(interface, address, vec![gateway]);
     config.buffer_size = socket_buffers();
-    let net = Arc::new(stack::Net::new(
+    Arc::new(stack::Net::new(
         ChannelDevice {
-            incoming: received,
-            outgoing: tokio_util::sync::PollSender::new(output),
+            incoming,
+            outgoing: tokio_util::sync::PollSender::new(outgoing),
             caps,
         },
         config,
-    ));
+    ))
+}
+
+async fn run(peer: Arc<PeerManager>, bridge: ExitBridge, mut packets: mpsc::Receiver<Input>) {
+    let (input_v4, received_v4) = mpsc::channel(64);
+    let (output_v4, mut replies_v4) = mpsc::channel(64);
+    let net_v4 = make_exit_stack(
+        smoltcp::wire::IpCidr::new(STACK_ADDRESS.into(), 32),
+        STACK_ADDRESS.into(),
+        received_v4,
+        output_v4,
+    );
+
+    let (input_v6, received_v6) = mpsc::channel(64);
+    let (output_v6, mut replies_v6) = mpsc::channel(64);
+    let net_v6 = make_exit_stack(
+        smoltcp::wire::IpCidr::new(STACK_ADDRESS_V6.into(), 128),
+        STACK_ADDRESS_V6.into(),
+        received_v6,
+        output_v6,
+    );
+
     let mut flows = HashMap::<Flow, u16>::new();
     let mut slots = HashMap::<u16, Slot>::new();
     let mut reassembly = Reassembly::default();
@@ -378,41 +515,95 @@ async fn run(peer: Arc<PeerManager>, bridge: ExitBridge, mut packets: mpsc::Rece
     let mut next_port = 20000u16;
     let mut generation = 0u64;
     let mut cleanup = tokio::time::interval(Duration::from_secs(1));
+
+    let allocate_port = |slots: &HashMap<u16, Slot>, next: &mut u16| {
+        while slots.contains_key(next) {
+            *next = if *next == 60000 { 20000 } else { *next + 1 };
+        }
+        let port = *next;
+        *next = if *next == 60000 { 20000 } else { *next + 1 };
+        port
+    };
+
     loop {
         tokio::select! {
             packet = packets.recv() => {
                 let Some((sender, packet)) = packet else { break; };
-                let Some(mut packet) = reassembly.receive(sender, packet) else { continue; };
-                let Some(ip) = ipv4(&packet) else { continue; };
-                let Some((source, destination)) = ip.sockets() else { continue; };
-                let flow = Flow {peer: sender, source, destination, protocol: ip.protocol};
-                let port = if let Some(port) = flows.get(&flow) { *port } else {
-                    if slots.len() >= MAX_FLOWS { continue; }
-                    // Non-SYN TCP packets cannot create a fresh flow after its session ended.
-                    if flow.protocol == 6 && !ip.payload.get(13).is_some_and(|flags| flags & 0x12 == 2) { continue; }
-                    while slots.contains_key(&next_port) { next_port = if next_port == 60000 { 20000 } else { next_port + 1 }; }
-                    let port = next_port;
-                    next_port = if next_port == 60000 { 20000 } else { next_port + 1 };
-                    generation += 1;
-                    let id = generation;
-                    let address = SocketAddr::from((STACK_ADDRESS, port));
-                    let bridge = bridge.clone();
-                    if flow.protocol == 6 {
-                        let Ok(listener) = net.tcp_bind(address).await else { continue; };
-                        tasks.spawn(async move { let _ = tcp(listener, flow, bridge).await; (port, id) });
-                    } else {
-                        let Ok(socket) = net.udp_bind(address).await else { continue; };
-                        tasks.spawn(async move { let _ = udp(socket, flow, bridge).await; (port, id) });
+                match packet.first().map(|b| b >> 4) {
+                    Some(4) => {
+                        let Some(mut packet) = reassembly.receive(sender, packet) else { continue; };
+                        let Some(ip) = ipv4(&packet) else { continue; };
+                        let Some((source, destination)) = ip.sockets() else { continue; };
+                        let flow = Flow {
+                            peer: sender,
+                            source: SocketAddr::V4(source),
+                            destination: SocketAddr::V4(destination),
+                            protocol: ip.protocol,
+                        };
+                        let port = if let Some(port) = flows.get(&flow) { *port } else {
+                            if slots.len() >= MAX_FLOWS { continue; }
+                            // Non-SYN TCP packets cannot create a fresh flow after its session ended.
+                            if flow.protocol == 6 && !ip.payload.get(13).is_some_and(|flags| flags & 0x12 == 2) { continue; }
+                            let port = allocate_port(&slots, &mut next_port);
+                            generation += 1;
+                            let id = generation;
+                            let address = SocketAddr::from((STACK_ADDRESS, port));
+                            let bridge = bridge.clone();
+                            if flow.protocol == 6 {
+                                let Ok(listener) = net_v4.tcp_bind(address).await else { continue; };
+                                tasks.spawn(async move { let _ = tcp(listener, flow, bridge).await; (port, id) });
+                            } else {
+                                let Ok(socket) = net_v4.udp_bind(address).await else { continue; };
+                                tasks.spawn(async move { let _ = udp(socket, flow, bridge).await; (port, id) });
+                            }
+                            slots.insert(port, Slot { flow, generation: id, finished: None });
+                            flows.insert(flow, port);
+                            port
+                        };
+                        if rewrite(&mut packet, false, STACK_ADDRESS, port).is_some() {
+                            let _ = input_v4.try_send(Ok(packet));
+                        }
                     }
-                    slots.insert(port, Slot { flow, generation: id, finished: None });
-                    flows.insert(flow, port);
-                    port
-                };
-                if rewrite(&mut packet, false, STACK_ADDRESS, port).is_some() {
-                    let _ = input.try_send(Ok(packet));
+                    Some(6) => {
+                        let Some(ip) = ipv6(&packet) else { continue; };
+                        let total = ip.total;
+                        let Some((source, destination)) = ip.sockets() else { continue; };
+                        let flow = Flow {
+                            peer: sender,
+                            source: SocketAddr::V6(source),
+                            destination: SocketAddr::V6(destination),
+                            protocol: ip.protocol,
+                        };
+                        let tcp_syn = flow.protocol == 6
+                            && ip.payload.get(13).is_some_and(|flags| flags & 0x12 == 2);
+                        let port = if let Some(port) = flows.get(&flow) { *port } else {
+                            if slots.len() >= MAX_FLOWS { continue; }
+                            if flow.protocol == 6 && !tcp_syn { continue; }
+                            let port = allocate_port(&slots, &mut next_port);
+                            generation += 1;
+                            let id = generation;
+                            let address = SocketAddr::from((STACK_ADDRESS_V6, port));
+                            let bridge = bridge.clone();
+                            if flow.protocol == 6 {
+                                let Ok(listener) = net_v6.tcp_bind(address).await else { continue; };
+                                tasks.spawn(async move { let _ = tcp(listener, flow, bridge).await; (port, id) });
+                            } else {
+                                let Ok(socket) = net_v6.udp_bind(address).await else { continue; };
+                                tasks.spawn(async move { let _ = udp(socket, flow, bridge).await; (port, id) });
+                            }
+                            slots.insert(port, Slot { flow, generation: id, finished: None });
+                            flows.insert(flow, port);
+                            port
+                        };
+                        let mut packet = packet[..total].to_vec();
+                        if rewrite_v6(&mut packet, false, STACK_ADDRESS_V6, port).is_some() {
+                            let _ = input_v6.try_send(Ok(packet));
+                        }
+                    }
+                    _ => {}
                 }
             }
-            packet = replies.recv() => {
+            packet = replies_v4.recv() => {
                 let Some(mut packet) = packet else { break; };
                 let Some(ip) = ipv4(&packet) else { continue; };
                 let fragment = ip.fragment_key(0);
@@ -427,10 +618,28 @@ async fn run(peer: Arc<PeerManager>, bridge: ExitBridge, mut packets: mpsc::Rece
                     *port
                 };
                 let Some(slot) = slots.get(&port) else { continue; };
-                if ip.destination != *slot.flow.source.ip() || ip.protocol != slot.flow.protocol { continue; }
+                let SocketAddr::V4(flow_src) = slot.flow.source else { continue; };
+                let SocketAddr::V4(flow_dst) = slot.flow.destination else { continue; };
+                if ip.destination != *flow_src.ip() || ip.protocol != slot.flow.protocol { continue; }
                 let flow = slot.flow;
                 if !ip.more_fragments { outgoing_fragments.remove(&fragment); }
-                if rewrite(&mut packet, true, *flow.destination.ip(), flow.destination.port()).is_none() { continue; }
+                if rewrite(&mut packet, true, *flow_dst.ip(), flow_dst.port()).is_none() { continue; }
+                let mut packet = ZCPacket::new_with_payload(&packet);
+                packet.fill_peer_manager_hdr(peer.my_peer_id(), flow.peer, PacketType::Data as u8);
+                packet.mut_peer_manager_header().unwrap().set_no_proxy(true);
+                let _ = tokio::time::timeout(Duration::from_secs(1), peer.send_msg_for_proxy(packet, flow.peer)).await;
+            }
+            packet = replies_v6.recv() => {
+                let Some(mut packet) = packet else { break; };
+                let Some(ip) = ipv6(&packet) else { continue; };
+                let Some((source, _)) = ip.sockets() else { continue; };
+                let port = source.port();
+                let Some(slot) = slots.get(&port) else { continue; };
+                let SocketAddr::V6(flow_src) = slot.flow.source else { continue; };
+                let SocketAddr::V6(flow_dst) = slot.flow.destination else { continue; };
+                if ip.destination != *flow_src.ip() || ip.protocol != slot.flow.protocol { continue; }
+                let flow = slot.flow;
+                if rewrite_v6(&mut packet, true, *flow_dst.ip(), flow_dst.port()).is_none() { continue; }
                 let mut packet = ZCPacket::new_with_payload(&packet);
                 packet.fill_peer_manager_hdr(peer.my_peer_id(), flow.peer, PacketType::Data as u8);
                 packet.mut_peer_manager_header().unwrap().set_no_proxy(true);
@@ -469,14 +678,14 @@ async fn tcp(mut listener: stack::TcpListener, flow: Flow, bridge: ExitBridge) -
         .await
         .map_err(|_| failed())??;
     drop(listener);
-    if address != SocketAddr::V4(flow.source) {
+    if address != flow.source {
         return Err(failed());
     }
     let mut target = tokio::time::timeout(CONNECT_TIMEOUT, async {
         let mut target = TcpStream::connect(bridge.address()).await?;
         async_socks5::connect(
             &mut target,
-            SocketAddr::V4(flow.destination),
+            flow.destination,
             Some(Auth::new("xrose", bridge.password.0)),
         )
         .await
@@ -510,13 +719,13 @@ async fn udp(socket: stack::UdpSocket, flow: Flow, bridge: ExitBridge) -> io::Re
         tokio::select! {
             packet = socket.recv_from(&mut sent) => {
                 let (n, source) = packet?;
-                if source != SocketAddr::V4(flow.source) { continue; }
-                relay.send_to(&sent[..n], SocketAddr::V4(flow.destination)).await.map_err(|_| failed())?;
+                if source != flow.source { continue; }
+                relay.send_to(&sent[..n], flow.destination).await.map_err(|_| failed())?;
             }
             packet = relay.recv_from(&mut received) => {
                 let (n, source) = packet.map_err(|_| failed())?;
-                if source != AddrKind::Ip(SocketAddr::V4(flow.destination)) { continue; }
-                socket.send_to(&received[..n], SocketAddr::V4(flow.source)).await?;
+                if source != AddrKind::Ip(flow.destination) { continue; }
+                socket.send_to(&received[..n], flow.source).await?;
             }
             _ = tokio::time::sleep(UDP_IDLE) => break,
         }
@@ -552,6 +761,34 @@ mod tests {
         fix_ip_checksum(&mut packet);
         packet
     }
+
+    fn udp6_packet(payload: &[u8]) -> Vec<u8> {
+        let src: Ipv6Addr = "fd00:126::1".parse().unwrap();
+        let dst: Ipv6Addr = "2001:db8:5::5".parse().unwrap();
+        let udp_len = (8 + payload.len()) as u16;
+        let mut packet = vec![0; 48 + payload.len()];
+        packet[0] = 0x60;
+        packet[4..6].copy_from_slice(&udp_len.to_be_bytes());
+        packet[6] = 17;
+        packet[7] = 64;
+        packet[8..24].copy_from_slice(&src.octets());
+        packet[24..40].copy_from_slice(&dst.octets());
+        packet[40..42].copy_from_slice(&40000u16.to_be_bytes());
+        packet[42..44].copy_from_slice(&53u16.to_be_bytes());
+        packet[44..46].copy_from_slice(&udp_len.to_be_bytes());
+        packet[48..].copy_from_slice(payload);
+        let mut pseudo = Vec::new();
+        pseudo.extend_from_slice(&src.octets());
+        pseudo.extend_from_slice(&dst.octets());
+        pseudo.extend_from_slice(&(u32::from(udp_len)).to_be_bytes());
+        pseudo.extend_from_slice(&[0, 0, 0, 17]);
+        pseudo.extend_from_slice(&packet[40..]);
+        let sum = checksum(&pseudo);
+        let sum = if sum == 0 { 0xffff } else { sum };
+        packet[46..48].copy_from_slice(&sum.to_be_bytes());
+        packet
+    }
+
     fn fragments(packet: &[u8], size: usize) -> Vec<Vec<u8>> {
         let payload = &packet[20..];
         payload
@@ -579,6 +816,15 @@ mod tests {
         pseudo.extend([0, 17]);
         pseudo.extend((ip.payload.len() as u16).to_be_bytes());
         pseudo.extend(ip.payload);
+        checksum(&pseudo) == 0
+    }
+    fn valid_udp6(packet: &[u8]) -> bool {
+        let ip = ipv6(packet).unwrap();
+        let mut pseudo = Vec::new();
+        pseudo.extend_from_slice(&packet[8..40]);
+        pseudo.extend_from_slice(&(ip.payload.len() as u32).to_be_bytes());
+        pseudo.extend_from_slice(&[0, 0, 0, 17]);
+        pseudo.extend_from_slice(ip.payload);
         checksum(&pseudo) == 0
     }
 
@@ -611,6 +857,32 @@ mod tests {
     }
 
     #[test]
+    fn ipv6_translation_preserves_checksum_and_extension_headers_fail_closed() {
+        let original = udp6_packet(b"hello-v6");
+        assert!(valid_udp6(&original));
+        let mut translated = original.clone();
+        rewrite_v6(&mut translated, false, STACK_ADDRESS_V6, 20001).unwrap();
+        assert!(valid_udp6(&translated));
+        rewrite_v6(&mut translated, false, "2001:db8:5::5".parse().unwrap(), 53).unwrap();
+        assert_eq!(translated, original);
+
+        // Zero UDPv6 checksum must be rejected per RFC 8200.
+        let mut zero_csum = original.clone();
+        zero_csum[46..48].fill(0);
+        assert!(rewrite_v6(&mut zero_csum, false, STACK_ADDRESS_V6, 20001).is_none());
+
+        // Any IPv6 extension header must be dropped fail-closed.
+        for ext_proto in [0u8, 43, 44, 50, 51, 60] {
+            let mut ext = original.clone();
+            ext[6] = ext_proto;
+            assert!(
+                ipv6(&ext).is_none(),
+                "extension header {ext_proto} must fail closed"
+            );
+        }
+    }
+
+    #[test]
     fn fragment_translation_preserves_udp_checksum_and_rejects_overlap() {
         let original = udp_packet(&vec![42; 3000]);
         let mut reassembly = Reassembly::default();
@@ -638,7 +910,8 @@ mod tests {
         drop(receiver);
         let filter = Filter {
             input,
-            address: Ipv4Addr::new(192, 0, 2, 2),
+            address_v4: Some(Ipv4Addr::new(192, 0, 2, 2)),
+            address_v6: Some("fd00:126::2".parse().unwrap()),
         };
         let mut packet = ZCPacket::new_with_payload(&udp_packet(b"dns"));
         packet.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
@@ -647,6 +920,18 @@ mod tests {
             .unwrap()
             .set_exit_node(true);
         assert!(filter.try_process_packet_from_peer(packet).await.is_none());
+
+        // IPv6 exit packet with extension header is captured and dropped fail-closed.
+        let mut ext_v6 = udp6_packet(b"ext");
+        ext_v6[6] = 60;
+        let mut pkt_ext = ZCPacket::new_with_payload(&ext_v6);
+        pkt_ext.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+        pkt_ext
+            .mut_peer_manager_header()
+            .unwrap()
+            .set_exit_node(true);
+        assert!(filter.try_process_packet_from_peer(pkt_ext).await.is_none());
+
         let mut packet = ZCPacket::new_with_payload(&udp_packet(b"subnet"));
         packet.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
         assert!(filter.try_process_packet_from_peer(packet).await.is_some());
@@ -659,6 +944,8 @@ mod tests {
             password: super::super::MeshSecret("fixture-exit-secret".into()),
         };
         let password = bridge.password.0.clone();
+        let expected_v4: SocketAddr = "203.0.113.5:443".parse().unwrap();
+        let expected_v6: SocketAddr = "[2001:db8:5::5]:443".parse().unwrap();
         let task = tokio::spawn(async move {
             let mut tasks = JoinSet::new();
             loop {
@@ -669,7 +956,7 @@ mod tests {
                         tasks.spawn(async move {
                             let (command, destination) = super::super::service_gateway::read_request(&mut socket, &password).await.unwrap();
                             if command == 1 {
-                                assert_eq!(destination, "203.0.113.5:443".parse().unwrap());
+                                assert!(destination == expected_v4 || destination == expected_v6);
                                 socket.write_all(&[5,0,0,1,127,0,0,1,0,0]).await.unwrap();
                                 let mut body = [0; 4];
                                 socket.read_exact(&mut body).await.unwrap();
@@ -694,15 +981,22 @@ mod tests {
                                     _ = socket.read(&mut control) => break,
                                     packet = relay.recv_from(&mut buffer) => {
                                         let (n, peer) = packet.unwrap();
-                                        assert_eq!(&buffer[..10], &[0,0,0,1,203,0,113,5,0,53]);
-                                        if &buffer[10..n] == b"burst" {
-                                            for index in 0..32u8 {
-                                                let mut packet = buffer[..10].to_vec();
-                                                packet.extend(vec![index; 1200]);
-                                                relay.send_to(&packet, peer).await.unwrap();
-                                            }
-                                        } else {
+                                        if buffer[3] == 4 {
+                                            let dst6: Ipv6Addr = "2001:db8:5::5".parse().unwrap();
+                                            assert_eq!(&buffer[4..20], &dst6.octets());
+                                            assert_eq!(&buffer[20..22], &53u16.to_be_bytes());
                                             relay.send_to(&buffer[..n], peer).await.unwrap();
+                                        } else {
+                                            assert_eq!(&buffer[..10], &[0,0,0,1,203,0,113,5,0,53]);
+                                            if &buffer[10..n] == b"burst" {
+                                                for index in 0..32u8 {
+                                                    let mut packet = buffer[..10].to_vec();
+                                                    packet.extend(vec![index; 1200]);
+                                                    relay.send_to(&packet, peer).await.unwrap();
+                                                }
+                                            } else {
+                                                relay.send_to(&buffer[..n], peer).await.unwrap();
+                                            }
                                         }
                                     }
                                 }}
@@ -755,7 +1049,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn official_exit_frames_forward_bulk_tcp_and_udp_bursts_through_policy_socks() {
+    async fn official_exit_frames_forward_bulk_tcp_udp_and_ipv6_through_policy_socks() {
         use super::super::{
             MeshProfile, MeshSecret, easytier::configuration, easytier_gateway::GatewayRoute,
         };
@@ -764,12 +1058,13 @@ mod tests {
             peers::{create_packet_recv_chan, peer_manager::RouteAlgoType},
             tunnel::ring::create_ring_tunnel_pair,
         };
-        tokio::time::timeout(Duration::from_secs(20), async {
-            let profile = |address: &str| MeshProfile {
+        tokio::time::timeout(Duration::from_secs(25), async {
+            let profile = |v4: &str, v6: &str| MeshProfile {
                 network_name: "fixture".into(),
                 network_secret: MeshSecret("fixture".into()),
                 peers: vec!["tcp://192.0.2.254:11010".into()],
-                ipv4: address.into(),
+                ipv4: v4.into(),
+                ipv6: v6.into(),
                 ..Default::default()
             };
             let manager = |profile: &MeshProfile| {
@@ -780,8 +1075,8 @@ mod tests {
                 let (tx, rx) = create_packet_recv_chan();
                 (Arc::new(PeerManager::new(RouteAlgoType::Ospf, ctx, tx)), rx)
             };
-            let (local, _local_packets) = manager(&profile("192.0.2.1/24"));
-            let (remote, mut uncaptured) = manager(&profile("192.0.2.2/24"));
+            let (local, _local_packets) = manager(&profile("192.0.2.1/24", "fd00:126::1/64"));
+            let (remote, mut uncaptured) = manager(&profile("192.0.2.2/24", "fd00:126::2/64"));
             local.run().await.unwrap();
             remote.run().await.unwrap();
             let (a, b) = create_ring_tunnel_pair();
@@ -792,12 +1087,18 @@ mod tests {
             a.unwrap();
             b.unwrap();
             let (bridge, _policy) = policy_fixture().await;
-            let _exit = Gateway::start(remote.clone(), Ipv4Addr::new(192, 0, 2, 2), bridge)
-                .await
-                .unwrap();
+            let _exit = Gateway::start(
+                remote.clone(),
+                Some(Ipv4Addr::new(192, 0, 2, 2)),
+                Some("fd00:126::2".parse().unwrap()),
+                bridge,
+            )
+            .await
+            .unwrap();
             let gateway = super::super::easytier_gateway::Gateway::start(
                 local,
-                "192.0.2.1/24".into(),
+                Some("192.0.2.1/24".parse().unwrap()),
+                Some("fd00:126::1/64".parse().unwrap()),
                 0,
                 MeshSecret("fixture".into()),
                 GatewayRoute::SelectedExit,
@@ -805,6 +1106,8 @@ mod tests {
             .await
             .unwrap();
             gateway.set_exit_peer(Some(remote.my_peer_id()));
+
+            // IPv4 TCP
             let mut tcp = TcpStream::connect(gateway.listen).await.unwrap();
             async_socks5::connect(
                 &mut tcp,
@@ -817,6 +1120,21 @@ mod tests {
             let mut reply = [0; 4];
             tcp.read_exact(&mut reply).await.unwrap();
             assert_eq!(&reply, b"pong");
+
+            // IPv6 TCP through exit
+            let mut tcp6 = TcpStream::connect(gateway.listen).await.unwrap();
+            async_socks5::connect(
+                &mut tcp6,
+                "[2001:db8:5::5]:443".parse::<SocketAddr>().unwrap(),
+                Some(Auth::new("xrose", "fixture")),
+            )
+            .await
+            .unwrap();
+            tcp6.write_all(b"ping").await.unwrap();
+            tcp6.read_exact(&mut reply).await.unwrap();
+            assert_eq!(&reply, b"pong");
+
+            // Bulk IPv4 TCP
             let mut download = TcpStream::connect(gateway.listen).await.unwrap();
             async_socks5::connect(
                 &mut download,
@@ -826,9 +1144,6 @@ mod tests {
             .await
             .unwrap();
             download.write_all(b"bulk").await.unwrap();
-            // At 40 ms RTT the old 8 KiB windows need over 10 seconds for this
-            // round trip. Leave scheduling headroom for the larger, bounded
-            // windows on both gateways, which complete it in a few seconds.
             tokio::time::timeout(Duration::from_secs(8), async {
                 let mut body = vec![42; 1024 * 1024];
                 download.write_all(&body).await.unwrap();
@@ -838,6 +1153,8 @@ mod tests {
             })
             .await
             .expect("bulk TCP should not stall behind an 8 KiB window");
+
+            // IPv4 & IPv6 UDP ASSOCIATE through exit
             let control = TcpStream::connect(gateway.listen).await.unwrap();
             let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
             let address = socket.local_addr().unwrap();
@@ -849,10 +1166,17 @@ mod tests {
             )
             .await
             .unwrap();
+
+            let dest6 = "[2001:db8:5::5]:53".parse::<SocketAddr>().unwrap();
+            udp.send_to(b"hello-v6-udp", dest6).await.unwrap();
+            let mut reply = vec![0; 4000];
+            let (n, address) = udp.recv_from(&mut reply).await.unwrap();
+            assert_eq!(address, AddrKind::Ip(dest6));
+            assert_eq!(&reply[..n], b"hello-v6-udp");
+
             let body = vec![42; 3000];
             let destination = "203.0.113.5:53".parse::<SocketAddr>().unwrap();
             udp.send_to(&body, destination).await.unwrap();
-            let mut reply = vec![0; 4000];
             let (n, address) = udp.recv_from(&mut reply).await.unwrap();
             assert_eq!(address, AddrKind::Ip(destination));
             assert_eq!(&reply[..n], body);

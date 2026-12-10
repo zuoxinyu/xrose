@@ -89,6 +89,14 @@ fn portable_mesh(p: &MeshProfile) -> MeshProfile {
         network_name: p.network_name.clone(),
         easytier: super::super::EasyTierOptions {
             device: Default::default(),
+            listeners: Vec::new(),
+            mapped_listeners: Vec::new(),
+            vpn_portal: Default::default(),
+            secure_mode: super::super::EasyTierSecureMode {
+                enabled: p.easytier.secure_mode.enabled,
+                private_key: Default::default(),
+                clear_private_key: false,
+            },
             ..p.easytier.clone()
         },
         network_secret: p.network_secret.clone(),
@@ -497,8 +505,21 @@ impl Bundle {
                         }
                         value.auto_reconnect = old.auto_reconnect;
                         value.easytier.device = old.easytier.device.clone();
+                        value.easytier.listeners = old.easytier.listeners.clone();
+                        value.easytier.mapped_listeners = old.easytier.mapped_listeners.clone();
+                        value.easytier.vpn_portal = old.easytier.vpn_portal.clone();
+                        value.easytier.secure_mode.private_key =
+                            old.easytier.secure_mode.private_key.clone();
+                        if value.easytier.secure_mode.enabled
+                            && value.easytier.secure_mode.private_key.0.trim().is_empty()
+                        {
+                            value.easytier.secure_mode.private_key = super::super::MeshSecret(
+                                super::super::easytier_options::generate_x25519_private_key()?,
+                            );
+                        }
                         value.hostname = old.hostname.clone();
                         value.ipv4 = old.ipv4.clone();
+                        value.ipv6 = old.ipv6.clone();
                         value.exit_node = old.exit_node.clone();
                         value.outbound_port = old.outbound_port;
                         value.outbound_secret = old.outbound_secret.clone();
@@ -511,6 +532,13 @@ impl Bundle {
                         *old = value;
                     } else {
                         value.hostname = super::super::local_device_name();
+                        if value.easytier.secure_mode.enabled
+                            && value.easytier.secure_mode.private_key.0.trim().is_empty()
+                        {
+                            value.easytier.secure_mode.private_key = super::super::MeshSecret(
+                                super::super::easytier_options::generate_x25519_private_key()?,
+                            );
+                        }
                         value.validate()?;
                         networks.push(value);
                     }
@@ -625,16 +653,29 @@ mod tests {
             port: 18081,
             ..service
         });
+        let priv_key = crate::mesh::easytier_options::generate_x25519_private_key().unwrap();
         let local_services = local.service_forwards.clone();
         local.easytier.device.tcp_hole_punching = false;
+        local.easytier.listeners = vec!["tcp://0.0.0.0:11011".into()];
+        local.ipv6 = "fd00:126::2/64".into();
         source.easytier.latency_first = true;
         source.easytier.device.system_forwarding = true;
+        source.easytier.listeners = vec!["tcp://0.0.0.0:11010".into()];
+        source.easytier.vpn_portal.enabled = true;
+        source.easytier.secure_mode.enabled = true;
+        source.easytier.secure_mode.private_key = crate::mesh::MeshSecret(priv_key);
+        source.ipv6 = "fd00:126::1/64".into();
         let mut model = AppModel::default();
         let bundle = Bundle::capture(&model, &[], &[source], &Category::ALL.into());
         let Item::Network(shared) = &bundle.items[0] else {
             panic!("expected a network")
         };
         assert!(shared.easytier.latency_first && !shared.easytier.device.system_forwarding);
+        assert!(shared.easytier.listeners.is_empty());
+        assert!(!shared.easytier.vpn_portal.enabled);
+        assert!(shared.easytier.secure_mode.enabled);
+        assert!(shared.easytier.secure_mode.private_key.0.is_empty());
+        assert!(shared.ipv6.is_empty());
         assert!(shared.service_forwards.is_empty());
         assert_eq!(shared.hostname, "xrose");
         let mut local = vec![local];
@@ -650,6 +691,9 @@ mod tests {
         assert!(local[0].easytier.latency_first);
         assert_eq!(local[0].service_forwards, local_services);
         assert_eq!(local[0].hostname, "custom-receiver");
+        assert_eq!(local[0].easytier.listeners, ["tcp://0.0.0.0:11011"]);
+        assert_eq!(local[0].ipv6, "fd00:126::2/64");
+        assert!(!local[0].easytier.secure_mode.private_key.0.is_empty());
         assert!(
             !local[0].easytier.device.tcp_hole_punching
                 && !local[0].easytier.device.system_forwarding

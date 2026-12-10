@@ -5,12 +5,12 @@ use easytier::{
     common::config::{ConfigLoader, NetworkIdentity, PeerConfig, TomlConfigLoader},
     common::global_ctx::GlobalCtxEvent,
     instance::instance::Instance,
-    proto::acl::{Acl, AclV1, GroupIdentity, GroupInfo},
+    proto::acl::{Acl, AclV1, Action, Chain, ChainType, GroupIdentity, GroupInfo, Protocol, Rule},
 };
 
 // EasyTier 2.6 does not publish enable_exit_node in route capabilities.
 // Announce Xrose exits via a network-scoped, signed group membership.
-const EXIT_GROUP: &str = "xrose-exit-node-v1";
+pub(super) const EXIT_GROUP: &str = "xrose-exit-node-v1";
 
 pub fn configuration(p: &MeshProfile) -> Result<TomlConfigLoader> {
     p.validate()?;
@@ -31,15 +31,79 @@ pub fn configuration(p: &MeshProfile) -> Result<TomlConfigLoader> {
     c.set_peers(
         p.peers
             .iter()
-            .map(|p| {
+            .map(|peer| {
+                let uri = url::Url::parse(peer).map_err(|_| Error::config("入口地址无效"))?;
+                let peer_public_key = p
+                    .easytier
+                    .peer_public_keys
+                    .get(peer.trim())
+                    .or_else(|| p.easytier.peer_public_keys.get(uri.as_str()))
+                    .map(|k| k.trim().to_string())
+                    .filter(|k| !k.is_empty());
                 Ok(PeerConfig {
-                    uri: url::Url::parse(p).map_err(|_| Error::config("入口地址无效"))?,
-                    peer_public_key: None,
+                    uri,
+                    peer_public_key,
                 })
             })
             .collect::<Result<Vec<_>>>()?,
     );
-    c.set_listeners(Vec::new());
+    c.set_listeners(
+        p.easytier
+            .listeners
+            .iter()
+            .map(|l| {
+                url::Url::parse(l.trim()).map_err(|_| Error::config("EasyTier 监听地址格式无效"))
+            })
+            .collect::<Result<Vec<_>>>()?,
+    );
+    if !p.easytier.mapped_listeners.is_empty() {
+        let mapped =
+            easytier::common::config::parse_mapped_listener_urls(&p.easytier.mapped_listeners)
+                .map_err(|_| Error::config("EasyTier 映射监听地址格式无效"))?;
+        c.set_mapped_listeners(Some(mapped));
+    }
+    if !p.ipv6.trim().is_empty() {
+        let ipv6 = p
+            .ipv6
+            .trim()
+            .parse()
+            .map_err(|_| Error::config("EasyTier 虚拟 IPv6 地址格式无效"))?;
+        c.set_ipv6(Some(ipv6));
+    } else {
+        c.set_ipv6(None);
+    }
+    if p.easytier.vpn_portal.enabled {
+        let client_cidr = p
+            .easytier
+            .vpn_portal
+            .client_cidr
+            .trim()
+            .parse()
+            .map_err(|_| Error::config("VPN 门户客户端网段必须是有效 IPv4 CIDR"))?;
+        let wireguard_listen = p
+            .easytier
+            .vpn_portal
+            .wireguard_listen
+            .trim()
+            .parse::<std::net::SocketAddr>()
+            .map_err(|_| Error::config("WireGuard VPN 门户监听地址格式无效"))?;
+        c.set_vpn_portal_config(easytier::common::config::VpnPortalConfig {
+            client_cidr,
+            wireguard_listen,
+        });
+    }
+    if p.easytier.secure_mode.enabled {
+        let key = p.easytier.secure_mode.private_key.0.trim();
+        let processed = easytier::common::config::process_secure_mode_cfg(
+            easytier::proto::common::SecureModeConfig {
+                enabled: true,
+                local_private_key: (!key.is_empty()).then(|| key.to_string()),
+                local_public_key: None,
+            },
+        )
+        .map_err(|_| Error::config("EasyTier 安全模式 X25519 密钥配置无效"))?;
+        c.set_secure_mode(Some(processed));
+    }
     c.set_exit_nodes(if p.exit_node.is_empty() {
         Vec::new()
     } else {
@@ -62,11 +126,9 @@ pub fn configuration(p: &MeshProfile) -> Result<TomlConfigLoader> {
     c.set_routes(Some(
         p.remote_subnets
             .iter()
-            .map(|n| {
-                n.parse()
-                    .map_err(|_| Error::config("EasyTier 远端网段仅支持 IPv4"))
-            })
-            .collect::<Result<Vec<_>>>()?,
+            .filter(|n| n.parse::<ipnet::Ipv4Net>().is_ok())
+            .filter_map(|n| n.parse().ok())
+            .collect(),
     ));
     let mut flags = c.get_flags();
     flags.dev_name = p.interface_name();
@@ -104,29 +166,146 @@ pub fn configuration(p: &MeshProfile) -> Result<TomlConfigLoader> {
     flags.disable_upnp = !local.port_mapping;
     flags.enable_udp_broadcast_relay = local.udp_broadcast_relay;
     flags.enable_ipv6 = options.ipv6_transport;
-    flags.relay_network_whitelist = String::new();
+    flags.accept_dns = false;
+    flags.tld_dns_zone = p.easytier.effective_magic_dns_zone();
+    flags.data_compress_algo = match p.easytier.data_compression {
+        super::EasyTierCompression::None => easytier::proto::common::CompressionAlgoPb::None as i32,
+        super::EasyTierCompression::Zstd => easytier::proto::common::CompressionAlgoPb::Zstd as i32,
+    };
+    flags.encryption_algorithm = p.easytier.encryption_algorithm.as_str().to_string();
+    flags.relay_network_whitelist = p
+        .easytier
+        .relay_network_whitelist
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    flags.foreign_relay_bps_limit = p.easytier.foreign_relay_bps_limit.unwrap_or(u64::MAX);
+    flags.disable_relay_data = local.disable_relay_data;
     flags.bind_device = local.bind_physical;
     c.set_flags(flags);
-    let exit_group = GroupIdentity {
+    c.set_acl(Some(build_acl(p, false)));
+    Ok(c)
+}
+
+pub fn build_acl(p: &MeshProfile, startup_drop: bool) -> Acl {
+    let mut declares = vec![GroupIdentity {
         group_name: EXIT_GROUP.into(),
         group_secret: crate::util::sha256_bytes(
             format!("{EXIT_GROUP}:{}", p.network_secret.0).as_bytes(),
         ),
+    }];
+    let mut members = if p.advertise_exit_node {
+        vec![EXIT_GROUP.into()]
+    } else {
+        Vec::new()
     };
-    c.set_acl(Some(Acl {
+    for group in &p.easytier.acl.groups {
+        let name = group.name.trim();
+        if name.is_empty() || name == EXIT_GROUP {
+            continue;
+        }
+        declares.push(GroupIdentity {
+            group_name: name.to_string(),
+            group_secret: crate::util::sha256_bytes(group.secret.0.as_bytes()),
+        });
+        if group.member {
+            members.push(name.to_string());
+        }
+    }
+
+    let chains = if startup_drop {
+        [ChainType::Inbound, ChainType::Forward]
+            .into_iter()
+            .map(|kind| Chain {
+                name: "xrose-exit-startup".into(),
+                chain_type: kind as i32,
+                enabled: true,
+                default_action: Action::Drop as i32,
+                ..Default::default()
+            })
+            .collect()
+    } else {
+        let acl = &p.easytier.acl;
+        let to_action = |action: super::EasyTierAclAction| match action {
+            super::EasyTierAclAction::Allow => Action::Allow as i32,
+            super::EasyTierAclAction::Drop => Action::Drop as i32,
+        };
+        let to_proto = |proto: super::EasyTierAclProtocol| match proto {
+            super::EasyTierAclProtocol::Any => Protocol::Any as i32,
+            super::EasyTierAclProtocol::Tcp => Protocol::Tcp as i32,
+            super::EasyTierAclProtocol::Udp => Protocol::Udp as i32,
+            super::EasyTierAclProtocol::Icmp => Protocol::Icmp as i32,
+            super::EasyTierAclProtocol::Icmpv6 => Protocol::IcmPv6 as i32,
+        };
+        let mut built = Vec::new();
+        for (kind, chain_name, default_action) in [
+            (
+                super::EasyTierAclChainType::Inbound,
+                "xrose-inbound",
+                acl.default_inbound,
+            ),
+            (
+                super::EasyTierAclChainType::Outbound,
+                "xrose-outbound",
+                acl.default_outbound,
+            ),
+            (
+                super::EasyTierAclChainType::Forward,
+                "xrose-forward",
+                acl.default_forward,
+            ),
+        ] {
+            let mut rules: Vec<Rule> = acl
+                .rules
+                .iter()
+                .filter(|r| r.chain == kind)
+                .map(|r| Rule {
+                    name: r.name.clone(),
+                    priority: u32::from(r.priority),
+                    enabled: r.enabled,
+                    stateful: r.stateful,
+                    action: to_action(r.action),
+                    protocol: to_proto(r.protocol),
+                    ports: r.ports.clone(),
+                    source_ports: r.source_ports.clone(),
+                    source_ips: r.source_ips.clone(),
+                    destination_ips: r.destination_ips.clone(),
+                    source_groups: r.source_groups.clone(),
+                    destination_groups: r.destination_groups.clone(),
+                    rate_limit: r.rate_limit,
+                    burst_limit: r.burst_limit,
+                    ..Default::default()
+                })
+                .collect();
+            rules.sort_by(|a, b| b.priority.cmp(&a.priority));
+            if default_action != super::EasyTierAclAction::Allow || !rules.is_empty() {
+                let pb_kind = match kind {
+                    super::EasyTierAclChainType::Inbound => ChainType::Inbound,
+                    super::EasyTierAclChainType::Outbound => ChainType::Outbound,
+                    super::EasyTierAclChainType::Forward => ChainType::Forward,
+                };
+                built.push(Chain {
+                    name: chain_name.into(),
+                    chain_type: pb_kind as i32,
+                    enabled: true,
+                    default_action: to_action(default_action),
+                    rules,
+                    ..Default::default()
+                });
+            }
+        }
+        built
+    };
+
+    Acl {
         acl_v1: Some(AclV1 {
-            group: Some(GroupInfo {
-                declares: vec![exit_group],
-                members: if p.advertise_exit_node {
-                    vec![EXIT_GROUP.into()]
-                } else {
-                    Vec::new()
-                },
-            }),
+            chains,
+            group: Some(GroupInfo { declares, members }),
             ..Default::default()
         }),
-    }));
-    Ok(c)
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ConnectionFailure {
@@ -237,10 +416,36 @@ pub struct Backend {
     forward_gateway: Option<(super::easytier_gateway::Gateway, super::forwards::Forwards)>,
     services: super::forwards::Forwards,
     exit_gateway: Option<super::easytier_exit::Gateway>,
+    magic_dns: Option<super::easytier_dns::MagicDnsServer>,
+    magic_dns_failed: bool,
+    ipv6_routes_installed: parking_lot::Mutex<bool>,
     started: std::time::Instant,
     observation: std::sync::Arc<parking_lot::Mutex<StartupObservation>>,
     _events: tokio_util::task::AbortOnDropHandle<()>,
 }
+fn to_v4_net(ip: impl std::fmt::Display) -> Option<ipnet::Ipv4Net> {
+    ip.to_string().parse().ok()
+}
+
+fn to_v6_net(ip: impl std::fmt::Display) -> Option<ipnet::Ipv6Net> {
+    ip.to_string().parse().ok()
+}
+
+fn route_v4(route: &easytier::proto::api::instance::Route) -> Option<std::net::Ipv4Addr> {
+    route
+        .ipv4_addr
+        .and_then(|a| a.address)
+        .map(std::net::Ipv4Addr::from)
+}
+
+fn route_v6(route: &easytier::proto::api::instance::Route) -> Option<std::net::Ipv6Addr> {
+    route
+        .ipv6_addr
+        .and_then(|a| a.address)
+        .map(std::net::Ipv6Addr::from)
+        .filter(|addr| !addr.is_unspecified())
+}
+
 impl Backend {
     pub async fn start(profile: MeshProfile) -> Result<Self> {
         Self::start_with_exit(profile, None).await
@@ -262,22 +467,7 @@ impl Backend {
         if policy_exit {
             // Block data before peers connect; the upstream NAT must not accept a
             // packet until our policy ingress has been installed ahead of it.
-            let mut acl = original_acl.clone().unwrap_or_default();
-            let v1 = acl.acl_v1.get_or_insert_with(Default::default);
-            v1.chains = [
-                easytier::proto::acl::ChainType::Inbound,
-                easytier::proto::acl::ChainType::Forward,
-            ]
-            .into_iter()
-            .map(|kind| easytier::proto::acl::Chain {
-                name: "xrose-exit-startup".into(),
-                chain_type: kind as i32,
-                enabled: true,
-                default_action: easytier::proto::acl::Action::Drop as i32,
-                ..Default::default()
-            })
-            .collect();
-            config.set_acl(Some(acl));
+            config.set_acl(Some(build_acl(&profile, true)));
         }
         let mut instance = Instance::new(config);
         if policy_exit {
@@ -309,6 +499,9 @@ impl Backend {
             forward_gateway: None,
             services: super::forwards::Forwards::direct(),
             exit_gateway: None,
+            magic_dns: None,
+            magic_dns_failed: false,
+            ipv6_routes_installed: parking_lot::Mutex::new(false),
             started: std::time::Instant::now(),
             observation,
             _events: events,
@@ -319,11 +512,17 @@ impl Backend {
             || policy_exit
         {
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(40);
-            let address = loop {
-                if let Some(ip) = result.instance.get_global_ctx().get_ipv4() {
-                    break ip;
+            let (v4_inet, v6_inet) = loop {
+                let ctx = result.instance.get_global_ctx();
+                let v4 = ctx.get_ipv4();
+                let v6 = ctx.get_ipv6();
+                if v4.is_some() {
+                    break (v4, v6);
                 }
                 if tokio::time::Instant::now() >= deadline {
+                    if v6.is_some() {
+                        break (None, v6);
+                    }
                     return Err(Error::other(
                         result.observation.lock().pending_message(false),
                     ));
@@ -334,7 +533,8 @@ impl Backend {
                 result.exit_gateway = Some(
                     super::easytier_exit::Gateway::start(
                         result.instance.get_peer_manager(),
-                        address.address(),
+                        v4_inet.map(|ip| ip.address()),
+                        v6_inet.map(|ip| ip.address()),
                         bridge.unwrap(),
                     )
                     .await?,
@@ -344,7 +544,8 @@ impl Backend {
                 result.gateway = Some(
                     super::easytier_gateway::Gateway::start(
                         result.instance.get_peer_manager(),
-                        address.to_string(),
+                        v4_inet.and_then(to_v4_net),
+                        v6_inet.and_then(to_v6_net),
                         result.profile.outbound_port,
                         result.profile.outbound_secret.clone(),
                         super::easytier_gateway::GatewayRoute::SelectedExit,
@@ -369,6 +570,25 @@ impl Backend {
             let ctx = result.instance.get_global_ctx();
             ctx.config.set_acl(original_acl.clone());
             ctx.get_acl_filter().reload_rules(original_acl.as_ref());
+        }
+        if result.profile.easytier.magic_dns {
+            let listen: std::net::SocketAddr = (
+                super::EASYTIER_DNS_ADDRESS
+                    .parse::<std::net::IpAddr>()
+                    .expect("valid loopback DNS address"),
+                53,
+            )
+                .into();
+            match super::easytier_dns::MagicDnsServer::start(
+                listen,
+                result.profile.easytier.effective_magic_dns_zone(),
+                result.instance.get_peer_manager(),
+            )
+            .await
+            {
+                Ok(server) => result.magic_dns = Some(server),
+                Err(_) => result.magic_dns_failed = true,
+            }
         }
         Ok(result)
     }
@@ -402,19 +622,27 @@ impl Backend {
         if services.is_empty() {
             return self.services.apply(&[]).await;
         }
-        let address = self
-            .instance
-            .get_global_ctx()
-            .get_ipv4()
-            .ok_or_else(|| Error::other("请等待 EasyTier 获得虚拟地址后重试"))?;
-        let rules = services
-            .iter()
-            .map(|r| super::PortForward {
-                protocol: r.protocol,
-                listen: (std::net::IpAddr::V4(address.address()), r.port).into(),
-                target: r.target,
-            })
-            .collect::<Vec<_>>();
+        let ctx = self.instance.get_global_ctx();
+        let addresses: Vec<std::net::IpAddr> = [
+            ctx.get_ipv4().map(|ip| std::net::IpAddr::V4(ip.address())),
+            ctx.get_ipv6().map(|ip| std::net::IpAddr::V6(ip.address())),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if addresses.is_empty() {
+            return Err(Error::other("请等待 EasyTier 获得虚拟地址后重试"));
+        }
+        let mut rules = Vec::with_capacity(services.len() * addresses.len());
+        for service in services {
+            for &ip in &addresses {
+                rules.push(super::PortForward {
+                    protocol: service.protocol,
+                    listen: (ip, service.port).into(),
+                    target: service.target,
+                });
+            }
+        }
         if rules.iter().any(|r| r.listen == r.target) {
             return Err(Error::config("服务转发不能指向自身监听地址"));
         }
@@ -422,15 +650,17 @@ impl Backend {
     }
     pub(super) async fn set_forwards(&mut self, rules: &[super::PortForward]) -> Result<()> {
         if self.forward_gateway.is_none() && !rules.is_empty() {
-            let address = self
-                .instance
-                .get_global_ctx()
-                .get_ipv4()
-                .ok_or_else(|| Error::other("请等待 EasyTier 获得虚拟地址后重试"))?;
+            let ctx = self.instance.get_global_ctx();
+            let v4_net = ctx.get_ipv4().and_then(to_v4_net);
+            let v6_net = ctx.get_ipv6().and_then(to_v6_net);
+            if v4_net.is_none() && v6_net.is_none() {
+                return Err(Error::other("请等待 EasyTier 获得虚拟地址后重试"));
+            }
             let password = super::MeshSecret(uuid::Uuid::new_v4().simple().to_string());
             let gateway = super::easytier_gateway::Gateway::start(
                 self.instance.get_peer_manager(),
-                address.to_string(),
+                v4_net,
+                v6_net,
                 0,
                 password.clone(),
                 super::easytier_gateway::GatewayRoute::Mesh,
@@ -445,6 +675,7 @@ impl Backend {
         Ok(())
     }
     pub async fn shutdown(&mut self) {
+        self.magic_dns.take();
         self.exit_gateway.take();
         self.gateway.take();
         self.forward_gateway.take();
@@ -459,10 +690,12 @@ impl Backend {
     }
     pub async fn snapshot(&self) -> Result<MeshRuntimeView> {
         let ctx = self.instance.get_global_ctx();
+        let v4 = ctx.get_ipv4();
+        let v6 = ctx.get_ipv6();
         let observation = self.observation.lock().clone();
         if observation.tun_failed {
             return Err(Error::other(
-                observation.pending_message(ctx.get_ipv4().is_some()),
+                observation.pending_message(v4.is_some() || v6.is_some()),
             ));
         }
         let mut state = MeshRuntimeView {
@@ -474,23 +707,56 @@ impl Backend {
             updated_at: crate::util::now_unix(),
             ..Default::default()
         };
-        if let Some(ip) = ctx.get_ipv4() {
-            self.services.check_address(ip.address().into())?;
+        let mut active_ips = Vec::new();
+        if let Some(ip) = v4 {
+            active_ips.push(std::net::IpAddr::V4(ip.address()));
+            state.addresses.push(ip.address().to_string());
+            if let Some(net) = to_v4_net(ip) {
+                state.routes.push(net.trunc().to_string());
+            }
+        }
+        if let Some(ip) = v6 {
+            active_ips.push(std::net::IpAddr::V6(ip.address()));
+            state.addresses.push(ip.address().to_string());
+            if let Some(net) = to_v6_net(ip) {
+                state.routes.push(net.trunc().to_string());
+            }
+        }
+        if !active_ips.is_empty() {
+            self.services.check_addresses(&active_ips)?;
+            let v4_addr = v4.map(|ip| ip.address());
+            let v6_addr = v6.map(|ip| ip.address());
             if let Some(gateway) = &self.exit_gateway {
-                gateway.check_address(ip.address())?;
+                gateway.check_addresses(v4_addr, v6_addr)?;
             }
             if let Some(gateway) = &self.gateway {
-                gateway.check_address(ip.address().into())?;
+                gateway.check_addresses(v4_addr, v6_addr)?;
             }
             if let Some((gateway, _)) = &self.forward_gateway {
-                gateway.check_address(ip.address().into())?;
-            }
-            state.addresses.push(ip.address().to_string());
-            if let Ok(net) = ip.to_string().parse::<ipnet::IpNet>() {
-                state.routes.push(net.trunc().to_string());
+                gateway.check_addresses(v4_addr, v6_addr)?;
             }
             if !state.interface.is_empty() {
                 state.phase = MeshPhase::Connected;
+            }
+        }
+        if state.phase == MeshPhase::Connected && !state.interface.is_empty() {
+            let mut installed = self.ipv6_routes_installed.lock();
+            if !*installed {
+                let ipv6_cidrs: Vec<String> = self
+                    .profile
+                    .remote_subnets
+                    .iter()
+                    .filter(|s| s.parse::<ipnet::IpNet>().is_ok_and(|n| n.addr().is_ipv6()))
+                    .cloned()
+                    .collect();
+                if !ipv6_cidrs.is_empty() {
+                    super::platform::install_ipv6_routes(&state.interface, &ipv6_cidrs)?;
+                }
+                *installed = true;
+            }
+            if self.magic_dns.is_some() {
+                state.dns_suffix = Some(self.profile.easytier.effective_magic_dns_zone());
+                state.dns_address = Some(super::EASYTIER_DNS_ADDRESS.into());
             }
         }
         if state.phase != MeshPhase::Connected {
@@ -501,6 +767,8 @@ impl Backend {
             state.warning = Some(message.into());
         } else if observation.broadcast_relay_failed {
             state.warning = Some("UDP 广播中继未启动，请检查物理网卡和提权助手权限".into());
+        } else if self.profile.easytier.magic_dns && self.magic_dns_failed {
+            state.warning = Some("EasyTier MagicDNS 未能监听 53 端口，域名解析未启用".into());
         }
         let manager = self.instance.get_peer_manager();
         let route = manager.get_route();
@@ -518,14 +786,14 @@ impl Backend {
         state.local_nat_type =
             normalize_nat_type(ctx.get_stun_info_collector().get_stun_info().udp_nat_type);
         if let Some(gateway) = &self.gateway {
-            let target = self.profile.exit_node.parse::<std::net::Ipv4Addr>().ok();
+            let target = self.profile.exit_node.parse::<std::net::IpAddr>().ok();
             let selected = routes.iter().find(|r| {
                 r.cost > 0
                     && r.peer_id != manager.my_peer_id()
-                    && r.ipv4_addr
-                        .and_then(|a| a.address)
-                        .map(std::net::Ipv4Addr::from)
-                        == target
+                    && target.is_some_and(|ip| {
+                        route_v4(r).map(std::net::IpAddr::V4) == Some(ip)
+                            || route_v6(r).map(std::net::IpAddr::V6) == Some(ip)
+                    })
             });
             gateway.set_exit_peer(selected.map(|r| r.peer_id));
         }
@@ -534,16 +802,19 @@ impl Backend {
             .filter(|r| r.cost > 0 && r.peer_id != manager.my_peer_id())
             .take(1024)
             .map(|r| {
-                let addresses: Vec<String> = r
-                    .ipv4_addr
-                    .as_ref()
-                    .and_then(|a| a.address.as_ref())
-                    .map(|a| a.to_string())
-                    .into_iter()
-                    .collect();
-                let exit_selected = addresses.contains(&self.profile.exit_node);
+                let mut addresses = Vec::new();
+                if let Some(v4) = route_v4(r) {
+                    addresses.push(v4.to_string());
+                }
+                if let Some(v6) = route_v6(r) {
+                    addresses.push(v6.to_string());
+                }
+                let exit_selected = !self.profile.exit_node.is_empty()
+                    && addresses.iter().any(|addr| addr == &self.profile.exit_node);
                 let offers_exit = exit_selected
-                    || r.proxy_cidrs.iter().any(|cidr| cidr == "0.0.0.0/0")
+                    || r.proxy_cidrs
+                        .iter()
+                        .any(|cidr| cidr == "0.0.0.0/0" || cidr == "::/0")
                     || route
                         .get_peer_groups(r.peer_id)
                         .iter()
@@ -875,7 +1146,9 @@ mod tests {
                     private_mode: true,
                     system_forwarding: true,
                     udp_broadcast_relay: cfg!(windows),
+                    ..Default::default()
                 },
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -1050,5 +1323,182 @@ mod tests {
         assert_eq!(relayed.latency_ms, Some(39.0));
         assert_eq!(relayed.nat_type.as_deref(), Some("symmetric"));
         assert_eq!(relayed.relay_region.as_deref(), Some("relay-tokyo"));
+    }
+
+    #[test]
+    fn phase4_options_wire_listeners_portal_dns_crypto_relay_ipv6_and_secure_mode() {
+        use super::super::{
+            EasyTierCompression, EasyTierDeviceOptions, EasyTierEncryption, EasyTierOptions,
+            EasyTierSecureMode, EasyTierVpnPortal, MeshSecret,
+        };
+        let priv_key = super::super::easytier_options::generate_x25519_private_key().unwrap();
+        let peer_priv = super::super::easytier_options::generate_x25519_private_key().unwrap();
+        let peer_pub =
+            super::super::easytier_options::derive_x25519_public_key(&peer_priv).unwrap();
+        let expected_pub =
+            super::super::easytier_options::derive_x25519_public_key(&priv_key).unwrap();
+
+        let mut peer_public_keys = std::collections::BTreeMap::new();
+        peer_public_keys.insert("tcp://192.0.2.1:11010".into(), peer_pub.clone());
+
+        let p = MeshProfile {
+            network_name: "phase4-net".into(),
+            network_secret: MeshSecret("phase4-secret".into()),
+            peers: vec!["tcp://192.0.2.1:11010".into()],
+            ipv4: "10.126.126.1/24".into(),
+            ipv6: "fd00:126::1/64".into(),
+            remote_subnets: vec!["192.0.2.0/24".into(), "2001:db8::/48".into()],
+            easytier: EasyTierOptions {
+                data_compression: EasyTierCompression::Zstd,
+                encryption_algorithm: EasyTierEncryption::ChaCha20,
+                listeners: vec![
+                    "tcp://0.0.0.0:11010".into(),
+                    "faketcp://0.0.0.0:11015".into(),
+                ],
+                mapped_listeners: vec!["tcp://203.0.113.10:11010".into()],
+                relay_network_whitelist: vec!["corp-*".into(), "lab-net".into()],
+                foreign_relay_bps_limit: Some(524_288),
+                magic_dns: true,
+                magic_dns_zone: "Mesh.Example".into(),
+                vpn_portal: EasyTierVpnPortal {
+                    enabled: true,
+                    wireguard_listen: "0.0.0.0:22022".into(),
+                    client_cidr: "10.14.14.0/24".into(),
+                },
+                secure_mode: EasyTierSecureMode {
+                    enabled: true,
+                    private_key: MeshSecret(priv_key),
+                    clear_private_key: false,
+                },
+                peer_public_keys,
+                device: EasyTierDeviceOptions {
+                    disable_relay_data: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let c = configuration(&p).unwrap();
+        assert_eq!(c.get_ipv6().unwrap().to_string(), "fd00:126::1/64");
+        assert_eq!(
+            c.get_listeners()
+                .into_iter()
+                .flatten()
+                .map(|u| u.to_string())
+                .collect::<Vec<_>>(),
+            vec!["tcp://0.0.0.0:11010", "faketcp://0.0.0.0:11015"]
+        );
+        assert_eq!(
+            c.get_mapped_listeners()
+                .into_iter()
+                .map(|u| u.to_string())
+                .collect::<Vec<_>>(),
+            vec!["tcp://203.0.113.10:11010"]
+        );
+        let portal = c.get_vpn_portal_config().unwrap();
+        assert_eq!(portal.client_cidr.to_string(), "10.14.14.0/24");
+        assert_eq!(portal.wireguard_listen.to_string(), "0.0.0.0:22022");
+        assert_eq!(
+            c.get_peers()[0].peer_public_key.as_deref(),
+            Some(peer_pub.as_str())
+        );
+        let sec = c.get_secure_mode().unwrap();
+        assert!(sec.enabled);
+        assert_eq!(sec.local_public_key.as_deref(), Some(expected_pub.as_str()));
+        assert_eq!(
+            c.get_routes()
+                .unwrap()
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            vec!["192.0.2.0/24"]
+        );
+        let flags = c.get_flags();
+        assert!(!flags.accept_dns);
+        assert_eq!(flags.tld_dns_zone, "mesh.example");
+        assert_eq!(
+            flags.data_compress_algo,
+            easytier::proto::common::CompressionAlgoPb::Zstd as i32
+        );
+        assert_eq!(flags.encryption_algorithm, "chacha20");
+        assert_eq!(flags.relay_network_whitelist, "corp-* lab-net");
+        assert_eq!(flags.foreign_relay_bps_limit, 524_288);
+        assert!(flags.disable_relay_data);
+    }
+
+    #[test]
+    fn build_acl_maps_groups_chains_rules_and_startup_drop() {
+        use super::super::{
+            EasyTierAcl, EasyTierAclAction, EasyTierAclChainType, EasyTierAclGroup,
+            EasyTierAclProtocol, EasyTierAclRule, MeshSecret,
+        };
+        let p = MeshProfile {
+            network_name: "acl-net".into(),
+            network_secret: MeshSecret("net-sec".into()),
+            peers: vec!["tcp://192.0.2.1:11010".into()],
+            advertise_exit_node: true,
+            easytier: super::super::EasyTierOptions {
+                acl: EasyTierAcl {
+                    default_inbound: EasyTierAclAction::Drop,
+                    default_outbound: EasyTierAclAction::Allow,
+                    default_forward: EasyTierAclAction::Drop,
+                    groups: vec![EasyTierAclGroup {
+                        name: "admins".into(),
+                        secret: MeshSecret("group-secret".into()),
+                        member: true,
+                    }],
+                    rules: vec![
+                        EasyTierAclRule {
+                            name: "allow-ssh".into(),
+                            chain: EasyTierAclChainType::Inbound,
+                            action: EasyTierAclAction::Allow,
+                            priority: 200,
+                            enabled: true,
+                            stateful: true,
+                            protocol: EasyTierAclProtocol::Tcp,
+                            ports: vec!["22".into()],
+                            source_groups: vec!["admins".into()],
+                            ..Default::default()
+                        },
+                        EasyTierAclRule {
+                            name: "deny-icmpv6".into(),
+                            chain: EasyTierAclChainType::Forward,
+                            action: EasyTierAclAction::Drop,
+                            priority: 50,
+                            enabled: true,
+                            protocol: EasyTierAclProtocol::Icmpv6,
+                            destination_ips: vec!["2001:db8::/32".into()],
+                            ..Default::default()
+                        },
+                    ],
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let normal = build_acl(&p, false).acl_v1.unwrap();
+        let group = normal.group.unwrap();
+        assert_eq!(group.members, vec![EXIT_GROUP.to_string(), "admins".into()]);
+        assert_eq!(group.declares.len(), 2);
+        assert_eq!(normal.chains.len(), 2);
+        assert_eq!(normal.chains[0].chain_type, ChainType::Inbound as i32);
+        assert_eq!(normal.chains[0].default_action, Action::Drop as i32);
+        assert_eq!(normal.chains[0].rules[0].name, "allow-ssh");
+        assert_eq!(normal.chains[0].rules[0].ports, vec!["22"]);
+        assert_eq!(normal.chains[1].chain_type, ChainType::Forward as i32);
+        assert_eq!(normal.chains[1].rules[0].protocol, Protocol::IcmPv6 as i32);
+
+        let startup = build_acl(&p, true).acl_v1.unwrap();
+        assert_eq!(startup.chains.len(), 2);
+        assert!(
+            startup
+                .chains
+                .iter()
+                .all(|c| c.name == "xrose-exit-startup" && c.default_action == Action::Drop as i32)
+        );
+        assert_eq!(startup.group.unwrap().members.len(), 2);
     }
 }

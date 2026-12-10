@@ -342,6 +342,12 @@ pub fn dispatch(request: &MeshRequest) -> Result<MeshReply> {
             if !profile.ipv4.is_empty() {
                 wanted.push(profile.ipv4.clone());
             }
+            if !profile.ipv6.is_empty() {
+                wanted.push(profile.ipv6.clone());
+            }
+            if profile.provider == MeshProvider::EasyTier && profile.easytier.vpn_portal.enabled {
+                wanted.push(profile.easytier.vpn_portal.client_cidr.clone());
+            }
             if profile.provider == MeshProvider::Tailscale {
                 wanted.extend([
                     "100.64.0.0/10".into(),

@@ -126,7 +126,7 @@ pub fn main() -> Result<()> {
                     super::platform::cleanup_dns(&boot.directory)?;
                     dns_warning=None;
                     if let(Some(suffix),Some(address))=(&state.dns_suffix,&state.dns_address){
-                        if let Err(error)=super::platform::set_dns(&boot.directory,&boot.profile.id,suffix,address) {
+                        if let Err(error)=super::platform::set_dns(&boot.directory,&boot.profile.id,&state.interface,suffix,address) {
                             super::platform::cleanup_dns(&boot.directory)?;
                             dns_warning=Some(format!("系统组网域名解析未启用：{error}；可继续通过 IP 或应用代理访问"));
                         }

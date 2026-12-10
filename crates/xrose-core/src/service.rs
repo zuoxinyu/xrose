@@ -6839,6 +6839,9 @@ impl AppService {
     pub fn mesh_install_tailscale(&self) {
         self.mesh_action("install", String::new(), None);
     }
+    pub fn mesh_vpn_portal_client_config(&self, id: &str) -> Result<String> {
+        self.inner.mesh.vpn_portal_client_config(id)
+    }
 
     fn mesh_action(
         &self,
@@ -11165,6 +11168,7 @@ proxy-groups:
             has_secret: false,
             peers: Vec::new(),
             ipv4: String::new(),
+            ipv6: String::new(),
             remote_subnets: Vec::new(),
             control_url: String::new(),
             exit_node: String::new(),

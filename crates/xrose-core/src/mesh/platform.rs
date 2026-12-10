@@ -217,9 +217,53 @@ pub fn secure_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn valid_interface_name(interface: &str) -> bool {
+    !interface.is_empty()
+        && interface.len() <= 32
+        && interface
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+pub fn install_ipv6_routes(interface: &str, cidrs: &[String]) -> Result<()> {
+    if cidrs.is_empty() {
+        return Ok(());
+    }
+    if !valid_interface_name(interface) {
+        return Err(Error::config("组网虚拟网卡名称无效"));
+    }
+    let mut nets = Vec::with_capacity(cidrs.len());
+    for raw in cidrs {
+        let net = super::coexist::safe_network(raw)?;
+        if !net.addr().is_ipv6() {
+            return Err(Error::config("IPv6 系统路由仅支持 IPv6 网段"));
+        }
+        nets.push(net.to_string());
+    }
+    #[cfg(unix)]
+    unix::install_ipv6_routes(interface, &nets)?;
+    #[cfg(windows)]
+    {
+        let prefixes = nets.iter().map(|c| quote(c)).collect::<Vec<_>>().join(",");
+        let script = format!(
+            "$ErrorActionPreference='Stop'; $i={}; foreach($c in @({prefixes})) {{ if(-not (Get-NetRoute -AddressFamily IPv6 -InterfaceAlias $i -DestinationPrefix $c -ErrorAction SilentlyContinue)) {{ New-NetRoute -AddressFamily IPv6 -InterfaceAlias $i -DestinationPrefix $c -NextHop '::' -PolicyStore ActiveStore | Out-Null }} }}",
+            quote(interface)
+        );
+        powershell(&script)?;
+    }
+    Ok(())
+}
+
 /// NRPT changes are journaled before applying; only our exact rule ID is removed.
-pub fn set_dns(root: &Path, session: &str, suffix: &str, address: &str) -> Result<()> {
-    if !super::coexist::valid_suffix(suffix)
+pub fn set_dns(
+    root: &Path,
+    session: &str,
+    interface: &str,
+    suffix: &str,
+    address: &str,
+) -> Result<()> {
+    if !valid_interface_name(interface)
+        || !super::coexist::valid_suffix(suffix)
         || address
             .parse::<std::net::IpAddr>()
             .map_or(true, |ip| !ip.is_loopback())
@@ -240,7 +284,7 @@ pub fn set_dns(root: &Path, session: &str, suffix: &str, address: &str) -> Resul
         powershell(&script)?;
     }
     #[cfg(unix)]
-    unix::set_dns(root, session, suffix, address)?;
+    unix::set_dns(root, session, interface, suffix, address)?;
     Ok(())
 }
 #[cfg(windows)]
@@ -570,9 +614,22 @@ mod tests {
     #[test]
     fn invalid_dns_never_writes_a_journal() {
         let root = tempfile::tempdir().unwrap();
-        assert!(set_dns(root.path(), "test", "ts.net", "127.0.0.153").is_err());
-        assert!(set_dns(root.path(), "test", "test.ts.net", "10.10.10.1").is_err());
+        assert!(set_dns(root.path(), "test", "xmts0001", "ts.net", "127.0.0.153").is_err());
+        assert!(set_dns(root.path(), "test", "xmts0001", "test.ts.net", "10.10.10.1").is_err());
+        assert!(
+            set_dns(
+                root.path(),
+                "test",
+                "bad/iface",
+                "test.et.net",
+                "127.0.0.154"
+            )
+            .is_err()
+        );
         assert!(!root.path().join("dns-owner.json").exists());
+        assert!(install_ipv6_routes("bad/iface", &["2001:db8::/48".into()]).is_err());
+        assert!(install_ipv6_routes("xmet0001", &["192.168.1.0/24".into()]).is_err());
+        assert!(install_ipv6_routes("xmet0001", &[]).is_ok());
     }
 
     #[cfg(windows)]

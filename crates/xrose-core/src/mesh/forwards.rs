@@ -47,8 +47,12 @@ impl Forwards {
             listeners: Vec::new(),
         }
     }
-    pub fn check_address(&self, address: std::net::IpAddr) -> Result<()> {
-        if self.listeners.iter().any(|l| l.listen.ip() != address) {
+    pub fn check_addresses(&self, addresses: &[std::net::IpAddr]) -> Result<()> {
+        if self
+            .listeners
+            .iter()
+            .any(|l| !addresses.contains(&l.listen.ip()))
+        {
             return Err(Error::other("服务转发的虚拟地址已变化，请重新连接组网"));
         }
         Ok(())

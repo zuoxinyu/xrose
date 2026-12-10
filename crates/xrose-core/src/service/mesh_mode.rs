@@ -359,6 +359,26 @@ impl AppService {
         node.id = target.gateway_id.clone();
         node.name = target.name.clone();
         node.enabled = true;
+        let snapshot = self.inner.mesh.snapshot();
+        let has_ipv6 = |addrs: &[String]| {
+            addrs.iter().any(|addr| {
+                addr.parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_ipv6())
+            })
+        };
+        let active_net = snapshot.networks.iter().find(|net| {
+            net.profile_id == profile.id
+                && !matches!(net.phase, MeshPhase::Disconnected | MeshPhase::Failed)
+        });
+        let local_has_ipv6 = !profile.ipv6.trim().is_empty()
+            || active_net.is_some_and(|net| has_ipv6(&net.addresses));
+        let peer_has_ipv6 = target
+            .address
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_ipv6())
+            || active_net
+                .and_then(|net| net.peers.iter().find(|peer| peer.id == target.peer_id))
+                .is_some_and(|peer| has_ipv6(&peer.addresses));
         Ok(MeshExitRuntime {
             node,
             transport_process: self.inner.mesh.helper_executable(),
@@ -371,7 +391,10 @@ impl AppService {
             } else {
                 None
             },
-            ipv6: profile.provider == MeshProvider::Tailscale,
+            ipv6: match profile.provider {
+                MeshProvider::Tailscale => true,
+                MeshProvider::EasyTier => local_has_ipv6 && peer_has_ipv6,
+            },
         })
     }
 

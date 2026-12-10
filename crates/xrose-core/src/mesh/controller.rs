@@ -136,9 +136,35 @@ impl MeshController {
             {
                 profile.tailscale.control_proxy = old.tailscale.control_proxy.clone();
             }
+            if !profile.easytier.secure_mode.clear_private_key
+                && profile.easytier.secure_mode.private_key.0.is_empty()
+            {
+                profile.easytier.secure_mode.private_key =
+                    old.easytier.secure_mode.private_key.clone();
+            }
+            for group in &mut profile.easytier.acl.groups {
+                if group.secret.0.is_empty()
+                    && let Some(old_group) = old
+                        .easytier
+                        .acl
+                        .groups
+                        .iter()
+                        .find(|g| g.name == group.name)
+                {
+                    group.secret = old_group.secret.clone();
+                }
+            }
         }
         profile.tailscale.clear_auth_key = false;
         profile.tailscale.clear_control_proxy = false;
+        profile.easytier.secure_mode.clear_private_key = false;
+        if profile.provider == MeshProvider::EasyTier
+            && profile.easytier.secure_mode.enabled
+            && profile.easytier.secure_mode.private_key.0.trim().is_empty()
+        {
+            profile.easytier.secure_mode.private_key =
+                MeshSecret(super::easytier_options::generate_x25519_private_key()?);
+        }
         if profile.outbound_secret.0.is_empty() {
             profile.outbound_secret = profiles
                 .iter()
@@ -160,6 +186,74 @@ impl MeshController {
         profiles.push(profile);
         Ok(id)
     }
+
+    /// Derive the WireGuard portal client configuration on demand without storing
+    /// the generated private key inside snapshots or logs.
+    pub fn vpn_portal_client_config(&self, id: &str) -> Result<String> {
+        use base64::{Engine, prelude::BASE64_STANDARD};
+        let profile = self.profile(id)?;
+        if profile.provider != MeshProvider::EasyTier || !profile.easytier.vpn_portal.enabled {
+            return Err(Error::config("该组网未启用 EasyTier WireGuard VPN 门户"));
+        }
+        profile.easytier.vpn_portal.validate()?;
+        let client_net: ipnet::Ipv4Net = profile
+            .easytier
+            .vpn_portal
+            .client_cidr
+            .trim()
+            .parse()
+            .map_err(|_| Error::config("WireGuard VPN 门户客户端网段无效"))?;
+        let listen: std::net::SocketAddr = profile
+            .easytier
+            .vpn_portal
+            .wireguard_listen
+            .trim()
+            .parse()
+            .map_err(|_| Error::config("WireGuard VPN 门户监听地址无效"))?;
+        let key_seed = format!("{}{}", profile.network_name, profile.network_secret.0);
+        let wg = easytier::tunnel::wireguard::WgConfig::new_for_portal(&key_seed, &key_seed);
+        let mut allowed_ips = std::collections::BTreeSet::new();
+        allowed_ips.insert(client_net.trunc().to_string());
+        if let Some(active) = self.networks.read().iter().find(|n| n.profile_id == id) {
+            for route in &active.routes {
+                if let Ok(net) = route.parse::<ipnet::Ipv4Net>() {
+                    allowed_ips.insert(net.trunc().to_string());
+                }
+            }
+            for peer in &active.peers {
+                for subnet in &peer.subnets {
+                    if let Ok(net) = subnet.parse::<ipnet::Ipv4Net>() {
+                        allowed_ips.insert(net.trunc().to_string());
+                    }
+                }
+            }
+        }
+        if let Ok(net) = profile.ipv4.trim().parse::<ipnet::Ipv4Net>() {
+            allowed_ips.insert(net.trunc().to_string());
+        }
+        for subnet in profile
+            .advertised_subnets
+            .iter()
+            .chain(&profile.remote_subnets)
+        {
+            if let Ok(net) = subnet.parse::<ipnet::Ipv4Net>() {
+                allowed_ips.insert(net.trunc().to_string());
+            }
+        }
+        let client_ip = std::net::Ipv4Addr::from(u32::from(client_net.network()) + 1);
+        let allowed = allowed_ips.into_iter().collect::<Vec<_>>().join(", ");
+        let endpoint_note = if listen.ip().is_unspecified() {
+            " # 请替换为服务端可达 IP 或域名"
+        } else {
+            ""
+        };
+        Ok(format!(
+            "[Interface]\nPrivateKey = {}\nAddress = {client_ip}/32\n\n[Peer]\nPublicKey = {}\nAllowedIPs = {allowed}\nEndpoint = {listen}{endpoint_note}\nPersistentKeepalive = 25\n",
+            BASE64_STANDARD.encode(wg.peer_secret_key()),
+            BASE64_STANDARD.encode(wg.my_public_key()),
+        ))
+    }
+
     pub fn outbound_node(&self, id: &str) -> Option<crate::model::Node> {
         let profiles = self.profiles.read();
         let profile = profiles
@@ -923,5 +1017,75 @@ mod tests {
         assert!(cleared.tailscale.control_proxy.0.is_empty());
         assert!(!cleared.tailscale.clear_auth_key);
         assert!(!cleared.tailscale.clear_control_proxy);
+    }
+
+    #[test]
+    fn saves_generates_and_preserves_easytier_secure_mode_acl_and_portal_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_root(dir.path());
+        paths.ensure().unwrap();
+        let store = Store::open(&paths).unwrap();
+        let controller = MeshController::new(paths, store).unwrap();
+
+        let profile = MeshProfile {
+            provider: MeshProvider::EasyTier,
+            network_name: "fixture-mesh".into(),
+            network_secret: MeshSecret("fixture-net-secret".into()),
+            peers: vec!["tcp://192.0.2.1:11010".into()],
+            ipv4: "10.126.126.2/24".into(),
+            advertised_subnets: vec!["192.168.50.0/24".into()],
+            easytier: super::super::EasyTierOptions {
+                vpn_portal: super::super::EasyTierVpnPortal {
+                    enabled: true,
+                    wireguard_listen: "203.0.113.10:22022".into(),
+                    client_cidr: "10.14.14.0/24".into(),
+                },
+                secure_mode: super::super::EasyTierSecureMode {
+                    enabled: true,
+                    ..Default::default()
+                },
+                acl: super::super::EasyTierAcl {
+                    groups: vec![super::super::EasyTierAclGroup {
+                        name: "ops".into(),
+                        secret: MeshSecret("ops-secret-fixture".into()),
+                        member: true,
+                    }],
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let id = controller.save(profile).unwrap();
+        let saved = controller.profile(&id).unwrap();
+        let generated_key = saved.easytier.secure_mode.private_key.0.clone();
+        assert!(!generated_key.is_empty());
+        let view = saved.summary();
+        assert!(view.easytier.secure_mode.public_key.is_some());
+
+        let mut keep = saved.clone();
+        keep.easytier.secure_mode.private_key = MeshSecret::default();
+        keep.easytier.acl.groups[0].secret = MeshSecret::default();
+        controller.save(keep).unwrap();
+        let kept = controller.profile(&id).unwrap();
+        assert_eq!(kept.easytier.secure_mode.private_key.0, generated_key);
+        assert_eq!(kept.easytier.acl.groups[0].secret.0, "ops-secret-fixture");
+
+        let mut cleared = kept.clone();
+        cleared.easytier.secure_mode.enabled = false;
+        cleared.easytier.secure_mode.clear_private_key = true;
+        cleared.easytier.secure_mode.private_key = MeshSecret::default();
+        controller.save(cleared).unwrap();
+        let after_clear = controller.profile(&id).unwrap();
+        assert!(after_clear.easytier.secure_mode.private_key.0.is_empty());
+
+        let wg_conf = controller.vpn_portal_client_config(&id).unwrap();
+        assert!(wg_conf.contains("[Interface]"));
+        assert!(wg_conf.contains("PrivateKey = "));
+        assert!(wg_conf.contains("Address = 10.14.14.1/32"));
+        assert!(wg_conf.contains("AllowedIPs = "));
+        assert!(wg_conf.contains("10.14.14.0/24"));
+        assert!(wg_conf.contains("192.168.50.0/24"));
+        assert!(wg_conf.contains("Endpoint = 203.0.113.10:22022"));
     }
 }
