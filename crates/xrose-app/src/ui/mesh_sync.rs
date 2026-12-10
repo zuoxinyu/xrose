@@ -68,7 +68,61 @@ fn label(lang: Language, c: Category) -> SharedString {
         Category::Rules => tr(lang, "自定义规则", "Custom rules"),
     }
 }
-pub(super) fn badges(peer: &MeshPeer, provider: MeshProvider, lang: Language, p: &Palette) -> Div {
+pub(super) fn peer_connection_badge(
+    peer: &MeshPeer,
+    lang: Language,
+    hide_ips: bool,
+    suffixes: &[&str],
+) -> Option<(String, bool)> {
+    match peer.connection.as_deref() {
+        Some("direct") => {
+            let label = match peer
+                .tunnel_proto
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(proto) => format!(
+                    "{} · {}",
+                    tr(lang, "直连", "Direct"),
+                    proto.to_ascii_uppercase()
+                ),
+                None => tr(lang, "直连", "Direct").to_string(),
+            };
+            Some((label, true))
+        }
+        Some("relay") => {
+            let label = if let Some(region) = peer
+                .relay_region
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let display = if hide_ips {
+                    xrose_core::privacy::mask_magic_dns_name(region, suffixes)
+                } else {
+                    region.to_string()
+                };
+                format!("{} · {display}", tr(lang, "中继", "Relay"))
+            } else if peer.tunnel_proto.as_deref() == Some("peer-relay") {
+                tr(lang, "对端中继", "Peer relay").to_string()
+            } else {
+                tr(lang, "中继", "Relay").to_string()
+            };
+            Some((label, false))
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn badges(
+    peer: &MeshPeer,
+    provider: MeshProvider,
+    lang: Language,
+    p: &Palette,
+    hide_ips: bool,
+    suffixes: &[&str],
+) -> Div {
     let mut row = div().flex().flex_wrap().items_center().gap_1();
     let version = peer.client_version.trim();
     let client = if version.is_empty() {
@@ -115,6 +169,10 @@ pub(super) fn badges(peer: &MeshPeer, provider: MeshProvider, lang: Language, p:
     }
     if provider == MeshProvider::Tailscale && peer.tailscale_ssh {
         row = row.child(pill("Tailscale SSH", p.info, p.info.opacity(0.1)));
+    }
+    if let Some((path_label, direct)) = peer_connection_badge(peer, lang, hide_ips, suffixes) {
+        let color = if direct { p.ok_text } else { p.warn_text };
+        row = row.child(pill(path_label, color, color.opacity(0.1)));
     }
     row
 }

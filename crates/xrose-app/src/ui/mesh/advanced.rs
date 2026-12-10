@@ -1,7 +1,8 @@
-//! Advanced settings for the embedded EasyTier backend.
+//! Advanced settings for the embedded mesh backends.
 use super::*;
+use gpui_kit::component::input::Input;
 use gpui_kit::component::switch::Switch;
-use xrose_core::mesh::{P2pPolicy, TcpAcceleration};
+use xrose_core::mesh::{P2pPolicy, TailscaleSshServerOptions, TcpAcceleration};
 
 impl AppView {
     pub(super) fn easytier_advanced_settings(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
@@ -260,5 +261,299 @@ impl AppView {
                         ))
                     }),
             )
+    }
+
+    pub(super) fn tailscale_advanced_settings(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let ssh = &self.mesh_form.tailscale;
+        let options_list = || div().flex().flex_col().gap_2();
+        macro_rules! ssh_option {
+            ($field:ident, $zh:literal, $en:literal, $hint:literal, $tip:literal) => {{
+                let title = self.tr($zh, $en);
+                dialog_control_row(
+                    p,
+                    title.clone(),
+                    self.tr($hint, $tip),
+                    Switch::new(concat!("ts-", stringify!($field)))
+                        .checked(ssh.$field)
+                        .accessibility_label(title)
+                        .on_change(cx.listener(|this, value, _, cx| {
+                            this.mesh_form.tailscale.$field = *value;
+                            cx.notify();
+                        })),
+                )
+            }};
+        }
+
+        let auth_saved = self.mesh_form.editing
+            && self.mesh_form.has_saved_auth_key
+            && !self.mesh_form.clear_auth_key;
+        let auth_label = if auth_saved {
+            self.tr("Auth Key（留空保留）", "Auth Key (blank to keep)")
+        } else {
+            self.tr("Auth Key（可选）", "Auth Key (optional)")
+        };
+        let auth_desc = if self.mesh_form.clear_auth_key {
+            self.tr(
+                "保存时将清除已保存的 Auth Key；留空或重新输入新密钥均可。",
+                "Saved Auth Key will be cleared on save.",
+            )
+        } else {
+            self.tr(
+                "填写预生成认证密钥可跳过浏览器授权。",
+                "Pre-authentication key for non-interactive enrollment.",
+            )
+        };
+        let auth_control = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .child(Input::new(&self.mesh_form.ts_auth_key).mask_toggle()),
+            )
+            .when(auth_saved, |d| {
+                d.child(
+                    Button::new("ts-clear-auth-key")
+                        .ghost()
+                        .compact()
+                        .label(self.tr("清除已保存密钥", "Clear saved"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.mesh_form.clear_auth_key = true;
+                            this.mesh_form
+                                .ts_auth_key
+                                .update(cx, |s, cx| s.set_value("", window, cx));
+                            cx.notify();
+                        })),
+                )
+            });
+
+        let proxy_saved = self.mesh_form.editing
+            && self.mesh_form.has_saved_control_proxy
+            && !self.mesh_form.clear_control_proxy;
+        let proxy_label = if proxy_saved {
+            self.tr(
+                "控制面与中继代理（留空保留）",
+                "Control & DERP proxy (blank to keep)",
+            )
+        } else {
+            self.tr(
+                "控制面与中继代理（可选）",
+                "Control & DERP proxy (optional)",
+            )
+        };
+        let proxy_desc = if self.mesh_form.clear_control_proxy {
+            self.tr(
+                "保存时将清除已保存的控制面代理。",
+                "Saved control-plane proxy will be cleared on save.",
+            )
+        } else {
+            self.tr(
+                "支持 socks5://、http:// 或 https:// 地址，用于绕行访问控制面与 DERP。",
+                "socks5://, http://, or https:// proxy URL for control-plane and DERP traffic.",
+            )
+        };
+        let proxy_control = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .child(Input::new(&self.mesh_form.ts_control_proxy).mask_toggle()),
+            )
+            .when(proxy_saved, |d| {
+                d.child(
+                    Button::new("ts-clear-control-proxy")
+                        .ghost()
+                        .compact()
+                        .label(self.tr("清除已保存代理", "Clear saved"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.mesh_form.clear_control_proxy = true;
+                            this.mesh_form
+                                .ts_control_proxy
+                                .update(cx, |s, cx| s.set_value("", window, cx));
+                            cx.notify();
+                        })),
+                )
+            });
+
+        let ephemeral_title = self.tr("临时节点", "Ephemeral node");
+        div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .gap_2()
+            .min_w(px(0.))
+            .pb_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(dialog_section_heading(
+                        p,
+                        self.tr("认证与节点策略", "Authentication and policy"),
+                    ))
+                    .child(
+                        Button::new("ts-reset")
+                            .ghost()
+                            .compact()
+                            .label(self.tr("恢复高级设置默认值", "Reset advanced settings"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.mesh_form.tailscale = TailscaleSshServerOptions::default();
+                                this.mesh_form.ts_ephemeral = false;
+                                this.mesh_form.clear_auth_key = this.mesh_form.has_saved_auth_key;
+                                this.mesh_form.clear_control_proxy =
+                                    this.mesh_form.has_saved_control_proxy;
+                                for input in [
+                                    &this.mesh_form.ts_auth_key,
+                                    &this.mesh_form.ts_tags,
+                                    &this.mesh_form.ts_taildrop_dir,
+                                    &this.mesh_form.ts_listen_port,
+                                    &this.mesh_form.ts_relay_port,
+                                    &this.mesh_form.ts_relay_endpoints,
+                                    &this.mesh_form.ts_control_proxy,
+                                ] {
+                                    input.update(cx, |s, cx| s.set_value("", window, cx));
+                                }
+                                this.mesh_form.error = None;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(dialog_form_row(
+                p,
+                auth_label,
+                auth_desc,
+                auth_control,
+                FieldWidth::Full.into(),
+            ))
+            .child(dialog_control_row(
+                p,
+                ephemeral_title.clone(),
+                self.tr(
+                    "断开连接后从控制端设备列表中自动移除本节点。",
+                    "Automatically remove this node from your tailnet when disconnected.",
+                ),
+                Switch::new("ts-ephemeral")
+                    .checked(self.mesh_form.ts_ephemeral)
+                    .accessibility_label(ephemeral_title)
+                    .on_change(cx.listener(|this, value, _, cx| {
+                        this.mesh_form.ts_ephemeral = *value;
+                        cx.notify();
+                    })),
+            ))
+            .child(dialog_field_with_desc(
+                p,
+                self.tr("设备标签（可选）", "Advertise tags (optional)"),
+                self.tr(
+                    "多个标签用逗号分隔，须以 tag: 开头（例如：tag:server）。",
+                    "Comma-separated ACL tags starting with tag: (for example, tag:server).",
+                ),
+                &self.mesh_form.ts_tags,
+                FieldWidth::Full,
+            ))
+            .child(divider(p))
+            .child(dialog_section_heading(
+                p,
+                self.tr("本地服务", "Local services"),
+            ))
+            .child(
+                options_list()
+                    .child(ssh_option!(
+                        enabled,
+                        "启用 Tailscale SSH 服务端",
+                        "Enable Tailscale SSH server",
+                        "允许同网络设备按控制端 ACL 通过 SSH 连入本机。",
+                        "Allow tailnet peers authorized by control-plane ACLs to connect via SSH."
+                    ))
+                    .when(ssh.enabled, |list| {
+                        list.child(ssh_option!(
+                            disable_pty,
+                            "禁用交互式终端 (PTY)",
+                            "Disable PTY",
+                            "禁止远程 SSH 会话分配伪终端。",
+                            "Prevent remote SSH sessions from allocating a PTY."
+                        ))
+                        .child(ssh_option!(
+                            disable_sftp,
+                            "禁用 SFTP 文件传输",
+                            "Disable SFTP",
+                            "禁止通过 Tailscale SSH 使用 SFTP 子系统。",
+                            "Disable SFTP subsystem access over Tailscale SSH."
+                        ))
+                        .child(ssh_option!(
+                            disable_forwarding,
+                            "禁用 SSH 端口转发",
+                            "Disable SSH port forwarding",
+                            "禁止通过 SSH 会话转发 TCP 端口。",
+                            "Disallow TCP port forwarding through Tailscale SSH."
+                        ))
+                    }),
+            )
+            .child(dialog_field_with_desc(
+                p,
+                self.tr("Taildrop 接收目录（可选）", "Taildrop directory (optional)"),
+                self.tr(
+                    "填写本机绝对路径以保存接收文件；留空使用组件默认目录。",
+                    "Absolute local path for received files; leave blank for default.",
+                ),
+                &self.mesh_form.ts_taildrop_dir,
+                FieldWidth::Full,
+            ))
+            .child(divider(p))
+            .child(dialog_section_heading(
+                p,
+                self.tr("监听、中继与代理", "Listeners, relay & proxy"),
+            ))
+            .child(dialog_field_with_desc(
+                p,
+                self.tr(
+                    "WireGuard 监听端口（可选）",
+                    "WireGuard listen port (optional)",
+                ),
+                self.tr(
+                    "留空或 0 表示随机端口（1–65535，不可为 53）。",
+                    "Leave blank or 0 for automatic port selection (1–65535, excluding 53).",
+                ),
+                &self.mesh_form.ts_listen_port,
+                FieldWidth::Compact,
+            ))
+            .child(dialog_field_with_desc(
+                p,
+                self.tr("Peer Relay 端口（可选）", "Peer Relay port (optional)"),
+                self.tr(
+                    "填写后可作为对等中继节点转发其他设备流量；留空禁用。",
+                    "Optional UDP port to serve as a Peer Relay for other tailnet devices.",
+                ),
+                &self.mesh_form.ts_relay_port,
+                FieldWidth::Compact,
+            ))
+            .child(dialog_field_with_desc(
+                p,
+                self.tr(
+                    "Peer Relay 静态端点（可选）",
+                    "Peer Relay static endpoints (optional)",
+                ),
+                self.tr(
+                    "多个 IP:端口用逗号分隔；仅在启用 Peer Relay 端口时生效。",
+                    "Comma-separated static IP:port endpoints (requires a Peer Relay port).",
+                ),
+                &self.mesh_form.ts_relay_endpoints,
+                FieldWidth::Full,
+            ))
+            .child(dialog_form_row(
+                p,
+                proxy_label,
+                proxy_desc,
+                proxy_control,
+                FieldWidth::Full.into(),
+            ))
     }
 }

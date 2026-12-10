@@ -23,9 +23,10 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use xrose_core::mesh::{
     EasyTierOptions, ExitRoutingMode, MeshPeer, MeshPhase, MeshProfile, MeshProfileView,
-    MeshProvider, MeshRuntimeView, MeshSecret,
+    MeshProvider, MeshRuntimeView, MeshSecret, TailscaleOptions, TailscaleSshServerOptions,
 };
 use xrose_core::service::ToastLevel;
+use xrose_core::settings::Language;
 
 const PROBE_FEEDBACK_DURATION: std::time::Duration = std::time::Duration::from_secs(6);
 
@@ -82,6 +83,19 @@ pub(crate) struct MeshForm {
     advanced_open: bool,
     easytier: EasyTierOptions,
     mtu: Entity<InputState>,
+    tailscale: TailscaleSshServerOptions,
+    ts_ephemeral: bool,
+    has_saved_auth_key: bool,
+    clear_auth_key: bool,
+    has_saved_control_proxy: bool,
+    clear_control_proxy: bool,
+    ts_auth_key: Entity<InputState>,
+    ts_tags: Entity<InputState>,
+    ts_taildrop_dir: Entity<InputState>,
+    ts_listen_port: Entity<InputState>,
+    ts_relay_port: Entity<InputState>,
+    ts_relay_endpoints: Entity<InputState>,
+    ts_control_proxy: Entity<InputState>,
     error: Option<String>,
     id: String,
     provider: MeshProvider,
@@ -111,6 +125,19 @@ impl MeshForm {
             advanced_open: false,
             easytier: Default::default(),
             mtu: super::text_input(window, cx, "400–1380"),
+            tailscale: Default::default(),
+            ts_ephemeral: false,
+            has_saved_auth_key: false,
+            clear_auth_key: false,
+            has_saved_control_proxy: false,
+            clear_control_proxy: false,
+            ts_auth_key: cx.new(|cx| InputState::new(window, cx).masked(true)),
+            ts_tags: super::text_input(window, cx, "tag:server"),
+            ts_taildrop_dir: super::text_input(window, cx, "/var/tmp/taildrop"),
+            ts_listen_port: super::text_input(window, cx, "41641"),
+            ts_relay_port: super::text_input(window, cx, "40000"),
+            ts_relay_endpoints: super::text_input(window, cx, "203.0.113.10:40000"),
+            ts_control_proxy: cx.new(|cx| InputState::new(window, cx).masked(true)),
             error: None,
             id: MeshProfile::default().id,
             provider: MeshProvider::EasyTier,
@@ -138,6 +165,12 @@ impl MeshForm {
         self.service_forwards = profile.service_forwards.clone();
         self.advanced_open = false;
         self.easytier = profile.easytier;
+        self.tailscale = profile.tailscale.ssh_server.clone();
+        self.ts_ephemeral = profile.tailscale.ephemeral;
+        self.has_saved_auth_key = profile.tailscale.has_auth_key;
+        self.clear_auth_key = false;
+        self.has_saved_control_proxy = profile.tailscale.has_control_proxy;
+        self.clear_control_proxy = false;
         self.id = profile.id;
         self.provider = profile.provider;
         self.advertise_exit = profile.advertise_exit_node;
@@ -149,6 +182,30 @@ impl MeshForm {
                 &self.mtu,
                 self.easytier.mtu.map(|n| n.to_string()).unwrap_or_default(),
             ),
+            (&self.ts_auth_key, String::new()),
+            (&self.ts_tags, profile.tailscale.advertise_tags.join(", ")),
+            (&self.ts_taildrop_dir, profile.tailscale.taildrop_directory),
+            (
+                &self.ts_listen_port,
+                if profile.tailscale.listen_port == 0 {
+                    String::new()
+                } else {
+                    profile.tailscale.listen_port.to_string()
+                },
+            ),
+            (
+                &self.ts_relay_port,
+                profile
+                    .tailscale
+                    .relay_server_port
+                    .map(|p| p.to_string())
+                    .unwrap_or_default(),
+            ),
+            (
+                &self.ts_relay_endpoints,
+                profile.tailscale.relay_server_static_endpoints.join(", "),
+            ),
+            (&self.ts_control_proxy, String::new()),
             (&self.name, profile.name),
             (&self.hostname, profile.hostname),
             (&self.network, profile.network_name),
@@ -204,8 +261,45 @@ impl MeshForm {
         } else {
             EasyTierOptions::default()
         };
+        let tailscale = if self.provider == MeshProvider::Tailscale {
+            let listen_raw = value(&self.ts_listen_port);
+            let listen_port = if listen_raw.is_empty() {
+                0
+            } else {
+                listen_raw.parse::<u16>().map_err(|_| {
+                    xrose_core::Error::config("Tailscale WireGuard 监听端口必须为 0–65535")
+                })?
+            };
+            let relay_raw = value(&self.ts_relay_port);
+            let relay_server_port =
+                if relay_raw.is_empty() {
+                    None
+                } else {
+                    Some(relay_raw.parse::<u16>().map_err(|_| {
+                        xrose_core::Error::config("Peer Relay 监听端口必须为 1–65535")
+                    })?)
+                };
+            let auth_key_raw = self.ts_auth_key.read(cx).value().to_string();
+            let control_proxy_raw = self.ts_control_proxy.read(cx).value().to_string();
+            TailscaleOptions {
+                auth_key: MeshSecret(auth_key_raw.clone()),
+                ephemeral: self.ts_ephemeral,
+                advertise_tags: list(&self.ts_tags),
+                ssh_server: self.tailscale.clone(),
+                taildrop_directory: value(&self.ts_taildrop_dir),
+                listen_port,
+                relay_server_port,
+                relay_server_static_endpoints: list(&self.ts_relay_endpoints),
+                control_proxy: MeshSecret(control_proxy_raw.clone()),
+                clear_auth_key: self.clear_auth_key && auth_key_raw.is_empty(),
+                clear_control_proxy: self.clear_control_proxy && control_proxy_raw.is_empty(),
+            }
+        } else {
+            TailscaleOptions::default()
+        };
         Ok(MeshProfile {
             easytier,
+            tailscale,
             id: self.id.clone(),
             name: value(&self.name),
             provider: self.provider,
@@ -283,6 +377,71 @@ fn empty_grid_field(label: SharedString, p: &Palette) -> Div {
         .min_w(px(0.))
         .child(div().text_xs().text_color(p.muted_fg).child(label))
         .child(div().text_sm().text_color(p.muted_fg).py_1().child("—"))
+}
+
+pub(super) fn format_peer_telemetry(
+    peer: &MeshPeer,
+    provider: MeshProvider,
+    lang: Language,
+    hide_ips: bool,
+    suffixes: &[&str],
+) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(ep) = peer
+        .endpoint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(format!(
+            "{} {}",
+            tr(lang, "物理端点", "Endpoint"),
+            xrose_core::privacy::mask_mesh_endpoint(ep, suffixes, hide_ips)
+        ));
+    }
+    if peer.connection.as_deref() == Some("relay")
+        && let Some(region) = peer
+            .relay_region
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        let display = if hide_ips {
+            xrose_core::privacy::mask_magic_dns_name(region, suffixes)
+        } else {
+            region.to_string()
+        };
+        parts.push(format!("{} {display}", tr(lang, "中继节点", "Relay")));
+    }
+    if let Some(nat) = peer
+        .nat_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(format!(
+            "NAT {}",
+            xrose_core::mesh::format_nat_type(nat, lang == Language::Zh)
+        ));
+    }
+    if let Some(loss) = peer.loss_rate {
+        parts.push(format!(
+            "{} {:.1}%",
+            tr(lang, "丢包", "Loss"),
+            (loss * 100.0).clamp(0.0, 100.0)
+        ));
+    }
+    if peer.tx_bytes.is_some() || peer.rx_bytes.is_some() {
+        parts.push(format!(
+            "↑ {} ↓ {}",
+            xrose_core::util::format_bytes(peer.tx_bytes.unwrap_or(0)),
+            xrose_core::util::format_bytes(peer.rx_bytes.unwrap_or(0))
+        ));
+    }
+    if provider == MeshProvider::Tailscale && peer.can_receive_files {
+        parts.push(tr(lang, "支持 Taildrop", "Taildrop ready").to_string());
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -554,32 +713,31 @@ impl AppView {
                     cx.notify();
                 })),
             )
-            .when(self.mesh_form.provider == MeshProvider::EasyTier, |bar| {
-                bar.child(
-                    Button::new("mesh-advanced")
-                        .compact()
-                        .ghost()
-                        .disabled(busy)
-                        .icon(if self.mesh_form.advanced_open {
-                            IconName::ChevronLeft
-                        } else {
-                            IconName::Settings
-                        })
-                        .label(if self.mesh_form.advanced_open {
-                            self.tr("基本设置", "Basic settings")
-                        } else {
-                            self.tr("高级设置", "Advanced settings")
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.mesh_form.advanced_open = !this.mesh_form.advanced_open;
-                            cx.notify();
-                        })),
-                )
-            });
-        let body = if self.mesh_form.advanced_open
-            && self.mesh_form.provider == MeshProvider::EasyTier
-        {
-            self.easytier_advanced_settings(&p, cx)
+            .child(
+                Button::new("mesh-advanced")
+                    .compact()
+                    .ghost()
+                    .disabled(busy)
+                    .icon(if self.mesh_form.advanced_open {
+                        IconName::ChevronLeft
+                    } else {
+                        IconName::Settings
+                    })
+                    .label(if self.mesh_form.advanced_open {
+                        self.tr("基本设置", "Basic settings")
+                    } else {
+                        self.tr("高级设置", "Advanced settings")
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.mesh_form.advanced_open = !this.mesh_form.advanced_open;
+                        cx.notify();
+                    })),
+            );
+        let body = if self.mesh_form.advanced_open {
+            match self.mesh_form.provider {
+                MeshProvider::EasyTier => self.easytier_advanced_settings(&p, cx),
+                MeshProvider::Tailscale => self.tailscale_advanced_settings(&p, cx),
+            }
         } else {
             let startup = toggle(
                 "mesh-connect-on-startup",
@@ -810,9 +968,13 @@ impl AppView {
             .overlay_closable(false)
             .on_close(move |_, window, cx| {
                 let _ = view.update(cx, |this, cx| {
-                    this.mesh_form
-                        .secret
-                        .update(cx, |s, cx| s.set_value("", window, cx));
+                    for input in [
+                        &this.mesh_form.secret,
+                        &this.mesh_form.ts_auth_key,
+                        &this.mesh_form.ts_control_proxy,
+                    ] {
+                        input.update(cx, |s, cx| s.set_value("", window, cx));
+                    }
                     this.mesh_form.error = None;
                     cx.notify();
                 });
@@ -839,9 +1001,13 @@ impl AppView {
                         Button::new("mesh-cancel")
                             .label(self.tr("取消", "Cancel"))
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.mesh_form
-                                    .secret
-                                    .update(cx, |s, cx| s.set_value("", window, cx));
+                                for input in [
+                                    &this.mesh_form.secret,
+                                    &this.mesh_form.ts_auth_key,
+                                    &this.mesh_form.ts_control_proxy,
+                                ] {
+                                    input.update(cx, |s, cx| s.set_value("", window, cx));
+                                }
                                 this.mesh_form.error = None;
                                 window.close_dialog(cx);
                             })),
@@ -859,9 +1025,13 @@ impl AppView {
                                     )
                                 }) {
                                     Ok(_) => {
-                                        this.mesh_form
-                                            .secret
-                                            .update(cx, |s, cx| s.set_value("", window, cx));
+                                        for input in [
+                                            &this.mesh_form.secret,
+                                            &this.mesh_form.ts_auth_key,
+                                            &this.mesh_form.ts_control_proxy,
+                                        ] {
+                                            input.update(cx, |s, cx| s.set_value("", window, cx));
+                                        }
                                         this.mesh_form.error = None;
                                         window.close_dialog(cx);
                                         this.sync(cx);
@@ -976,6 +1146,66 @@ impl AppView {
                     cx,
                 )));
             }
+            if let Some(nat) = &state.local_nat_type {
+                let lang = self.lang();
+                grid = grid.child(
+                    div().col_span(2).min_w(px(0.)).child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.muted_fg)
+                                    .child(self.tr("本机 NAT", "Local NAT")),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.fg)
+                                    .py_1()
+                                    .child(xrose_core::mesh::format_nat_type(
+                                        nat,
+                                        lang == Language::Zh,
+                                    )),
+                            ),
+                    ),
+                );
+            }
+            let taildrop_total =
+                state.taildrop_waiting + state.taildrop_receiving + state.taildrop_unread;
+            if taildrop_total > 0 {
+                let summary = if self.lang() == Language::Zh {
+                    format!(
+                        "待收 {} · 接收中 {} · 未读 {}",
+                        state.taildrop_waiting, state.taildrop_receiving, state.taildrop_unread
+                    )
+                } else {
+                    format!(
+                        "Waiting {} · Receiving {} · Unread {}",
+                        state.taildrop_waiting, state.taildrop_receiving, state.taildrop_unread
+                    )
+                };
+                grid = grid.child(
+                    div().col_span(2).min_w(px(0.)).child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(div().text_xs().text_color(p.muted_fg).child("Taildrop"))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.fg)
+                                    .py_1()
+                                    .child(summary),
+                            ),
+                    ),
+                );
+            }
         }
         Some(grid)
     }
@@ -1013,8 +1243,13 @@ impl AppView {
         for peer in peers {
             let has_address = !peer.addresses.is_empty();
             let peer_id = format!("mesh-peer-{profile_id}-{}", peer.id);
+            let detail_id = format!("mesh-peer-telemetry-{profile_id}-{}", peer.id);
             let expanded = self.mesh_expanded.contains(&peer_id);
-            let mut badges = super::mesh_sync::badges(peer, provider, lang, p);
+            let detail_expanded = self.mesh_expanded.contains(&detail_id);
+            let telemetry_text =
+                format_peer_telemetry(peer, provider, lang, self.hide_ips, &suffixes);
+            let mut badges =
+                super::mesh_sync::badges(peer, provider, lang, p, self.hide_ips, &suffixes);
             if let Some(probe) =
                 self.mesh_probe_feedback
                     .for_peer(profile_id, peer, std::time::Instant::now())
@@ -1057,6 +1292,20 @@ impl AppView {
                 MenuTarget::MeshPeer(profile_id.to_owned(), peer.id.clone()),
             );
             let hover_bg = p.row_hover();
+            let chevron_progress = telemetry_text
+                .is_some()
+                .then(|| {
+                    self.expand_motion
+                        .sample(&detail_id, detail_expanded, window, cx)
+                        .progress
+                })
+                .unwrap_or(0.0);
+            let detail_id_click = detail_id.clone();
+            let detail_label = if detail_expanded {
+                self.tr("收起链路详情", "Collapse link details")
+            } else {
+                self.tr("展开链路详情", "Expand link details")
+            };
             members = members.child(
                 div()
                     .id(SharedString::from(peer_id.clone()))
@@ -1127,7 +1376,20 @@ impl AppView {
                                         .min_h(px(26.))
                                         .child(tr(lang, "暂无 IP 地址", "No IP address")),
                                 )
-                            }),
+                            })
+                            .when_some(
+                                telemetry_text.clone().filter(|_| detail_expanded),
+                                |d, text| {
+                                    d.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.muted_fg)
+                                            .whitespace_normal()
+                                            .font_family(cx.theme().mono_font_family.clone())
+                                            .child(format!("↳ {text}")),
+                                    )
+                                },
+                            ),
                     )
                     .child(
                         div()
@@ -1136,10 +1398,16 @@ impl AppView {
                             .items_center()
                             .gap_2()
                             .when_some(peer.latency_ms, |d, ms| {
-                                d.child(div().text_xs().text_color(p.muted_fg).child(format!(
-                                    "{} {ms:.1} ms",
-                                    tr(lang, "设备延迟", "Device latency")
-                                )))
+                                let rtt_color = super::theme::latency_color_ms(
+                                    p,
+                                    Some(ms.round().max(0.0) as u32),
+                                );
+                                d.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rtt_color)
+                                        .child(format!("{ms:.1} ms")),
+                                )
                             })
                             .child(pill(
                                 if peer.online {
@@ -1153,7 +1421,30 @@ impl AppView {
                                 } else {
                                     p.panel_alt
                                 },
-                            )),
+                            ))
+                            .when(telemetry_text.is_some(), |d| {
+                                d.child(
+                                    Button::new(SharedString::from(format!("{detail_id}-toggle")))
+                                        .compact()
+                                        .custom(icon_button_style(p, false, cx))
+                                        .w(px(26.))
+                                        .h(px(26.))
+                                        .icon(
+                                            Icon::new(IconName::ChevronRight)
+                                                .rotate(percentage(0.25 * chevron_progress)),
+                                        )
+                                        .text_color(p.muted_fg)
+                                        .flex_shrink_0()
+                                        .accessibility_label(detail_label.clone())
+                                        .tooltip(detail_label)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if !this.mesh_expanded.remove(&detail_id_click) {
+                                                this.mesh_expanded.insert(detail_id_click.clone());
+                                            }
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
                     )
                     .child(
                         more_button(
@@ -1903,5 +2194,66 @@ mod card_tab_tests {
         activate_mesh_forwards_tab(&mut tabs, &mut collapsed, id);
         assert!(!collapsed.contains(id));
         assert_eq!(tabs.get(id), Some(&MeshCardTab::Forwards));
+    }
+
+    #[test]
+    fn telemetry_formatting_and_privacy_masking() {
+        use super::super::mesh_sync::peer_connection_badge;
+        use super::format_peer_telemetry;
+        use xrose_core::mesh::{MeshPeer, MeshProvider};
+        use xrose_core::settings::Language;
+
+        let direct_peer = MeshPeer {
+            id: "p1".into(),
+            connection: Some("direct".into()),
+            tunnel_proto: Some("udp".into()),
+            endpoint: Some("203.0.113.18:41641".into()),
+            nat_type: Some("port_restricted".into()),
+            loss_rate: Some(0.015),
+            tx_bytes: Some(1536),
+            rx_bytes: Some(4096),
+            can_receive_files: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            peer_connection_badge(&direct_peer, Language::Zh, false, &[]),
+            Some(("直连 · UDP".into(), true))
+        );
+        let clear_summary = format_peer_telemetry(
+            &direct_peer,
+            MeshProvider::Tailscale,
+            Language::Zh,
+            false,
+            &[],
+        )
+        .unwrap();
+        assert!(clear_summary.contains("203.0.113.18:41641"));
+        assert!(clear_summary.contains("NAT 端口受限锥型"));
+        assert!(clear_summary.contains("丢包 1.5%"));
+        assert!(clear_summary.contains("支持 Taildrop"));
+
+        let masked_summary = format_peer_telemetry(
+            &direct_peer,
+            MeshProvider::Tailscale,
+            Language::En,
+            true,
+            &[],
+        )
+        .unwrap();
+        assert!(masked_summary.contains("203.*.*.*:41641"));
+        assert!(!masked_summary.contains("203.0.113.18"));
+        assert!(masked_summary.contains("Taildrop ready"));
+
+        let relay_peer = MeshPeer {
+            id: "p2".into(),
+            connection: Some("relay".into()),
+            tunnel_proto: Some("derp".into()),
+            relay_region: Some("hkg".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            peer_connection_badge(&relay_peer, Language::Zh, true, &[]),
+            Some(("中继 · hkg".into(), false))
+        );
     }
 }
