@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 from pathlib import Path
 
@@ -21,6 +22,16 @@ CACHE = ROOT / "target/release-cache"
 
 def run(*args, **options):
     return subprocess.run(args, check=True, **options)
+
+
+def hdiutil(*args, **options):
+    for attempt in range(4):
+        try:
+            return run("hdiutil", *args, **options)
+        except subprocess.CalledProcessError:
+            if attempt == 3:
+                raise
+            time.sleep(1 << attempt)
 
 
 def digest(path):
@@ -86,7 +97,15 @@ def darwin(root, output, app, version, seed):
     shutil.copyfile(ROOT / "LICENSE", root / "LICENSE.txt")
     run("codesign", "--verify", "--strict", bundle)
     (root / "Applications").symlink_to("/Applications")
-    run("hdiutil", "create", "-volname", "Xrose", "-srcfolder", root, "-format", "UDZO", output)
+    for attempt in range(4):
+        output.unlink(missing_ok=True)
+        try:
+            run("hdiutil", "create", "-volname", "Xrose", "-srcfolder", root, "-format", "UDZO", output)
+            break
+        except subprocess.CalledProcessError:
+            if attempt == 3:
+                raise
+            time.sleep(1 << attempt)
     if distribution:
         run("codesign", "--sign", identity, "--timestamp", output)
     profile = os.getenv("XROSE_NOTARY_PROFILE")

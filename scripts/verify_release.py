@@ -9,21 +9,21 @@ import tempfile
 import zipfile
 from pathlib import Path
 
-from release import LOCK, digest, run
+from release import LOCK, digest, hdiutil, run
 
 
 @contextlib.contextmanager
 def extract(package, root):
     root.mkdir()
     if package.suffix == ".dmg":
-        run("hdiutil", "verify", package, stdout=subprocess.DEVNULL)
-        run("hdiutil", "attach", "-readonly", "-nobrowse", "-mountpoint", root, package)
+        hdiutil("verify", package, stdout=subprocess.DEVNULL)
+        hdiutil("attach", "-readonly", "-nobrowse", "-mountpoint", root, package)
         try:
             app = root / "Xrose.app"
             run("codesign", "--verify", "--strict", app)
             yield app / "Contents/MacOS/xrose-app", app / "Contents/Resources/xrose-seed"
         finally:
-            run("hdiutil", "detach", root)
+            hdiutil("detach", root)
         return
     if package.suffix == ".zip":
         with zipfile.ZipFile(package) as archive:
