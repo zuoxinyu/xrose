@@ -97,10 +97,12 @@ def darwin(root, output, app, version, seed):
     shutil.copyfile(ROOT / "LICENSE", root / "LICENSE.txt")
     run("codesign", "--verify", "--strict", bundle)
     (root / "Applications").symlink_to("/Applications")
+    size_mb = sum(f.lstat().st_size for f in root.rglob("*")) // (1024 * 1024) + 128
     for attempt in range(4):
         output.unlink(missing_ok=True)
+        extra = ("-size", f"{size_mb}m") if attempt else ()
         try:
-            run("hdiutil", "create", "-volname", "Xrose", "-srcfolder", root, "-format", "UDZO", output)
+            run("hdiutil", "create", "-volname", "Xrose", "-srcfolder", root, "-fs", "HFS+", *extra, "-format", "UDZO", output)
             break
         except subprocess.CalledProcessError:
             if attempt == 3:
