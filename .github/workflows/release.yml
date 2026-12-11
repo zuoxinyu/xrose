@@ -45,6 +45,12 @@ jobs:
             libxcb-shape0-dev libxrandr-dev libdbus-1-dev libgbm-dev libegl-dev libasound2-dev \
             libudev-dev libssl-dev libzstd-dev libdrm-dev libxdo-dev libx11-xcb-dev \
             dpkg-dev patchelf desktop-file-utils squashfs-tools zstd libfuse2t64
+      - name: Free disk space on macOS Intel runner
+        if: matrix.runner == 'macos-15-intel'
+        run: |
+          df -h
+          sudo rm -rf /usr/local/share/dotnet /Library/Frameworks/Mono.framework /Library/Developer/CoreSimulator/Volumes || true
+          df -h
       - name: Install macOS prerequisites
         if: runner.os == 'macOS'
         run: |

@@ -194,6 +194,16 @@ def main():
         formats.append("pkg.tar.zst")
     with tempfile.TemporaryDirectory(dir=out) as tmp:
         tmp = Path(tmp)
+        if os.getenv("GITHUB_ACTIONS") == "true":
+            staged_bins = tmp / "bins"
+            staged_bins.mkdir()
+            staged_app = staged_bins / app.name
+            staged_cli = staged_bins / cli.name
+            shutil.copy2(app, staged_app)
+            shutil.copy2(cli, staged_cli)
+            for sub in ("deps", "build", ".fingerprint", "incremental"):
+                shutil.rmtree(app.parent / sub, ignore_errors=True)
+            app, cli = staged_app, staged_cli
         seed = tmp / "seed"
         seed_files(seed, os_name, arch, cli)
         for variant in ("full", "lite"):
@@ -219,6 +229,7 @@ def main():
                     else:
                         arch_package(root, output, version)
                 output.replace(out / name)
+                shutil.rmtree(stage)
                 print(f"已生成 {name}", flush=True)
 
 
