@@ -40,6 +40,14 @@ const ERROR_FILE_ARG: &str = "--helper-error-file";
 
 #[cfg(target_os = "windows")]
 const TASK_NAME: &str = "XrosePrivilegeHelper";
+
+// Network data-plane children must not inherit a below-normal launcher.
+#[cfg(windows)]
+pub(crate) const NETWORK_PROCESS_FLAGS: u32 = {
+    use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, NORMAL_PRIORITY_CLASS};
+    CREATE_NO_WINDOW | NORMAL_PRIORITY_CLASS
+};
+
 #[cfg(target_os = "macos")]
 const LAUNCHD_LABEL: &str = "io.xrose.helper";
 #[cfg(target_os = "linux")]
@@ -1544,6 +1552,8 @@ mod platform {
     /// highest interactive token; a group principal does not identify the
     /// individual whose GUI and driver operations this helper must serve.
     fn task_xml(exe: &Path, user_sid: &str) -> String {
+        // Task Scheduler maps 5 to Normal. Its default (7) starves the helper
+        // and inherited network workers when foreground builds saturate the CPU.
         let command = xml_escape(&exe.to_string_lossy());
         let user_sid = xml_escape(user_sid);
         format!(
@@ -1582,7 +1592,7 @@ mod platform {
     <RunOnlyIfIdle>false</RunOnlyIfIdle>
     <WakeToRun>false</WakeToRun>
     <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
-    <Priority>7</Priority>
+    <Priority>5</Priority>
   </Settings>
   <Actions Context="Author">
     <Exec>
@@ -1603,6 +1613,7 @@ mod platform {
         assert_eq!(xml.matches(&format!("<UserId>{sid}</UserId>")).count(), 2);
         assert!(xml.contains("<LogonType>InteractiveToken</LogonType>"));
         assert!(xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
+        assert!(xml.contains("<Priority>5</Priority>"));
         assert!(!xml.contains("<GroupId>"));
         assert!(xml.contains(r"C:\Xrose &amp; test\xrose-app.exe"));
         assert!(xml.contains("<Arguments>--helper</Arguments>"));

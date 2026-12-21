@@ -367,7 +367,7 @@ pub fn dispatch(request: &Request) -> Result<Reply> {
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped());
             #[cfg(windows)]
-            command.creation_flags(0x08000000);
+            command.creation_flags(super::privilege::NETWORK_PROCESS_FLAGS);
             let mut child = command
                 .spawn()
                 .map_err(|_| Error::process("提权助手无法启动 TUN 核心"))?;
@@ -542,6 +542,30 @@ pub(crate) fn session_listeners(session: &str, pid: u32) -> Option<Vec<std::net:
     (reply.pid == pid).then_some(reply.listeners).flatten()
 }
 
+// A late IPC reply is not an exit status. Only Poll is safe to repeat; never
+// replay a start/stop, a rejected session or a protocol error.
+#[derive(Default)]
+struct PollHealth {
+    misses: u8,
+}
+
+impl PollHealth {
+    fn observe(&mut self, pid: u32, response: Result<Reply>) -> Result<Option<Reply>> {
+        match response {
+            Ok(reply) if reply.pid == pid && reply.version == VERSION => {
+                self.misses = 0;
+                Ok(Some(reply))
+            }
+            Ok(_) => Err(Error::process("TUN 助手返回的内核身份不匹配")),
+            Err(Error::Other(_) | Error::Io(_)) if self.misses < 2 => {
+                self.misses += 1;
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
 pub struct Client {
     request: Request,
     pid: u32,
@@ -597,11 +621,28 @@ impl Client {
         if self.stopped {
             return Ok(exit_status_from_code(1));
         }
+        let mut health = PollHealth::default();
         loop {
-            let reply = self
-                .send(Command::Poll)
-                .await
-                .map_err(std::io::Error::other)?;
+            let delayed = health.misses != 0;
+            let outcome = health.observe(self.pid, self.send(Command::Poll).await);
+            let Some(reply) = outcome.map_err(std::io::Error::other)? else {
+                if !delayed {
+                    self.logs.push(
+                        crate::core::LogStream::App,
+                        crate::settings::LogLevel::Warn,
+                        "TUN 助手暂时未响应，正在复核内核状态",
+                    );
+                }
+                tokio::time::sleep(Duration::from_millis(250 * u64::from(health.misses))).await;
+                continue;
+            };
+            if delayed && reply.exit_code.is_none() {
+                self.logs.push(
+                    crate::core::LogStream::App,
+                    crate::settings::LogLevel::Info,
+                    "TUN 助手通信已恢复，原内核仍在运行",
+                );
+            }
             for (stderr, line) in reply.lines {
                 self.logs.core_line(
                     if stderr {
@@ -664,6 +705,37 @@ impl Drop for Client {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn delayed_tun_poll_is_not_an_exit_or_a_new_session() {
+        use super::*;
+        let reply = |pid, exit_code| {
+            Ok(Reply {
+                version: VERSION,
+                pid,
+                listeners: None,
+                exit_code,
+                lines: vec![],
+            })
+        };
+        let mut health = PollHealth::default();
+        let lost = || Err(Error::other("读取助手响应失败"));
+        assert!(health.observe(7, lost()).unwrap().is_none());
+        assert!(health.observe(7, reply(7, None)).unwrap().is_some());
+        assert_eq!(health.misses, 0);
+        for _ in 0..2 {
+            assert!(health.observe(7, lost()).unwrap().is_none());
+        }
+        assert!(health.observe(7, lost()).is_err());
+        let exit = health.observe(7, reply(7, Some(1))).unwrap().unwrap();
+        assert_eq!(exit.exit_code, Some(1));
+        assert!(health.observe(7, reply(8, None)).is_err());
+        assert!(
+            health
+                .observe(7, Err(Error::process("TUN 助手会话已结束")))
+                .is_err()
+        );
+    }
+
     #[test]
     fn xray_tun_uses_registered_core_kind_and_tracks_gateway_addresses() {
         let root = tempfile::tempdir().unwrap();

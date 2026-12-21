@@ -492,8 +492,7 @@ async fn spawn_child(ctx: &RunContext) -> std::io::Result<Child> {
     }
     #[cfg(windows)]
     {
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
+        command.creation_flags(crate::system::privilege::NETWORK_PROCESS_FLAGS);
     }
     let mut child = command.spawn()?;
     #[cfg(windows)]

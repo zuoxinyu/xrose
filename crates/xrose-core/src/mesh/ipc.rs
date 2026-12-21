@@ -445,7 +445,7 @@ pub fn dispatch(request: &MeshRequest) -> Result<MeshReply> {
             #[cfg(windows)]
             {
                 use std::os::windows::process::CommandExt;
-                command.creation_flags(0x08000000);
+                command.creation_flags(crate::system::privilege::NETWORK_PROCESS_FLAGS);
             }
             let mut child = command
                 .spawn()

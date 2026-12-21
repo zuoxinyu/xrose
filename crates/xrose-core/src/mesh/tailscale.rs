@@ -1174,7 +1174,7 @@ impl Backend {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000);
+            cmd.creation_flags(crate::system::privilege::NETWORK_PROCESS_FLAGS);
         }
         let mut forwards = super::forwards::Forwards::new(bridge, password);
         forwards.apply(&p.port_forwards).await?;
