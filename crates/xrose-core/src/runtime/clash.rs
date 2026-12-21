@@ -146,6 +146,7 @@ impl ClashClient {
             client: crate::http_client_builder()
                 .timeout(Duration::from_secs(5))
                 .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .unwrap_or_default(),
         }

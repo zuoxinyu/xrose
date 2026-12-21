@@ -5,6 +5,7 @@ pub mod binary;
 pub mod job;
 pub mod logs;
 pub mod process;
+mod readiness;
 
 use std::path::{Path, PathBuf};
 
@@ -471,19 +472,8 @@ impl CoreManager {
         spec.workdir = Some(self.paths.data_dir.clone());
         spec.config_path = Some(outcome.config_path.clone());
         spec.elevated_tun = uses_native_tun(model, core);
-        let watchdog = WatchdogConfig {
-            enabled: settings.watchdog,
-            max_retries: settings.watchdog_max_retries,
-        };
-        self.supervisor.start(spec, watchdog).await?;
-        if core == CoreKind::SingBox
-            && let Err(err) = self
-                .restore_mesh_selectors(&outcome.compiled, settings)
-                .await
-        {
-            self.supervisor.stop().await?;
-            return Err(err);
-        }
+        self.launch_checked(spec, &outcome.compiled, settings, false)
+            .await?;
         *self.applied.lock() = Some(AppliedConfig {
             model: model.clone(),
             settings: settings.clone(),
@@ -553,14 +543,11 @@ impl CoreManager {
             compiled: outcome.compiled.clone(),
             path: outcome.config_path.clone(),
         };
-        self.supervisor.stop().await?;
+        self.stop_for_replacement().await?;
         before_start.await;
         let (ok, rolled_back, rollback_failed, message) =
-            replace_with_rollback_detailed(self.spawn_reloaded(&next), async {
-                self.supervisor.stop().await?;
-                self.spawn_reloaded(&old).await
-            })
-            .await;
+            replace_with_rollback_detailed(self.spawn_applied(&next), self.restore_previous(&old))
+                .await;
         if !ok {
             let detail = ReloadOutcome {
                 ok: false,
@@ -586,37 +573,6 @@ impl CoreManager {
         Ok((outcome, detail))
     }
 
-    async fn spawn_reloaded(&self, applied: &AppliedConfig) -> Result<()> {
-        self.spawn_applied(applied).await?;
-        if applied.core == CoreKind::SingBox {
-            self.restore_mesh_selectors(&applied.compiled, &applied.settings)
-                .await?;
-        }
-        Ok(())
-    }
-
-    /// sing-box prefers the cached selection over its configured default. A choice made
-    /// while stopped (or before a new gateway existed) must reach the running selector.
-    async fn restore_mesh_selectors(
-        &self,
-        compiled: &CompiledConfig,
-        settings: &Settings,
-    ) -> Result<()> {
-        let client = crate::runtime::ClashClient::new(settings.api_port, "");
-        for (group, tag) in adapters::singbox::mesh_selector_defaults(compiled) {
-            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
-            while let Err(error) = client.select(group, tag).await {
-                if !self.state().phase.is_alive() || tokio::time::Instant::now() >= deadline {
-                    return Err(Error::other(format!(
-                        "无法应用出站组的节点选择，请检查内核状态：{error}"
-                    )));
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-            }
-        }
-        Ok(())
-    }
-
     pub async fn stop(&self) -> Result<()> {
         let _guard = self.operation.lock().await;
         self.supervisor.stop().await
@@ -630,6 +586,16 @@ impl CoreManager {
 
     pub async fn restart(&self) -> Result<()> {
         let _guard = self.operation.lock().await;
+        let applied = self.applied.lock().clone();
+        if let Some(applied) = applied
+            && applied.core == CoreKind::SingBox
+            && adapters::singbox::mesh_selector_defaults(&applied.compiled)
+                .next()
+                .is_some()
+        {
+            self.stop_for_replacement().await?;
+            return self.spawn_applied(&applied).await;
+        }
         self.supervisor.restart().await
     }
 
@@ -835,17 +801,13 @@ impl CoreManager {
             *self.last_validation.lock() = Some(report);
             return Err(Error::other(reason));
         }
-        self.supervisor.stop().await?;
+        self.stop_for_replacement().await?;
         let next = AppliedConfig {
             model,
             compiled: compiled.clone(),
             ..old.clone()
         };
-        replace_with_rollback(self.spawn_applied(&next), async {
-            self.supervisor.stop().await?;
-            self.spawn_applied(old).await
-        })
-        .await?;
+        replace_with_rollback(self.spawn_applied(&next), self.restore_previous(old)).await?;
         *self.applied.lock() = Some(next);
         *self.last_compiled.lock() = Some(compiled);
         *self.last_validation.lock() = Some(report);
@@ -865,44 +827,34 @@ impl CoreManager {
         spec.workdir = Some(self.paths.data_dir.clone());
         spec.config_path = Some(applied.path.clone());
         spec.elevated_tun = uses_native_tun(&applied.model, applied.core);
-        // Do not let watchdog retries conceal a failed transaction.
-        self.supervisor
-            .start(
-                spec,
-                WatchdogConfig {
-                    enabled: false,
-                    max_retries: 0,
-                },
-            )
-            .await?;
-        let started = tokio::time::Instant::now();
-        let deadline = started + std::time::Duration::from_secs(30);
-        loop {
-            let state = self.state();
-            let ready = state.phase == ProcessPhase::Running
-                && started.elapsed() >= std::time::Duration::from_secs(2);
-            #[cfg(windows)]
-            let ready = ready
-                && state.pid.is_some_and(|pid| {
-                    applied
-                        .compiled
-                        .inbounds
-                        .iter()
-                        .filter(|i| {
-                            i.port != 0 && ["mixed", "http", "socks"].contains(&i.kind.as_str())
-                        })
-                        .all(|i| crate::system::port_owner::owns_listener(pid, i.port))
-                });
-            if startup_ready(state.phase, ready, tokio::time::Instant::now() >= deadline)? {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        self.launch_checked(spec, &applied.compiled, &applied.settings, true)
+            .await
+    }
+
+    async fn restore_previous(&self, old: &AppliedConfig) -> Result<()> {
+        // Never overwrite the candidate file while its child may still be starting.
+        if self.state().phase.is_alive() {
+            self.logs.push(
+                LogStream::App,
+                crate::settings::LogLevel::Error,
+                "新内核未确认停止，已取消恢复原配置，请检查提权助手状态",
+            );
+            return Err(Error::process("新内核未停止，无法恢复原配置"));
         }
-        self.supervisor.set_watchdog(WatchdogConfig {
-            enabled: applied.settings.watchdog,
-            max_retries: applied.settings.watchdog_max_retries,
-        });
-        Ok(())
+        self.logs.push(
+            LogStream::App,
+            crate::settings::LogLevel::Warn,
+            "应用新配置失败，正在恢复原代理配置",
+        );
+        let result = self.spawn_applied(old).await;
+        if result.is_err() {
+            self.logs.push(
+                LogStream::App,
+                crate::settings::LogLevel::Error,
+                "恢复原代理配置失败，请检查内核启动日志",
+            );
+        }
+        result
     }
 
     /// Re-runs validation against the most recently written config.
