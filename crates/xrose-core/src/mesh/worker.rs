@@ -1,4 +1,7 @@
 //! Private worker entry point. Credentials arrive through an inherited pipe.
+#[path = "worker_dns.rs"]
+mod dns;
+
 use super::{
     MeshPhase, MeshProvider, MeshRuntimeView,
     ipc::{Bootstrap, WorkerCommand},
@@ -57,6 +60,7 @@ pub fn main() -> Result<()> {
         ..Default::default()
     };
     publish(&final_state);
+    let mut dns = dns::DnsRules::default();
     let result=runtime.block_on(async {
         let Some(started) = stopping.run_until_cancelled(Backend::start(&boot)).await else {
             return Ok::<(), Error>(());
@@ -65,8 +69,6 @@ pub fn main() -> Result<()> {
         let backend_notify = backend.notify_handle();
         let mut interval=tokio::time::interval(std::time::Duration::from_secs(2));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut dns_suffix=None;
-        let mut dns_warning=None;
         let mut probe=None;
         let mut current_profile = boot.profile.clone();
         let baselines = BaselineReader::new(boot.baseline.proxy_tun_addresses.clone());
@@ -74,9 +76,13 @@ pub fn main() -> Result<()> {
         let mut last_notify_publish = std::time::Instant::now() - std::time::Duration::from_secs(1);
         let mut pending_notify_publish = false;
         loop {tokio::select!{
+            result = dns.complete(&mut final_state), if dns.busy() => {
+                result?;
+                publish(&final_state);
+            }
             command=receiver.recv()=> match command {
                 Some(WorkerCommand::Stop)|None=>break,
-                Some(WorkerCommand::Logout)=>{backend.logout().await?;break;}
+                Some(WorkerCommand::Logout)=>{stopping.cancel();backend.logout().await?;break;}
                 Some(WorkerCommand::SetForwards { id, rules }) => {
                     let result = backend.update_forwards(&mut current_profile, rules).await;
                     final_state.forward_update = Some(super::ForwardUpdate {
@@ -98,7 +104,7 @@ pub fn main() -> Result<()> {
                         state.probe = probe.clone();
                         state.forward_update = final_state.forward_update.clone();
                         state.routes = final_state.routes.clone();
-                        if state.error.is_none() { state.error = dns_warning.clone(); }
+                        dns.observe(&mut state);
                         final_state = state;
                         publish(&final_state);
                         last_notify_publish = std::time::Instant::now();
@@ -122,7 +128,7 @@ pub fn main() -> Result<()> {
                         state.probe = probe.clone();
                         state.forward_update = final_state.forward_update.clone();
                         state.routes = final_state.routes.clone();
-                        if state.error.is_none() { state.error = dns_warning.clone(); }
+                        dns.observe(&mut state);
                         final_state = state;
                         publish(&final_state);
                         last_notify_publish = std::time::Instant::now();
@@ -137,7 +143,7 @@ pub fn main() -> Result<()> {
                     state.probe = probe.clone();
                     state.forward_update = final_state.forward_update.clone();
                     state.routes = final_state.routes.clone();
-                    if state.error.is_none() { state.error = dns_warning.clone(); }
+                    dns.observe(&mut state);
                     final_state = state;
                     publish(&final_state);
                     last_notify_publish = std::time::Instant::now();
@@ -176,18 +182,7 @@ pub fn main() -> Result<()> {
                     }
                 }
                 state.routes.sort();state.routes.dedup();
-                if state.phase==MeshPhase::Connected && state.dns_suffix!=dns_suffix {
-                    super::platform::cleanup_dns(&boot.directory)?;
-                    dns_warning=None;
-                    if let(Some(suffix),Some(address))=(&state.dns_suffix,&state.dns_address){
-                        if let Err(error)=super::platform::set_dns(&boot.directory,&boot.profile.id,&state.interface,suffix,address) {
-                            super::platform::cleanup_dns(&boot.directory)?;
-                            dns_warning=Some(format!("系统组网域名解析未启用：{error}；可继续通过 IP 或应用代理访问"));
-                        }
-                    }
-                    dns_suffix=state.dns_suffix.clone();
-                }
-                if state.error.is_none() { state.error=dns_warning.clone(); }
+                dns.reconcile(&mut state, &boot, &stopping);
                 final_state=state;publish(&final_state);
             }
         }}
@@ -195,8 +190,11 @@ pub fn main() -> Result<()> {
         drop(backend);
         Ok::<(),Error>(())
     });
+    // Early exits (including route protection) must drain the writer before cleanup.
+    stopping.cancel();
+    let drained = runtime.block_on(dns.complete(&mut final_state));
     let cleanup = super::platform::cleanup_dns(&boot.directory);
-    let error = result.and(cleanup).err();
+    let error = result.and(drained).and(cleanup).err();
     final_state.finish(error.map(|e| e.to_string()));
     publish(&final_state);
     // Bound runtime teardown so stray blocking tasks inside third-party backends

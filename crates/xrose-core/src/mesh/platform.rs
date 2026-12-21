@@ -5,6 +5,7 @@ mod unix;
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+use tokio_util::sync::CancellationToken;
 #[cfg(unix)]
 pub use unix::{baseline_with_proxy_tun, interface_routes};
 #[cfg(windows)]
@@ -103,6 +104,11 @@ impl NetworkBaseline {
 
 #[cfg(windows)]
 pub fn powershell(script: &str) -> Result<String> {
+    powershell_with_cancel(script, None)
+}
+
+#[cfg(windows)]
+fn powershell_with_cancel(script: &str, cancel: Option<&CancellationToken>) -> Result<String> {
     use base64::Engine;
     use std::os::windows::process::CommandExt;
     let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
@@ -130,15 +136,23 @@ pub fn powershell(script: &str) -> Result<String> {
     });
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let status = loop {
-        if let Some(status) = child
-            .try_wait()
-            .map_err(|_| Error::other("网络操作状态异常"))?
-        {
-            break status;
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(Error::other("网络操作状态异常"));
+            }
         }
-        if std::time::Instant::now() > deadline {
+        let cancelled = cancel.is_some_and(CancellationToken::is_cancelled);
+        if cancelled || std::time::Instant::now() > deadline {
+            // Reap the writer before cleanup can remove its journal and NRPT rules.
             let _ = child.kill();
             let _ = child.wait();
+            if cancelled {
+                return Err(Error::other("Windows 网络操作已取消"));
+            }
             return Err(Error::other("Windows 网络操作超时，请检查系统网络服务"));
         }
         std::thread::sleep(std::time::Duration::from_millis(30));
@@ -262,6 +276,20 @@ pub fn set_dns(
     suffix: &str,
     address: &str,
 ) -> Result<()> {
+    set_dns_with_cancel(root, session, interface, suffix, address, None)
+}
+
+pub(super) fn set_dns_with_cancel(
+    root: &Path,
+    session: &str,
+    interface: &str,
+    suffix: &str,
+    address: &str,
+    cancel: Option<&CancellationToken>,
+) -> Result<()> {
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(Error::other("组网域名解析配置已取消"));
+    }
     if !valid_interface_name(interface)
         || !super::coexist::valid_suffix(suffix)
         || address
@@ -281,7 +309,7 @@ pub fn set_dns(
             quote(&format!(".{suffix}")),
             quote(address)
         );
-        powershell(&script)?;
+        powershell_with_cancel(&script, cancel)?;
     }
     #[cfg(unix)]
     unix::set_dns(root, session, interface, suffix, address)?;
@@ -611,6 +639,25 @@ mod tests {
         assert!(cleanup_dns(&profile).is_err());
         assert!(journal.exists());
     }
+    #[test]
+    fn cancelled_dns_install_does_not_write_a_journal() {
+        let root = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        // Invalid input also prevents real DNS writes if the cancellation check regresses.
+        let error = set_dns_with_cancel(
+            root.path(),
+            "test",
+            "bad/iface",
+            "mesh.example",
+            "127.0.0.153",
+            Some(&cancel),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("已取消"));
+        assert!(!root.path().join("dns-owner.json").exists());
+    }
+
     #[test]
     fn invalid_dns_never_writes_a_journal() {
         let root = tempfile::tempdir().unwrap();
