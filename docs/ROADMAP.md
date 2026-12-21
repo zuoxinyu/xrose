@@ -30,6 +30,7 @@ Xrose 正按阶段演进至自研 Rust 统一数据面内核 **Project Xristina*
 ### 组网
 - [x] 设备信息完善（P2P/Relay/NAT、丢包与收发字节遥测）
 - [x] DERP 与高阶能力支持（Tailscale DERP 代理 / Peer Relay / SSH / Taildrop，EasyTier WG 门户 / MagicDNS / IPv6 双栈 / 安全模式 / ACL v1）
+- [ ] [统一设备信任与授权](PLAN.MESH-TRUST.md)（#13）：按设备配对、按操作授权，覆盖配置共享、Taildrop、TailRemote 与 SSH。
 
 ### 系统集成
 
