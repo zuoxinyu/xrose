@@ -1784,6 +1784,10 @@ impl AppService {
             let mut saved = settings.clone();
             // Only the proxy worker commits the state of the OS operation.
             saved.system_proxy = current.system_proxy;
+            #[cfg(windows)]
+            {
+                saved.resume_system_proxy = current.resume_system_proxy;
+            }
             saved.save(&self.inner.paths.settings_file())?;
             let mut updates = self.inner.updates.lock();
             for core in CoreKind::all() {
@@ -4494,7 +4498,7 @@ impl AppService {
         // Begin crash recovery after the GUI has acquired its single-instance lock.
         let recovering = self.inner.paths.proxy_snapshot().exists();
         if recovering {
-            self.set_system_proxy(false);
+            self.recover_system_proxy();
         }
         self.spawn(async move {
             while service.is_busy("proxy") {
@@ -4510,6 +4514,16 @@ impl AppService {
             }
             if settings.startup_proxy {
                 service.start_core();
+                #[cfg(windows)]
+                if settings.resume_system_proxy && !settings.system_proxy {
+                    while service.is_busy("core") {
+                        if service.inner.shutting_down.load(Ordering::Acquire) {
+                            return;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    }
+                    service.resume_startup_proxy();
+                }
             }
             if settings.check_app_updates {
                 if settings.startup_proxy

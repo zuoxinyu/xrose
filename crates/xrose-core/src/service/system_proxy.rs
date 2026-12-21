@@ -6,6 +6,13 @@ enum Change {
     Enable,
     Refresh,
     Restore,
+    Recover,
+}
+
+impl Change {
+    fn enabling(self) -> bool {
+        matches!(self, Self::Enable | Self::Refresh)
+    }
 }
 
 #[derive(Default)]
@@ -50,8 +57,33 @@ impl AppService {
         );
     }
 
+    pub(super) fn recover_system_proxy(&self) {
+        self.queue_proxy(&mut self.inner.proxy_requests.lock(), Change::Recover);
+    }
+
+    #[cfg(windows)]
+    pub(super) fn resume_startup_proxy(&self) {
+        if !self.is_running()
+            || self.inner.last_start_failed.load(Ordering::Relaxed)
+            || self.model().work_mode == WorkMode::Mesh
+            || self.inner.mesh_proxy_suspended.load(Ordering::Acquire)
+            || self.inner.paths.proxy_snapshot().exists()
+        {
+            return;
+        }
+        let mut requests = self.inner.proxy_requests.lock();
+        let settings = self.settings();
+        if requests.target.is_none()
+            && settings.startup_proxy
+            && settings.resume_system_proxy
+            && !settings.system_proxy
+        {
+            self.queue_proxy(&mut requests, Change::Enable);
+        }
+    }
+
     fn queue_proxy(&self, requests: &mut Requests, change: Change) {
-        let enabled = change != Change::Restore;
+        let enabled = change.enabling();
         if requests.closing || (enabled && requests.stopping_core) {
             return;
         }
@@ -155,7 +187,11 @@ impl AppService {
                     }
                 }
             };
-            let enabled = next != Change::Restore;
+            let enabled = next.enabling();
+            #[cfg(windows)]
+            if enabled && !self.wait_for_proxy_listener() {
+                continue;
+            }
             let result = if enabled {
                 self.apply_desktop_proxy(&manager, next == Change::Refresh)
             } else {
@@ -170,12 +206,12 @@ impl AppService {
                     if !enabled {
                         self.inner.proxy_observation.write().clear_expected();
                     }
-                    self.record_proxy_state(enabled);
+                    self.record_proxy_state(enabled, Some(next));
                 }
                 Err(error) => {
                     if enabled && manager.has_snapshot() {
                         if let Err(restore) = manager.restore() {
-                            self.record_proxy_state(true);
+                            self.record_proxy_state(true, None);
                             self.notify(ToastLevel::Error, format!("设置系统代理失败：{error}。还原失败：{restore}，请重试关闭系统代理"));
                             continue;
                         }
@@ -187,7 +223,7 @@ impl AppService {
                     if !manager.has_snapshot() {
                         self.inner.proxy_observation.write().clear_expected();
                     }
-                    self.record_proxy_state(manager.has_snapshot());
+                    self.record_proxy_state(manager.has_snapshot(), None);
                     self.notify(
                         ToastLevel::Error,
                         format!(
@@ -204,13 +240,66 @@ impl AppService {
         }
     }
 
-    fn record_proxy_state(&self, enabled: bool) {
+    // The supervisor returns after scheduling its child. Wait off the UI thread
+    // until the correct child owns the listener. New requests supersede this one.
+    #[cfg(windows)]
+    fn wait_for_proxy_listener(&self) -> bool {
+        use std::time::{Duration, Instant};
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            {
+                let requests = self.inner.proxy_requests.lock();
+                if requests.closing
+                    || requests.stopping_core
+                    || requests.next.is_some()
+                    || self.inner.shutting_down.load(Ordering::Acquire)
+                {
+                    return false;
+                }
+            }
+            let state = self.inner.core.state();
+            if state.phase == ProcessPhase::Running
+                && let Some(http) = self.inner.core.active_proxy("http")
+                && state
+                    .pid
+                    .is_some_and(|pid| crate::system::port_owner::owns_listener(pid, http.port))
+            {
+                let latest = self.inner.core.state();
+                if latest.phase == ProcessPhase::Running && latest.pid == state.pid {
+                    let requests = self.inner.proxy_requests.lock();
+                    return requests.next.is_none()
+                        && !requests.stopping_core
+                        && !requests.closing
+                        && !self.inner.shutting_down.load(Ordering::Acquire);
+                }
+            }
+            if !matches!(state.phase, ProcessPhase::Starting | ProcessPhase::Running)
+                || Instant::now() >= deadline
+            {
+                self.notify(
+                    ToastLevel::Error,
+                    "系统代理未启用：请检查内核进程和 HTTP 或混合端口是否已就绪",
+                );
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn record_proxy_state(&self, enabled: bool, _change: Option<Change>) {
         if self.inner.mesh_proxy_suspended.load(Ordering::Acquire) {
             return;
         }
         let result = {
             let mut settings = self.inner.settings.write();
             settings.system_proxy = enabled;
+            #[cfg(windows)]
+            if matches!(
+                _change,
+                Some(Change::Enable | Change::Refresh | Change::Restore)
+            ) {
+                settings.resume_system_proxy = enabled;
+            }
             settings.save(&self.inner.paths.settings_file())
         };
         if let Err(err) = result {
@@ -316,7 +405,7 @@ impl AppService {
             if let Err(err) = manager.restore() {
                 self.notify(ToastLevel::Error, format!("退出时还原系统代理失败：{err}"));
             } else {
-                self.record_proxy_state(false);
+                self.record_proxy_state(false, None);
             }
         }
         self.inner.pac.lock().take();
@@ -326,6 +415,56 @@ impl AppService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn exit_and_crash_cleanup_preserve_choice_but_manual_disable_clears_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = AppService::with_paths(AppPaths::from_root(dir.path())).unwrap();
+        service.inner.settings.write().startup_proxy = true;
+        service.record_proxy_state(true, Some(Change::Enable));
+        service.inner.proxy_requests.lock().managed = true;
+        assert!(!service.inner.paths.proxy_snapshot().exists());
+        service.close_system_proxy();
+        let after_exit = Settings::load(&service.paths().settings_file()).unwrap();
+        assert!(after_exit.resume_system_proxy);
+        assert!(!after_exit.system_proxy);
+        service.record_proxy_state(false, Some(Change::Recover));
+        assert!(service.settings().resume_system_proxy);
+        service.record_proxy_state(false, Some(Change::Restore));
+        let after_disable = Settings::load(&service.paths().settings_file()).unwrap();
+        assert!(!after_disable.resume_system_proxy);
+        assert!(after_disable.startup_proxy);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn settings_save_does_not_clobber_a_newer_proxy_choice() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = AppService::with_paths(AppPaths::from_root(dir.path())).unwrap();
+        let mut stale = service.settings();
+        stale.start_minimized = !stale.start_minimized;
+        service.record_proxy_state(true, Some(Change::Enable));
+        service.save_settings(&stale).unwrap();
+        let after_save = Settings::load(&service.paths().settings_file()).unwrap();
+        assert!(after_save.system_proxy && after_save.resume_system_proxy);
+        assert_eq!(after_save.start_minimized, stale.start_minimized);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stopped_core_and_cancelled_request_do_not_touch_os_proxy() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = AppService::with_paths(AppPaths::from_root(dir.path())).unwrap();
+        service.inner.settings.write().startup_proxy = true;
+        service.inner.settings.write().resume_system_proxy = true;
+        service.resume_startup_proxy();
+        assert!(!service.is_busy("proxy"));
+        service.inner.proxy_requests.lock().next = Some(Change::Restore);
+        assert!(!service.wait_for_proxy_listener());
+        assert!(!service.inner.paths.proxy_snapshot().exists());
+    }
+
     #[test]
     fn pending_os_change_keeps_snapshot_responsive_and_honors_last_request() {
         use std::time::Duration;

@@ -188,6 +188,9 @@ pub struct Settings {
     pub api_port: u16,
     pub stats_port: u16,
     pub system_proxy: bool,
+    /// Last successful desktop proxy choice, independent of shutdown cleanup.
+    #[cfg(windows)]
+    pub resume_system_proxy: bool,
     pub pac_enabled: bool,
     pub pac_port: u16,
     pub tun_enabled: bool,
@@ -276,6 +279,8 @@ impl Default for Settings {
             api_port: 9090,
             stats_port: 10085,
             system_proxy: false,
+            #[cfg(windows)]
+            resume_system_proxy: false,
             pac_enabled: false,
             pac_port: 7891,
             tun_enabled: false,
@@ -349,6 +354,10 @@ impl Settings {
         let bytes = std::fs::read(path)?;
         let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
         let mut settings: Self = serde_json::from_value(value.clone()).unwrap_or_default();
+        #[cfg(windows)]
+        if value.get("resume_system_proxy").is_none() {
+            settings.resume_system_proxy = settings.system_proxy;
+        }
         if let Some(encrypted) = value.get("lan_credentials") {
             use crate::storage::crypto::SecretBox;
             let encrypted = encrypted
