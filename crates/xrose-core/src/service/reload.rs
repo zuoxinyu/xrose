@@ -35,6 +35,7 @@ impl AppService {
                 let Some(inner) = weak.upgrade() else { break };
                 let service = AppService { inner };
                 let deadline = if service.is_running()
+                    && !service.inner.network_recovering.load(Ordering::Acquire)
                     && !service.is_busy("core")
                     && !service.is_busy("helper")
                 {
@@ -99,7 +100,10 @@ impl AppService {
         }
         let mut reload = self.inner.reload.lock();
         if automatic
-            && (!settings.hot_reload || !self.is_running() || !reload.ready(Instant::now()))
+            && (!settings.hot_reload
+                || self.inner.network_recovering.load(Ordering::Acquire)
+                || !self.is_running()
+                || !reload.ready(Instant::now()))
         {
             return None;
         }

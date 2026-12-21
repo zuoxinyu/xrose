@@ -18,6 +18,7 @@ mod mesh_tools;
 mod network_diagnostics;
 mod node_switch;
 mod outbound_groups;
+mod recovery;
 mod reload;
 mod routing_transfer;
 mod system_proxy;
@@ -27,6 +28,7 @@ mod tray;
 pub use tray::{TrayIndicator, TrayStatus};
 mod update_check;
 mod vpn_auth;
+mod wake;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -678,6 +680,8 @@ struct Inner {
     mesh_sync: mesh_sync::SyncState,
     mesh: crate::mesh::controller::MeshController,
     mesh_reconnect: Mutex<mesh_reconnect::ReconnectState>,
+    core_recovery: Mutex<recovery::CoreRecovery>,
+    network_recovering: AtomicBool,
     mesh_connection_errors: RwLock<BTreeMap<String, String>>,
     paths: AppPaths,
     settings: RwLock<Settings>,
@@ -872,6 +876,8 @@ impl AppService {
             statistics,
             mesh_sync: Default::default(),
             mesh_reconnect: Default::default(),
+            core_recovery: Default::default(),
+            network_recovering: AtomicBool::new(false),
             mesh_connection_errors: Default::default(),
             mesh,
             paths,
@@ -4549,7 +4555,10 @@ impl AppService {
     }
 
     pub fn start_core(&self) {
-        if self.model().work_mode == WorkMode::Mesh {
+        if self.inner.shutting_down.load(Ordering::Acquire) {
+            return;
+        }
+        if self.inner.model.read().work_mode == WorkMode::Mesh {
             self.inner
                 .mesh_takeover_requested
                 .store(true, Ordering::Release);
@@ -4557,8 +4566,12 @@ impl AppService {
         if self.is_running() {
             return;
         }
-        if !self.inner.busy.write().insert("core".into()) {
-            return;
+        {
+            let mut busy = self.inner.busy.write();
+            if !busy.insert("core".into()) {
+                return;
+            }
+            self.inner.core_recovery.lock().cancel(false);
         }
         let seq = self.inner.apply_seq.fetch_add(1, Ordering::SeqCst) + 1;
         self.inner.last_start_failed.store(false, Ordering::Relaxed);
@@ -4636,12 +4649,18 @@ impl AppService {
                 format!("提权助手未能准备 TUN：{warning}"),
             );
         }
-        let outcome = self
+        let result = self
             .inner
             .core
             .start(&model, &settings, settings.core)
-            .await
-            .map_err(|err| format!("启动失败：{err}"))?;
+            .await;
+        if model.work_mode != WorkMode::Mesh {
+            if matches!(result, Err(Error::Process(_))) || result.as_ref().is_ok_and(|o| o.started)
+            {
+                self.inner.core_recovery.lock().note_start(result.is_ok());
+            }
+        }
+        let outcome = result.map_err(|err| format!("启动失败：{err}"))?;
         let validation_failed = !outcome.report.ok;
         let check_ok = Some(outcome.report.ok);
         let started = self.record_outcome(&outcome);
@@ -4662,11 +4681,14 @@ impl AppService {
         self.inner
             .mesh_takeover_requested
             .store(false, Ordering::Release);
-        if !self.is_running() {
-            return;
-        }
-        if !self.inner.busy.write().insert("core".into()) {
-            return;
+        {
+            let mut busy = self.inner.busy.write();
+            let in_flight = busy.contains("core");
+            self.inner.core_recovery.lock().cancel(in_flight);
+            if in_flight || !self.is_running() {
+                return;
+            }
+            busy.insert("core".into());
         }
         let seq = self.inner.apply_seq.fetch_add(1, Ordering::SeqCst) + 1;
         self.inner.reload.lock().due = None;
@@ -4737,7 +4759,15 @@ impl AppService {
             }
         }
         let has_reconnecting = !self.inner.mesh_reconnect.lock().pending(&mesh).is_empty();
-        if core_running || any_mesh_active || has_reconnecting {
+        if core_running
+            || any_mesh_active
+            || has_reconnecting
+            || self.inner.core_recovery.lock().pending()
+        {
+            self.inner.core_recovery.lock().cancel(false);
+            self.inner
+                .mesh_takeover_requested
+                .store(false, Ordering::Release);
             for provider in [
                 crate::mesh::MeshProvider::Tailscale,
                 crate::mesh::MeshProvider::EasyTier,
@@ -5054,6 +5084,9 @@ impl AppService {
                     }
                     let overall_ok = ok && detail.ok;
                     if overall_ok && was_running {
+                        if model.work_mode != WorkMode::Mesh {
+                            service.inner.core_recovery.lock().note_start(true);
+                        }
                         service.inner.core_generation.fetch_add(1, Ordering::AcqRel);
                     }
                     let validation_failed = detail.validation.as_ref().is_some_and(|v| !v.ok);
@@ -5885,6 +5918,12 @@ impl AppService {
     }
 
     async fn prepare_helper_disruption(&self, restore_after: bool) -> bool {
+        if !restore_after && self.runtime_uses_tun() && !privilege::is_elevated() {
+            self.inner.core_recovery.lock().cancel(false);
+            self.inner
+                .mesh_takeover_requested
+                .store(false, Ordering::Release);
+        }
         let stopped_core =
             self.is_running() && self.runtime_uses_tun() && !privilege::is_elevated();
         if stopped_core {
@@ -7123,13 +7162,16 @@ impl AppService {
                         service.ensure_windows_driver_task().await?;
                         let provider = profile.provider;
                         let reconnect = profile.auto_reconnect;
-                        service.connect_mesh_worker(profile).await?;
+                        let result = service.connect_mesh_worker(profile).await;
+                        if result.is_err() && !matches!(result, Err(Error::MeshCore { .. })) {
+                            return result;
+                        }
                         service
                             .inner
                             .mesh_reconnect
                             .lock()
                             .remember(provider, &value, reconnect);
-                        return Ok(());
+                        return result;
                     }
                     "disconnect" | "logout" => {
                         let provider = provider.unwrap();
@@ -7159,6 +7201,11 @@ impl AppService {
                             .mesh_reconnect
                             .lock()
                             .forget_provider(provider);
+                        service.logs().push(
+                            LogStream::App,
+                            LogLevel::Info,
+                            format!("已按请求停止 {} 自动重连", provider.label()),
+                        );
                         if action == "logout" {
                             service.inner.mesh.logout(provider).await?;
                         } else {
@@ -7252,54 +7299,60 @@ impl AppService {
     }
 
     async fn reconcile_mesh(&self) -> Result<()> {
-        let states = self.inner.mesh.snapshot().networks;
-        self.reconcile_taildrop_tasks(&states);
-        let plan = match crate::mesh::coexist::plan(&states, &[]) {
+        self.reconcile_mesh_inner(false).await
+    }
+
+    async fn reconcile_mesh_inner(&self, automatic: bool) -> Result<()> {
+        let mesh = self.inner.mesh.snapshot();
+        let states = &mesh.networks;
+        self.reconcile_taildrop_tasks(states);
+        let previous = self.inner.core.mesh_plan();
+        let plan = match crate::mesh::coexist::plan(states, &[]) {
             Ok(plan) => plan,
             Err(error) => {
-                // Keep the previously applied network. Pause the backend that
-                // introduces a route absent from the last successful plan.
-                let previous = self.inner.core.mesh_plan();
-                let offender = states
+                // A route conflict is never debounced. Keep the previously protected worker.
+                if let Some(state) = states
                     .iter()
-                    .find(|s| {
-                        s.routes.iter().any(|r| {
-                            !previous
-                                .routes
-                                .iter()
-                                .any(|old| old.cidr == *r && old.interface == s.interface)
-                        })
+                    .find(|s| mesh_reconnect::unprotected(&previous, s))
+                    .or_else(|| {
+                        states
+                            .iter()
+                            .find(|s| s.phase == crate::mesh::MeshPhase::Connected)
                     })
-                    .or_else(|| states.last());
-                if let Some(state) = offender {
-                    self.inner
-                        .mesh_connection_errors
-                        .write()
-                        .insert(state.profile_id.clone(), error.to_string());
-                    self.inner.mesh_reconnect.lock().forget(&state.profile_id);
-                    self.inner.mesh.disconnect(state.provider).await?;
+                {
+                    self.pause_mesh_worker(state, &error).await;
                 }
                 return Err(error);
             }
         };
-        if let Err(error) = self.apply_mesh_plan(plan.clone()).await {
-            // Keep the proxy's verified configuration, and remove the new mesh
-            // connection rather than leaving traffic captured by the proxy TUN.
-            for state in states.iter().filter(|s| {
-                matches!(
-                    s.phase,
-                    crate::mesh::MeshPhase::Starting
-                        | crate::mesh::MeshPhase::NeedsLogin
-                        | crate::mesh::MeshPhase::NeedsApproval
-                        | crate::mesh::MeshPhase::Connected
-                )
-            }) {
-                self.inner
-                    .mesh_connection_errors
-                    .write()
-                    .insert(state.profile_id.clone(), error.to_string());
-                self.inner.mesh_reconnect.lock().forget(&state.profile_id);
-                let _ = self.inner.mesh.disconnect(state.provider).await;
+        if automatic
+            && self.is_running()
+            && self.inner.mesh_reconnect.lock().coalesce(
+                &mesh,
+                &previous,
+                &plan,
+                std::time::Instant::now(),
+            )
+        {
+            return Ok(());
+        }
+        // During automatic replacement the old child can briefly be Stopped.
+        // A user stop in that interval must also cancel the incoming child.
+        let claimed =
+            automatic && previous != plan && self.inner.busy.write().insert("core".into());
+        let result = self.apply_mesh_plan(plan.clone()).await;
+        if claimed {
+            self.set_busy("core", false);
+        }
+        if let Err(error) = result {
+            self.inner.mesh_reconnect.lock().plan_failed();
+            // A failed replacement can leave the last verified TUN active. Only stop
+            // workers which need a new exclusion. This is not a user disconnect.
+            for state in states
+                .iter()
+                .filter(|s| mesh_reconnect::unprotected(&previous, s))
+            {
+                self.pause_mesh_worker(state, &error).await;
             }
             return Err(error);
         }
@@ -7321,6 +7374,8 @@ impl AppService {
             let mut last_phase = crate::core::ProcessPhase::Stopped;
             let mut last_pid = None;
             let mut last_reconcile_error: Option<String> = None;
+            let mut power = wake::WakeMonitor::new();
+            let mut observations = mesh_reconnect::Observations::default();
             let mut next_interval_ms = 1200u64;
             loop {
                 tokio::time::sleep(std::time::Duration::from_millis(next_interval_ms)).await;
@@ -7340,10 +7395,37 @@ impl AppService {
                 let service = AppService {
                     inner: inner.clone(),
                 };
+                if !service.is_busy("core") && inner.core_recovery.lock().stop_pending() {
+                    service.stop_core();
+                }
+                let wake = power.poll().await;
+                let was_recovering = inner
+                    .network_recovering
+                    .swap(wake.recovering, Ordering::AcqRel);
+                if wake.resumed || (wake.recovering && !was_recovering) {
+                    service.logs().push(
+                        LogStream::App,
+                        LogLevel::Info,
+                        if wake.resumed {
+                            "检测到系统唤醒，等待网络稳定"
+                        } else {
+                            "检测到网络切换，等待网络稳定"
+                        },
+                    );
+                }
+                if wake.settled {
+                    inner.reload_wake.send_replace(());
+                    service.logs().push(
+                        LogStream::App,
+                        LogLevel::Info,
+                        "网络恢复等待结束，重新核对组网与代理状态",
+                    );
+                }
                 if tick.is_multiple_of(10) {
                     service.refresh_local_binaries();
                     service.refresh_exit_gateway_status();
-                    if inner.mesh_takeover_requested.load(Ordering::Acquire)
+                    if !wake.recovering
+                        && inner.mesh_takeover_requested.load(Ordering::Acquire)
                         && service.model().work_mode == WorkMode::Mesh
                         && service
                             .model()
@@ -7384,32 +7466,25 @@ impl AppService {
                         }
                     }
                 }
-                if (taildrop_active || tick.is_multiple_of(2))
+                if (wake.settled || taildrop_active || tick.is_multiple_of(2))
+                    && !wake.recovering
                     && !service.is_busy("core")
                     && !service.is_busy("helper")
                     && !inner.shutting_down.load(Ordering::Acquire)
+                    && let Ok(_guard) = inner.mesh.operation.try_lock()
                 {
-                    if let Ok(_guard) = inner.mesh.operation.try_lock() {
-                        if inner.mesh.refresh().await.is_err()
-                            && inner
-                                .mesh_reconnect
-                                .lock()
-                                .pending(&inner.mesh.snapshot())
-                                .is_empty()
-                        {
-                            service
-                                .notify(ToastLevel::Warning, "与提权助手失去联系，请检查助手状态");
+                    // A failed status read is not proof that any worker stopped. Never
+                    // remove TUN exclusions until the helper confirms the new topology.
+                    if let Err(error) = service.poll_mesh_recovery(&mut observations).await {
+                        let message = error.to_string();
+                        if last_reconcile_error.as_deref() != Some(message.as_str()) {
+                            service.notify(ToastLevel::Error, message.clone());
+                            last_reconcile_error = Some(message);
                         }
-                        if let Err(error) = service.reconcile_mesh().await {
-                            let message = error.to_string();
-                            if last_reconcile_error.as_deref() != Some(message.as_str()) {
-                                service.notify(ToastLevel::Error, message.clone());
-                                last_reconcile_error = Some(message);
-                            }
-                        } else {
-                            last_reconcile_error = None;
-                            service.schedule_mesh_reconnect();
-                        }
+                    } else {
+                        last_reconcile_error = None;
+                        service.schedule_proxy_recovery();
+                        service.schedule_mesh_reconnect();
                     }
                 }
                 if tick.is_multiple_of(25) {
@@ -7551,6 +7626,7 @@ impl AppService {
         self.inner.mcp.stop_owner();
         self.inner.tailremote_bridges.clear_all();
         self.inner.mesh_reconnect.lock().close();
+        self.inner.core_recovery.lock().cancel(false);
         let mesh_service = self.clone();
         let proxy_service = self.clone();
         let persist_service = self.clone();

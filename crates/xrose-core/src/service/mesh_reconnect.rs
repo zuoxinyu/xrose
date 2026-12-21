@@ -3,7 +3,10 @@ use super::AppService;
 use crate::{
     Result,
     core::LogStream,
-    mesh::{MeshPhase, MeshProfile, MeshProvider, MeshSnapshot},
+    mesh::{
+        MeshPhase, MeshProfile, MeshProvider, MeshRuntimeView, MeshSnapshot,
+        coexist::CoexistencePlan,
+    },
     settings::LogLevel,
 };
 use std::{
@@ -23,7 +26,24 @@ struct Target {
 #[derive(Default)]
 pub(super) struct ReconnectState {
     targets: BTreeMap<MeshProvider, Target>,
+    prune_deadline: Option<Instant>,
     closed: bool,
+}
+
+// A retained plan may only defer removals. New route or DNS exclusions must
+// take effect immediately, even if another worker is also being restarted.
+fn covers(old: &CoexistencePlan, next: &CoexistencePlan) -> bool {
+    (!next.active || old.active)
+        && next.routes.iter().all(|r| old.routes.contains(r))
+        && next.dns.iter().all(|d| old.dns.contains(d))
+}
+
+pub(super) fn unprotected(old: &CoexistencePlan, state: &MeshRuntimeView) -> bool {
+    !matches!(
+        state.phase,
+        MeshPhase::Failed | MeshPhase::Disconnected | MeshPhase::Stopping
+    ) && !crate::mesh::coexist::plan(std::slice::from_ref(state), &[])
+        .is_ok_and(|one| covers(old, &one))
 }
 
 #[derive(PartialEq, Eq)]
@@ -55,6 +75,28 @@ fn connection(mesh: &MeshSnapshot, provider: MeshProvider, id: &str) -> Connecti
 }
 
 impl ReconnectState {
+    pub(super) fn plan_failed(&mut self) {
+        // A failed pruning transaction must not permanently monopolize every
+        // monitor tick. Allow reconnects under the old plan before the next prune.
+        self.prune_deadline = None;
+    }
+
+    pub(super) fn coalesce(
+        &mut self,
+        mesh: &MeshSnapshot,
+        previous: &CoexistencePlan,
+        plan: &CoexistencePlan,
+        now: Instant,
+    ) -> bool {
+        if previous == plan || !covers(previous, plan) || self.pending(mesh).is_empty() {
+            self.prune_deadline = None;
+            return false;
+        }
+        now < *self
+            .prune_deadline
+            .get_or_insert(now + Duration::from_secs(8))
+    }
+
     pub(super) fn remember(&mut self, provider: MeshProvider, id: &str, enabled: bool) {
         self.targets.remove(&provider);
         if enabled && !self.closed {
@@ -120,17 +162,133 @@ impl ReconnectState {
             .map(|(provider, t)| (*provider, t.id.clone()))
     }
 
-    fn defer(&mut self, provider: MeshProvider, id: &str, now: Instant) {
+    pub(super) fn defer(&mut self, provider: MeshProvider, id: &str, now: Instant) {
         if let Some(target) = self.targets.get_mut(&provider).filter(|t| t.id == id) {
+            if target.due > now {
+                return;
+            }
             target.due = now + target.delay;
             target.delay = (target.delay * 2).min(MAX_RETRY);
         }
     }
 }
 
+// Keep only state transitions and fixed categories. Worker errors may include
+// private interface names, addresses, or control-plane details.
+#[derive(Default)]
+pub(super) struct Observations {
+    states: BTreeMap<MeshProvider, (MeshPhase, Option<&'static str>)>,
+    unconfirmed: bool,
+}
+
+fn diagnosis(view: &MeshRuntimeView) -> Option<&'static str> {
+    let error = view.error.as_deref()?;
+    Some(if error.starts_with("系统组网域名解析未启用") {
+        "系统组网域名解析未启用"
+    } else if error.contains("默认路由变化") {
+        "默认路由变化"
+    } else if error.contains("DNS 变化") {
+        "系统 DNS 变化"
+    } else if error.contains("超时") {
+        "操作超时"
+    } else if error.contains("冲突") {
+        "网段或域名冲突"
+    } else if error.contains("提权助手") {
+        "提权助手通信失败"
+    } else if error.contains("工作进程已退出") {
+        "工作进程退出"
+    } else {
+        "组网后端报告异常"
+    })
+}
+
 impl AppService {
+    pub(super) async fn pause_mesh_worker(&self, state: &MeshRuntimeView, error: &crate::Error) {
+        self.inner
+            .mesh_connection_errors
+            .write()
+            .insert(state.profile_id.clone(), error.to_string());
+        self.inner
+            .mesh_reconnect
+            .lock()
+            .defer(state.provider, &state.profile_id, Instant::now());
+        self.logs().push(
+            LogStream::App,
+            LogLevel::Warn,
+            format!(
+                "{} 组网保护规则未能应用，暂停连接并保留重连设置",
+                state.provider.label()
+            ),
+        );
+        if self.inner.mesh.disconnect(state.provider).await.is_err() {
+            self.logs().push(
+                LogStream::App,
+                LogLevel::Error,
+                "无法确认组网已停止，请检查提权助手",
+            );
+        }
+    }
+
+    pub(super) async fn poll_mesh_recovery(&self, observations: &mut Observations) -> Result<()> {
+        let mesh = &self.inner.mesh;
+        let result = if observations.unconfirmed {
+            mesh.poll_status().await
+        } else {
+            mesh.refresh().await
+        };
+        observations.unconfirmed = result.is_err();
+        if observations.unconfirmed {
+            return Err(crate::Error::other(
+                "暂时无法确认组网状态，已保留现有代理配置，正在等待提权助手",
+            ));
+        }
+        let snapshot = mesh.snapshot();
+        observations
+            .states
+            .retain(|p, _| snapshot.networks.iter().any(|n| n.provider == *p));
+        for view in &snapshot.networks {
+            let entry = (view.phase, diagnosis(view));
+            let old = observations.states.insert(view.provider, entry);
+            if old == Some(entry) {
+                continue;
+            }
+            let label = view.provider.label();
+            if view.user_stopped {
+                self.cancel_mesh_reconnect(&view.profile_id);
+            } else if let Some(reason) = entry.1 {
+                self.logs().push(
+                    LogStream::App,
+                    LogLevel::Warn,
+                    format!("{label} 组网状态变化：{reason}"),
+                );
+            } else if view.phase == MeshPhase::Connected {
+                self.logs().push(
+                    LogStream::App,
+                    LogLevel::Info,
+                    format!("{label} 组网已连接，未报告错误"),
+                );
+            }
+        }
+        self.reconcile_mesh_inner(true).await
+    }
+
     pub fn cancel_mesh_reconnect(&self, id: &str) {
         self.inner.mesh_reconnect.lock().forget(id);
+        if self
+            .inner
+            .model
+            .read()
+            .mesh_mode
+            .target
+            .as_ref()
+            .is_some_and(|t| t.profile_id == id)
+        {
+            self.inner
+                .mesh_takeover_requested
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
+        self.logs()
+            .push(LogStream::App, LogLevel::Info, "已取消指定组网的自动重连");
         self.inner.mesh_connection_errors.write().remove(id);
     }
 
@@ -150,7 +308,12 @@ impl AppService {
         }
         {
             let mut busy = self.inner.busy.write();
-            if busy.contains("helper") || busy.contains("core") || !busy.insert("mesh".into()) {
+            if busy.contains("helper")
+                || busy.contains("core")
+                || busy.contains("power")
+                || busy.contains("mesh-exit")
+                || !busy.insert("mesh".into())
+            {
                 return;
             }
         }
@@ -158,12 +321,22 @@ impl AppService {
         self.spawn(async move {
             let _operation = service.inner.mesh.operation.lock().await;
             let result = service.retry_mesh_connection(provider, &id).await;
-            service
-                .inner
-                .mesh_reconnect
-                .lock()
-                .defer(provider, &id, Instant::now());
-            if let Err(error) = result {
+            let retry = {
+                let mut state = service.inner.mesh_reconnect.lock();
+                let now = Instant::now();
+                state.defer(provider, &id, now);
+                state
+                    .targets
+                    .get(&provider)
+                    .filter(|t| t.id == id)
+                    .map(|t| t.due.saturating_duration_since(now).as_secs().max(1))
+            };
+            if let (Err(error), Some(delay)) = (result, retry) {
+                service.logs().push(
+                    LogStream::App,
+                    LogLevel::Warn,
+                    format!("{} 组网重连失败，{delay} 秒后重试", provider.label()),
+                );
                 service
                     .inner
                     .mesh_connection_errors
@@ -195,7 +368,19 @@ impl AppService {
             }
             return Ok(());
         }
-        self.connect_mesh_worker(self.inner.mesh.profile(id)?)
+        if self
+            .inner
+            .network_recovering
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Ok(());
+        }
+        self.logs().push(
+            LogStream::App,
+            LogLevel::Info,
+            format!("正在自动恢复 {} 组网连接", provider.label()),
+        );
+        self.start_mesh_worker(self.inner.mesh.profile(id)?, true)
             .await?;
         if !self
             .inner
@@ -217,7 +402,11 @@ impl AppService {
         Ok(())
     }
 
-    pub(super) async fn connect_mesh_worker(&self, mut profile: MeshProfile) -> Result<()> {
+    pub(super) async fn connect_mesh_worker(&self, profile: MeshProfile) -> Result<()> {
+        self.start_mesh_worker(profile, false).await
+    }
+
+    async fn start_mesh_worker(&self, mut profile: MeshProfile, automatic: bool) -> Result<()> {
         self.prepare_exit_gateway(&profile).await?;
         if self.model().work_mode == crate::model::WorkMode::Mesh {
             if let Some(target) = self
@@ -243,10 +432,10 @@ impl AppService {
             .await
         {
             self.stop_exit_gateway(&profile_id).await;
-            let _ = self.reconcile_mesh().await;
+            let _ = self.reconcile_mesh_inner(automatic).await;
             return Err(error);
         }
-        self.reconcile_mesh().await
+        self.reconcile_mesh_inner(automatic).await
     }
 }
 
@@ -269,6 +458,85 @@ mod tests {
             provider: profile.provider,
             phase,
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn temporary_worker_loss_keeps_only_old_protections_for_a_bounded_window() {
+        use crate::mesh::coexist::{MeshDns, plan};
+        let p = network(MeshProvider::Tailscale, true);
+        let mut state = ReconnectState::default();
+        state.remember(p.provider, &p.id, true);
+        let connected = worker(&p, MeshPhase::Connected);
+        let old = plan(&[connected], &[]).unwrap();
+        let mut mesh = MeshSnapshot {
+            profiles: vec![p.summary()],
+            networks: vec![worker(&p, MeshPhase::Failed)],
+            ..Default::default()
+        };
+        let next = plan(&mesh.networks, &[]).unwrap();
+        let now = Instant::now();
+        assert!(state.coalesce(&mesh, &old, &next, now));
+        assert!(!state.coalesce(&mesh, &old, &next, now + Duration::from_secs(8)));
+        state.plan_failed();
+        assert!(state.coalesce(&mesh, &old, &next, now + Duration::from_secs(9)));
+        assert_eq!(
+            state.next(&mesh, now + Duration::from_secs(9)),
+            Some((p.provider, p.id))
+        );
+        let mut extra = old.clone();
+        extra.dns.push(MeshDns {
+            suffix: "mesh.example".into(),
+            address: "127.0.0.1".into(),
+        });
+        assert!(!state.coalesce(&mesh, &old, &extra, now));
+        mesh.networks[0].user_stopped = true;
+        assert!(!state.coalesce(&mesh, &old, &next, now));
+    }
+
+    #[test]
+    fn plan_failure_pauses_only_uncovered_worker_and_keeps_both_intents() {
+        let a = network(MeshProvider::EasyTier, true);
+        let b = network(MeshProvider::Tailscale, true);
+        let mut first = worker(&a, MeshPhase::Connected);
+        first.interface = "mesh-a".into();
+        first.routes.push("192.0.2.0/24".into());
+        let mut second = worker(&b, MeshPhase::Connected);
+        second.interface = "mesh-b".into();
+        second.routes.push("198.51.100.0/24".into());
+        let old = crate::mesh::coexist::plan(std::slice::from_ref(&first), &[]).unwrap();
+        assert!(!unprotected(&old, &first));
+        assert!(unprotected(&old, &second));
+        let mut recovery = ReconnectState::default();
+        for profile in [&a, &b] {
+            recovery.remember(profile.provider, &profile.id, true);
+        }
+        let now = Instant::now();
+        let mut mesh = MeshSnapshot {
+            profiles: vec![a.summary(), b.summary()],
+            networks: vec![first],
+            ..Default::default()
+        };
+        recovery.defer(b.provider, &b.id, now);
+        assert!(recovery.next(&mesh, now).is_none());
+        assert_eq!(
+            recovery.next(&mesh, now + FIRST_RETRY),
+            Some((b.provider, b.id.clone()))
+        );
+        mesh.networks.clear();
+        assert_eq!(recovery.pending(&mesh).len(), 2);
+    }
+
+    #[test]
+    fn diagnostics_never_copy_worker_details() {
+        let mut state = MeshRuntimeView::default();
+        for (raw, safe) in [
+            ("检测到默认路由变化（移除接口：test）", "默认路由变化"),
+            ("系统组网域名解析未启用：detail", "系统组网域名解析未启用"),
+            ("unknown.example", "组网后端报告异常"),
+        ] {
+            state.error = Some(raw.into());
+            assert_eq!(diagnosis(&state), Some(safe));
         }
     }
 

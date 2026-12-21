@@ -264,7 +264,13 @@ impl AppService {
 
     fn switch_session_current(&self, expected: &ProcessState) -> bool {
         let actual = self.process_state();
-        same_session(&actual, expected) && !self.is_busy("core") && !self.inner.reload.lock().dirty
+        same_session(&actual, expected)
+            && !self
+                .inner
+                .network_recovering
+                .load(std::sync::atomic::Ordering::Acquire)
+            && !self.is_busy("core")
+            && !self.inner.reload.lock().dirty
     }
 
     pub(super) fn start_node_switch_scheduler(&self) {
@@ -480,6 +486,10 @@ impl AppService {
 
     fn exit_switch_session_current(&self, core: &CoreManager, expected: &ProcessState) -> bool {
         same_session(&core.state(), expected)
+            && !self
+                .inner
+                .network_recovering
+                .load(std::sync::atomic::Ordering::Acquire)
             && !self.is_busy("core")
             && !self.is_busy("exit-policy")
     }
