@@ -2311,12 +2311,7 @@ impl Render for AppView {
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 let mods = event.keystroke.modifiers;
                 let key = event.keystroke.key.as_str();
-                if key == "v"
-                    && !mods.alt
-                    && !mods.shift
-                    && (mods.platform || mods.control)
-                    && this.paste_import(window, cx)
-                {
+                if is_paste_import_shortcut(&event.keystroke) && this.paste_import(window, cx) {
                     cx.stop_propagation();
                     return;
                 }
@@ -2397,6 +2392,26 @@ impl Render for AppView {
     }
 }
 
+/// Matches page-level paste shortcuts (`Ctrl+V` / `Cmd+V`, plus `Shift+Insert` outside macOS).
+fn is_paste_import_shortcut(keystroke: &Keystroke) -> bool {
+    let mods = keystroke.modifiers;
+    let key = keystroke.key.as_str();
+    if key == "v" && !mods.alt && !mods.shift && !mods.function && (mods.platform || mods.control) {
+        return true;
+    }
+    #[cfg(not(target_os = "macos"))]
+    if key == "insert"
+        && mods.shift
+        && !mods.control
+        && !mods.alt
+        && !mods.platform
+        && !mods.function
+    {
+        return true;
+    }
+    false
+}
+
 /// Map real timestamps into the fixed time window; zero traffic remains on the baseline.
 fn traffic_position(at_ms: i64, value: u64, now: i64, peak: u64) -> Option<(f32, f32)> {
     let age = now.saturating_sub(at_ms);
@@ -2454,7 +2469,8 @@ mod traffic_tests {
 
 #[cfg(test)]
 mod shortcut_tests {
-    use super::Page;
+    use super::{Page, is_paste_import_shortcut};
+    use gpui_kit::Keystroke;
 
     #[test]
     fn numeric_shortcuts_match_sidebar_order() {
@@ -2467,5 +2483,28 @@ mod shortcut_tests {
         assert_eq!(Page::from_shortcut(","), Some(Page::Settings));
         assert_eq!(Page::from_shortcut("0"), None);
         assert_eq!(Page::from_shortcut("a"), None);
+    }
+
+    #[test]
+    fn paste_import_shortcuts_accept_standard_and_shift_insert() {
+        assert!(is_paste_import_shortcut(
+            &Keystroke::parse("ctrl-v").unwrap()
+        ));
+        assert!(is_paste_import_shortcut(
+            &Keystroke::parse("cmd-v").unwrap()
+        ));
+        assert!(!is_paste_import_shortcut(
+            &Keystroke::parse("ctrl-shift-v").unwrap()
+        ));
+        assert!(!is_paste_import_shortcut(
+            &Keystroke::parse("ctrl-insert").unwrap()
+        ));
+        assert!(!is_paste_import_shortcut(
+            &Keystroke::parse("insert").unwrap()
+        ));
+        assert_eq!(
+            is_paste_import_shortcut(&Keystroke::parse("shift-insert").unwrap()),
+            !cfg!(target_os = "macos")
+        );
     }
 }
