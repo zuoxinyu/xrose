@@ -162,6 +162,10 @@ pub(super) async fn read_request(
     password: &str,
 ) -> io::Result<(u8, SocketAddr)> {
     super::easytier_gateway::authenticate(socket, password).await?;
+    read_destination(socket).await
+}
+
+pub(super) async fn read_destination(socket: &mut TcpStream) -> io::Result<(u8, SocketAddr)> {
     if socket.read_u8().await? != 5 {
         return Err(invalid());
     }

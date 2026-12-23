@@ -4,7 +4,7 @@ mod dns;
 
 use super::{
     MeshPhase, MeshProvider, MeshRuntimeView,
-    ipc::{Bootstrap, WorkerCommand},
+    ipc::{Bootstrap, WorkerCommand, WorkerState},
     platform::NetworkBaseline,
 };
 use crate::{Error, Result};
@@ -12,7 +12,7 @@ use std::io::{BufRead, Read, Write};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-fn publish(state: &MeshRuntimeView) {
+fn publish(state: &WorkerState) {
     if let Ok(json) = serde_json::to_string(state) {
         let mut out = std::io::stdout().lock();
         let _ = writeln!(out, "XROSE_MESH:{json}");
@@ -53,10 +53,13 @@ pub fn main() -> Result<()> {
         .enable_all()
         .build()
         .map_err(|_| Error::other("组网运行时初始化失败"))?;
-    let mut final_state = MeshRuntimeView {
-        profile_id: boot.profile.id.clone(),
-        provider: boot.profile.provider,
-        phase: MeshPhase::Starting,
+    let mut final_state = WorkerState {
+        view: MeshRuntimeView {
+            profile_id: boot.profile.id.clone(),
+            provider: boot.profile.provider,
+            phase: MeshPhase::Starting,
+            ..Default::default()
+        },
         ..Default::default()
     };
     publish(&final_state);
@@ -97,6 +100,16 @@ pub fn main() -> Result<()> {
                     };
                     probe=Some(match result {Ok(latency_ms)=>super::MeshProbe{ip,success:true,latency_ms,detail:"设备可达".into()},Err(error)=>super::MeshProbe{ip,success:false,latency_ms:None,detail:error.to_string()}});
                     final_state.probe=probe.clone();publish(&final_state);
+                }
+                Some(WorkerCommand::TaildropControl { id, session_generation, command }) => {
+                    if session_generation == boot.session_generation && session_generation != 0
+                        && super::inbox::controlled_available() && !stopping.is_cancelled()
+                        && let Backend::Tailscale(t) = &backend
+                    {
+                        t.taildrop_control(id, command);
+                    } else {
+                        super::inbox::Response::publish(id, Err(Error::other("受限文件交接不可用")));
+                    }
                 }
                 Some(WorkerCommand::SendTaildrop { transfer_id, peer_id, files }) => {
                     let _ = backend.send_taildrop(transfer_id, peer_id, files).await;
@@ -294,7 +307,7 @@ impl Backend {
                     b.tailscale_binary
                         .as_deref()
                         .ok_or_else(|| Error::binary("缺少组网组件"))?,
-                    (b.sync_port, &b.sync_password.0),
+                    (b.sync_port, &b.sync_username.0, &b.sync_password.0),
                     b.exit_bridge.as_ref(),
                     b.taildrop_directory.as_deref(),
                 )
@@ -340,10 +353,13 @@ impl Backend {
             Self::Tailscale(t) => t.shutdown(),
         }
     }
-    async fn snapshot(&mut self) -> Result<MeshRuntimeView> {
+    async fn snapshot(&mut self) -> Result<WorkerState> {
         match self {
-            Self::EasyTier(e) => e.snapshot().await,
-            Self::Tailscale(t) => t.snapshot(),
+            Self::EasyTier(e) => Ok(WorkerState {
+                view: e.snapshot().await?,
+                ..Default::default()
+            }),
+            Self::Tailscale(t) => t.worker_snapshot(),
         }
     }
     async fn logout(&mut self) -> Result<()> {

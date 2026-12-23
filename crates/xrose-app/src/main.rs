@@ -210,6 +210,7 @@ fn main() {
                                 }
                                 tray::TrayCommand::ShowWindow
                                 | tray::TrayCommand::ShowFailedConnections
+                                | tray::TrayCommand::ShowMeshRequests
                                 | tray::TrayCommand::TogglePopup => {}
                                 #[cfg(target_os = "macos")]
                                 tray::TrayCommand::ShowAbout | tray::TrayCommand::ShowUpdates => {}
@@ -243,6 +244,7 @@ fn main() {
 fn show_target(command: tray::TrayCommand) -> Option<main_window::ShowTarget> {
     match command {
         tray::TrayCommand::ShowWindow => Some(main_window::ShowTarget::Current),
+        tray::TrayCommand::ShowMeshRequests => Some(main_window::ShowTarget::MeshRequests),
         tray::TrayCommand::ShowFailedConnections => {
             Some(main_window::ShowTarget::FailedConnections)
         }
@@ -340,6 +342,14 @@ fn show_windows_error_dialog(message: &str) {
 mod tests {
     use super::{StartupStage, format_startup_error};
     use xrose_core::settings::Language;
+
+    #[test]
+    fn mesh_tray_action_targets_the_main_window_inbox() {
+        assert!(matches!(
+            super::show_target(crate::tray::TrayCommand::ShowMeshRequests),
+            Some(crate::main_window::ShowTarget::MeshRequests)
+        ));
+    }
 
     #[test]
     fn startup_error_adds_portable_directory_guidance_on_permission_failure() {

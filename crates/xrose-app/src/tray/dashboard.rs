@@ -94,6 +94,7 @@ pub struct Dashboard {
     pub busy_proxy: bool,
     pub busy_latency: bool,
     pub busy_failed_rule: bool,
+    pub pending_requests: usize,
     pub failed_count: usize,
     pub failed_only_stalled: bool,
     pub recent_failures: Vec<DashboardFailedConnection>,
@@ -189,6 +190,7 @@ pub(super) fn tooltip(status: &TrayStatus) -> String {
 /// Builds the flyout from one UI snapshot.
 pub fn build(service: &AppService) -> Dashboard {
     let snapshot = service.snapshot();
+    let pending_requests = crate::ui::mesh_inbox_count(&snapshot);
     let language = snapshot.settings.language;
     let hide_ips = snapshot.settings.privacy_mode;
     let suffixes = snapshot.mesh.magic_dns_suffixes();
@@ -468,6 +470,7 @@ pub fn build(service: &AppService) -> Dashboard {
             .iter()
             .any(|key| matches!(key.as_str(), "latency" | "download" | "auto-probe")),
         busy_failed_rule,
+        pending_requests,
         failed_count: failed_view.unfixed_count,
         failed_only_stalled: failed_view.unfixed_only_stalled,
         recent_failures,
@@ -557,6 +560,7 @@ pub enum TrayAction {
     QuickFixFailed(u64),
     ClearFailed,
     ShowFailedConnections,
+    ShowMeshRequests,
     ShowWindow,
     Quit,
 }
@@ -572,6 +576,7 @@ pub enum TrayCommand {
     TogglePopup,
     ShowWindow,
     ShowFailedConnections,
+    ShowMeshRequests,
     #[cfg(target_os = "macos")]
     ShowAbout,
     #[cfg(target_os = "macos")]
@@ -582,7 +587,10 @@ pub enum TrayCommand {
 #[cfg(target_os = "linux")]
 impl TrayCommand {
     pub(super) fn shows_main_window(self) -> bool {
-        matches!(self, Self::ShowWindow | Self::ShowFailedConnections)
+        matches!(
+            self,
+            Self::ShowWindow | Self::ShowFailedConnections | Self::ShowMeshRequests
+        )
     }
 }
 
@@ -619,6 +627,7 @@ pub fn dispatch(action: TrayAction, service: &AppService) -> Option<TrayCommand>
         TrayAction::QuickFixFailed(id) => service.quick_fix_failed_connection(id),
         TrayAction::ClearFailed => service.clear_failed_connections(),
         TrayAction::ShowFailedConnections => return Some(TrayCommand::ShowFailedConnections),
+        TrayAction::ShowMeshRequests => return Some(TrayCommand::ShowMeshRequests),
         TrayAction::ShowWindow => return Some(TrayCommand::ShowWindow),
         TrayAction::Quit => return Some(TrayCommand::Quit),
     }
@@ -671,6 +680,7 @@ mod tests {
             busy_proxy: false,
             busy_latency: false,
             busy_failed_rule: false,
+            pending_requests: 0,
             failed_count: 0,
             failed_only_stalled: false,
             recent_failures: Vec::new(),

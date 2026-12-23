@@ -265,11 +265,14 @@ pub(crate) fn allow_mesh_services(
 }
 
 /// Incoming connections to the endpoint's own addresses are mapped to loopback by sing-box.
-pub(crate) fn allow_mesh_discovery(config: &mut Value, (port, password): (u16, &str)) {
-    if port >= 1024 && !password.is_empty() {
+pub(crate) fn allow_mesh_discovery(
+    config: &mut Value,
+    (port, username, password): (u16, &str, &str),
+) {
+    if port >= 1024 && !username.is_empty() && !password.is_empty() {
         config["outbounds"].as_array_mut().unwrap().push(json!({
             "type":"socks", "tag":"mesh-discovery", "server":"127.0.0.1",
-            "server_port":port, "version":"5", "username":"xrose", "password":password
+            "server_port":port, "version":"5", "username":username, "password":password
         }));
         config["route"]["rules"].as_array_mut().unwrap().insert(
             0,
@@ -2951,6 +2954,23 @@ fn build_dns(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn discovery_uses_the_worker_login_and_never_changes_service_gateway_credentials() {
+        let mut config = serde_json::json!({"outbounds":[],"route":{"rules":[]}});
+        super::allow_mesh_services(
+            &mut config,
+            "127.0.0.1:19092".parse().unwrap(),
+            "fixture-service",
+        );
+        super::allow_mesh_discovery(&mut config, (19093, "", "fixture-password"));
+        assert_eq!(config["outbounds"].as_array().unwrap().len(), 1);
+        super::allow_mesh_discovery(&mut config, (19093, "fixture-worker", "fixture-password"));
+        assert_eq!(config["outbounds"][0]["username"], "xrose");
+        assert_eq!(config["outbounds"][1]["username"], "fixture-worker");
+        assert_eq!(config["route"]["rules"][0]["port"], crate::mesh::sync::PORT);
+        assert_eq!(config["route"]["rules"][0]["network"], "tcp");
+    }
+
     #[test]
     fn mesh_exit_policy_preserves_services_and_subnets_and_handles_peer_dns() {
         use crate::mesh::{ExitBridge, MeshProfile, MeshProvider, MeshSecret};

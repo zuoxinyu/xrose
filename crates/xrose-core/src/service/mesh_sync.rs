@@ -41,6 +41,7 @@ pub struct ShareCatalog {
     pub rows: Vec<crate::mesh::sync::data::ShareRow>,
 }
 struct Draft {
+    generation: u64,
     created: Instant,
     view: Arc<ShareCatalog>,
     active: Option<String>,
@@ -60,17 +61,19 @@ pub(super) struct SyncState {
     draft: Mutex<Option<Arc<Draft>>>,
 }
 impl SyncState {
-    pub(super) fn expire_shares(&self, mesh: &crate::mesh::MeshSnapshot) {
-        let connected = |id: &str| {
-            mesh.networks
-                .iter()
-                .any(|n| n.profile_id == id && n.phase == MeshPhase::Connected)
+    pub(super) fn expire_shares(
+        &self,
+        sessions: &BTreeMap<String, crate::mesh::controller::DiscoverySession>,
+    ) {
+        let connected = |id: &str, generation: u64| {
+            sessions.get(id).is_some_and(|s| s.generation == generation)
         };
         self.offer
             .lock()
-            .take_if(|o| o.expires <= Instant::now() || !connected(&o.profile));
+            .take_if(|o| o.expires <= Instant::now() || !connected(&o.profile, o.generation));
         self.draft.lock().take_if(|d| {
-            d.created.elapsed() >= Duration::from_secs(600) || !connected(&d.view.profile)
+            d.created.elapsed() >= Duration::from_secs(600)
+                || !connected(&d.view.profile, d.generation)
         });
     }
 }
@@ -117,6 +120,16 @@ impl AppService {
         Bundle::local(&model, &subs, &mesh)
     }
     pub fn prepare_mesh_share(&self, profile: String) {
+        let Some(generation) = self
+            .inner
+            .mesh
+            .discovery_sessions()
+            .get(&profile)
+            .map(|s| s.generation)
+        else {
+            self.toast(ToastLevel::Warning, "请先连接要共享的组网");
+            return;
+        };
         let service = self.clone();
         if !self.inner.busy.write().insert("mesh-share".into()) {
             return;
@@ -130,6 +143,7 @@ impl AppService {
                 rows: bundle.catalog(),
             });
             *service.inner.mesh_sync.draft.lock() = Some(Arc::new(Draft {
+                generation,
                 created: Instant::now(),
                 view,
                 active,
@@ -155,6 +169,13 @@ impl AppService {
         keys: BTreeSet<String>,
         mode: ShareMode,
     ) {
+        if mode != ShareMode::SharingCode {
+            self.toast(
+                ToastLevel::Warning,
+                "请使用临时共享码或向已配对设备定向发布",
+            );
+            return;
+        }
         let service = self.clone();
         if !self.inner.busy.write().insert("mesh-share".into()) {
             return;
@@ -180,7 +201,8 @@ impl AppService {
                     .filter(|d| d.view.id == draft_id && d.view.profile == profile)
                     .cloned()
                     .ok_or_else(|| Error::config("请重新打开共享配置"))?;
-                let bundle = draft.bundle.selected(&keys)?;
+                let bundle = super::mesh_trust::approved_selection(&draft.bundle, &keys)?;
+                bundle.validate_legacy()?;
                 let categories = draft
                     .view
                     .rows
@@ -195,7 +217,18 @@ impl AppService {
                         "所选配置已更改，请重新打开共享配置并核对项目",
                     ));
                 }
-                let offer = Offer::new(profile.clone(), &bundle, mode)?;
+                let mut offer = Offer::new(profile.clone(), &bundle, mode)?;
+                if draft.created.elapsed() >= Duration::from_secs(600)
+                    || !service
+                        .inner
+                        .mesh
+                        .discovery_sessions()
+                        .get(&profile)
+                        .is_some_and(|s| s.generation == draft.generation)
+                {
+                    return Err(Error::other("当前共享会话已失效，请重新选择"));
+                }
+                offer.generation = draft.generation;
                 service.close_mesh_share(&profile);
                 *service.inner.mesh_sync.offer.lock() = Some(Arc::new(offer));
                 Ok(())
@@ -223,6 +256,16 @@ impl AppService {
             .take_if(|o| o.profile == profile);
     }
     pub fn receive_mesh_data(&self, profile: String, peer: String, code: String) {
+        if code.trim().is_empty() {
+            self.toast(ToastLevel::Warning, "请输入共享码");
+            return;
+        }
+        self.receive_legacy(profile, peer, code);
+    }
+    pub fn receive_open_mesh_data(&self, profile: String, peer: String) {
+        self.receive_legacy(profile, peer, String::new());
+    }
+    fn receive_legacy(&self, profile: String, peer: String, code: String) {
         if !self.inner.busy.write().insert("mesh-sync".into()) {
             return;
         }
@@ -230,13 +273,24 @@ impl AppService {
         self.spawn(async move {
             let result = async {
                 let target = service.sync_target(&profile, &peer)?;
+                if code.is_empty()
+                    && !service
+                        .inner
+                        .mesh_sync
+                        .discovered
+                        .read()
+                        .get(&target)
+                        .is_some_and(|h| h.open_share)
+                {
+                    return Err(Error::other("对端没有公开共享，请使用共享码"));
+                }
                 let active = service
                     .inner
                     .active_profile
                     .read()
                     .clone()
                     .ok_or_else(|| Error::config("请先选择本地配置"))?;
-                let mut incoming = tokio::time::timeout(Duration::from_secs(20), async {
+                let incoming = tokio::time::timeout(Duration::from_secs(20), async {
                     sync::fetch(target.connect().await?, &code).await
                 })
                 .await
@@ -255,21 +309,7 @@ impl AppService {
                 {
                     return Err(Error::config("对端或本地配置已变化，请重新接收"));
                 }
-                let baseline = service.sync_baseline();
-                incoming.resolve_local_ids(&baseline);
-                let view = Review {
-                    id: crate::util::new_id("sync"),
-                    profile,
-                    peer,
-                    rows: incoming.review(&baseline),
-                };
-                *service.inner.mesh_sync.pending.lock() = Some(Arc::new(Pending {
-                    view: Arc::new(view),
-                    active,
-                    baseline,
-                    incoming,
-                }));
-                Ok(())
+                service.install_mesh_review(profile, peer, active, incoming)
             }
             .await;
             service.set_busy("mesh-sync", false);
@@ -277,6 +317,37 @@ impl AppService {
                 service.toast(ToastLevel::Error, e.to_string())
             }
         });
+    }
+    pub(super) fn install_mesh_review(
+        &self,
+        profile: String,
+        peer: String,
+        active: String,
+        mut incoming: Bundle,
+    ) -> Result<()> {
+        if self.inner.active_profile.read().as_ref() != Some(&active) {
+            return Err(Error::config("当前配置已切换，请重新接收"));
+        }
+        incoming.validate()?;
+        let baseline = self.sync_baseline();
+        incoming.resolve_local_ids(&baseline);
+        let view = Review {
+            id: crate::util::new_id("sync"),
+            profile,
+            peer,
+            rows: incoming.review(&baseline),
+        };
+        let mut pending = self.inner.mesh_sync.pending.lock();
+        if pending.is_some() {
+            return Err(Error::other("请先处理待合并的配置"));
+        }
+        *pending = Some(Arc::new(Pending {
+            view: Arc::new(view),
+            active,
+            baseline,
+            incoming,
+        }));
+        Ok(())
     }
     pub fn cancel_mesh_review(&self, id: &str) {
         self.inner
@@ -323,6 +394,17 @@ impl AppService {
             .map(|n| n.profile_id)
             .collect();
         let _write_lock = crate::mcp::owner::DirectoryWriteLock::acquire(&self.inner.paths)?;
+        if self.inner.active_profile.read().as_ref() != Some(&plan.active)
+            || !self
+                .inner
+                .mesh_sync
+                .pending
+                .lock()
+                .as_ref()
+                .is_some_and(|p| Arc::ptr_eq(p, &plan))
+        {
+            return Err(Error::config("预览已失效，请重新接收配置"));
+        }
         let mut model = self.inner.model.write();
         let mut subs = self.inner.subs.write();
         let mut mesh = self.inner.mesh.profiles.write();
@@ -366,6 +448,7 @@ impl AppService {
             self.bump_subscriptions_revision();
         }
         if mesh_changed {
+            self.refresh_trust();
             self.bump_mesh_revision();
         }
         self.inner

@@ -13,96 +13,286 @@ use gpui_kit::{
     Anchor, AppContext, ClipboardItem, Context, Entity, FontWeight, ParentElement,
     PathPromptOptions, SharedString, Styled, Window, div, px,
 };
-use xrose_core::mesh::{MeshPeerPrefs, MeshProvider, peer_pref_key};
+use xrose_core::mesh::MeshProvider;
 use xrose_core::privacy::mask_magic_dns_name;
-use xrose_core::service::ToastLevel;
+use xrose_core::service::mesh_trust::DeviceView;
+use xrose_core::service::{MeshLaunchTarget, ToastLevel};
 use xrose_core::settings::Language;
 use xrose_core::system::terminal::{effective_port, validate_ssh_user};
-use xrose_core::tailremote::{DEFAULT_PORT, build_peer_url};
+use xrose_core::tailremote::{TailRemoteStatus, host_address, mask_url_for_display};
 
 use crate::i18n::tr;
 use crate::ui::AppView;
-use crate::ui::dialogs::{dialog_footer, dialog_shell};
+use crate::ui::dialogs::{dialog_footer, dialog_scroll_body, dialog_shell};
+use crate::ui::mesh_trust::foreground;
 use crate::ui::theme::{CONTROL_HEIGHT, DIALOG_WIDTH, Palette, SEMANTIC_ALPHA, palette};
 use crate::ui::widgets::{FieldWidth, dialog_field_with_desc, divider, pill};
 
 const TAILREMOTE_POPOVER_WIDTH: f32 = 340.;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TaildropPath {
+    Controlled,
+    Native,
+}
+
+#[derive(Clone, Copy)]
+struct TaildropSelection {
+    generation: u64,
+    path: TaildropPath,
+}
+
+impl TaildropSelection {
+    fn checked_path(self, current: Option<u64>) -> Option<TaildropPath> {
+        (current == Some(self.generation)).then_some(self.path)
+    }
+}
+
+fn file_target_changed(lang: Language) -> String {
+    tr(
+        lang,
+        "组网或目标设备已变化，请重新选择设备和文件",
+        "The network or device changed. Select the device and files again.",
+    )
+    .to_string()
+}
+
+// A pairing hint selects a request flow, never authorizes a transfer. The
+// selected flow is fixed before the picker opens, including on failure.
+fn taildrop_path(
+    available: bool,
+    devices: &[DeviceView],
+    profile: &str,
+    peer: &str,
+) -> TaildropPath {
+    if available
+        && !peer.is_empty()
+        && devices
+            .iter()
+            .any(|d| d.profile == profile && d.peer == peer && d.confirmed && !d.blocked)
+    {
+        TaildropPath::Controlled
+    } else {
+        TaildropPath::Native
+    }
+}
+
 pub(crate) struct SshConnectDialogState {
-    pub profile_id: String,
-    pub peer_id: String,
-    pub peer_name: String,
-    pub host: String,
-    pub tailscale_ssh: bool,
-    pub connect_immediately: bool,
-    pub user: Entity<InputState>,
-    pub port: Entity<InputState>,
-    pub remember: bool,
-    pub error: Option<String>,
+    profile_id: String,
+    peer_id: String,
+    peer_name: String,
+    target: Option<MeshLaunchTarget>,
+    revealed: bool,
+    user: Entity<InputState>,
+    port: Entity<InputState>,
+    remember: bool,
+    error: Option<String>,
 }
 
 pub(crate) struct RemoteDesktopDialogState {
-    pub profile_id: String,
-    pub peer_id: String,
-    pub peer_name: String,
-    pub default_url: String,
-    pub url: Entity<InputState>,
-    pub error: Option<String>,
+    profile_id: String,
+    peer_id: String,
+    peer_name: String,
+    target: Option<MeshLaunchTarget>,
+    revealed: bool,
+    url: Option<Entity<InputState>>,
+    error: Option<String>,
 }
 
-fn mask_url_for_display(raw: &str, hide_ips: bool, suffixes: &[&str]) -> String {
-    if !hide_ips {
-        return raw.to_owned();
-    }
-    if let Some((scheme, rest)) = raw.split_once("://") {
-        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-        let (host, port_suffix) = if let Some(after_bracket) = authority.strip_prefix('[') {
-            match after_bracket.split_once(']') {
-                Some((h, tail)) => (h, tail),
-                None => (authority, ""),
-            }
-        } else if let Some((h, p)) = authority.rsplit_once(':') {
-            (h, p)
-        } else {
-            (authority, "")
-        };
-        let masked_host = mask_magic_dns_name(host, suffixes);
-        let masked_host = if masked_host == host || masked_host.is_empty() {
-            "•••".to_owned()
-        } else {
-            masked_host
-        };
-        if !port_suffix.is_empty() && port_suffix.chars().all(|c| c.is_ascii_digit() || c == ':') {
-            let clean_port = port_suffix.trim_start_matches(':');
-            return format!("{scheme}://{masked_host}:{clean_port}");
-        }
-        return format!("{scheme}://{masked_host}");
-    }
-    "•••".to_owned()
+fn peer_label(name: &str) -> String {
+    name.chars()
+        .filter(|c| {
+            !c.is_control() && !matches!(*c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}')
+        })
+        .take(80)
+        .collect()
 }
 
 impl AppView {
+    fn preference_peer_name(&self, profile: &str, peer: &str) -> String {
+        self.mesh_peer(profile, peer)
+            .map(|(_, p)| peer_label(&p.name))
+            .or_else(|| {
+                self.snapshot
+                    .mesh_trust
+                    .devices
+                    .iter()
+                    .find(|d| !peer.is_empty() && d.profile == profile && d.peer == peer)
+                    .map(|d| peer_label(&d.name))
+            })
+            .unwrap_or_else(|| self.tr("已保存的设备", "Saved device").to_string())
+    }
+
+    fn review_external_target(
+        &self,
+        peer: &str,
+        target: Option<&MeshLaunchTarget>,
+        hidden: bool,
+        desktop: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Div {
+        let p = palette(cx);
+        let row = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_2p5()
+            .rounded_md()
+            .bg(p.row_bg());
+        if hidden {
+            return row.child(
+                Button::new("mesh-review-reveal")
+                    .compact()
+                    .label(self.tr(
+                        "仅在此处显示设备和连接参数",
+                        "Show device and parameters here",
+                    ))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if desktop {
+                            if let Some(state) = &mut this.remote_desktop_dialog {
+                                state.revealed = true;
+                            }
+                        } else if let Some(state) = &mut this.ssh_dialog {
+                            state.revealed = true;
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        let row = row.child(
+            div()
+                .text_sm()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.fg)
+                .whitespace_normal()
+                .child(peer.to_owned()),
+        );
+        let Some(target) = target else {
+            return row;
+        };
+        row.child(
+            div()
+                .text_xs()
+                .text_color(p.muted_fg)
+                .whitespace_normal()
+                .child(peer_label(target.network())),
+        )
+        .child(
+            div()
+                .text_sm()
+                .text_color(p.fg)
+                .whitespace_normal()
+                .font_family(cx.theme().mono_font_family.clone())
+                .child(target.destination().to_owned()),
+        )
+        .when_some(target.bridge(), |d, addr| {
+            d.child(
+                div()
+                    .text_xs()
+                    .text_color(p.muted_fg)
+                    .whitespace_normal()
+                    .child(format!(
+                        "{} {addr}",
+                        self.tr("经本机 HTTP 桥接至", "Via local HTTP bridge to")
+                    )),
+            )
+        })
+    }
+
     pub(crate) fn prompt_send_taildrop_files(
         &mut self,
         profile_id: String,
         peer_id: String,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let peer_name = self
+        if !foreground(window) {
+            return;
+        }
+        let Some((MeshProvider::Tailscale, peer)) = self
             .mesh_peer(&profile_id, &peer_id)
-            .map(|(_, p)| p.name.clone())
-            .unwrap_or_default();
-        let prompt_title: SharedString = if self.lang() == Language::Zh {
-            if peer_name.is_empty() {
-                "选择要通过 Taildrop 发送的文件".into()
-            } else {
-                format!("选择要发送到 {peer_name} 的文件").into()
-            }
-        } else if peer_name.is_empty() {
-            "Select files to send via Taildrop".into()
-        } else {
-            format!("Select files to send to {peer_name}").into()
+            .filter(|(_, p)| p.online && p.can_receive_files)
+        else {
+            self.service.toast(
+                ToastLevel::Warning,
+                self.tr(
+                    "此设备当前无法接收 Taildrop 文件",
+                    "This device cannot receive Taildrop files right now",
+                )
+                .to_string(),
+            );
+            return;
+        };
+        let Some(generation) = self.service.mesh_file_generation(&profile_id, &peer_id) else {
+            self.service
+                .toast(ToastLevel::Warning, file_target_changed(self.lang()));
+            return;
+        };
+        let path = taildrop_path(
+            xrose_core::mesh::inbox::controlled_available(),
+            &self.snapshot.mesh_trust.devices,
+            &profile_id,
+            &peer_id,
+        );
+        let selection = TaildropSelection { generation, path };
+        if path == TaildropPath::Controlled {
+            self.pick_taildrop_files(profile_id, peer_id, selection, cx);
+            return;
+        }
+        let label = peer_label(&peer.name);
+        let view = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let Some(view) = view.upgrade() else { return dialog; };
+            view.update(cx, |this, cx| {
+                let p = palette(cx);
+                let lang = this.lang();
+                let profile = profile_id.clone();
+                let peer = peer_id.clone();
+                let display = if this.hide_ips {
+                    mask_magic_dns_name(&label, &this.snapshot.mesh.magic_dns_suffixes())
+                } else { label.clone() };
+                let note = tr(
+                    lang,
+                    "确认选择文件后将直接发送。传输前不会请求对方在 Xrose 中批准。",
+                    "Files are sent when you confirm the selection. Xrose will not ask the recipient for approval before transfer.",
+                );
+                let actions = div().flex().gap_2()
+                    .child(Button::new("native-taildrop-cancel")
+                        .label(tr(lang, "取消", "Cancel"))
+                        .on_click(|_, window, cx| { window.close_dialog(cx); }))
+                    .child(Button::new("native-taildrop-pick").primary()
+                        .label(tr(lang, "选择文件…", "Choose files…"))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if !foreground(window) { return; }
+                            window.close_dialog(cx);
+                            this.pick_taildrop_files(profile.clone(), peer.clone(), selection, cx);
+                        })));
+                dialog_shell(dialog, tr(lang, "原生 Taildrop 发送", "Native Taildrop transfer"), DIALOG_WIDTH, &p)
+                    .child(div().flex().flex_col().gap_2()
+                        .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(display))
+                        .child(div().text_sm().text_color(p.muted_fg).whitespace_normal().child(note)))
+                    .footer(dialog_footer(&p, None, actions))
+            })
+        });
+    }
+
+    fn pick_taildrop_files(
+        &mut self,
+        profile_id: String,
+        peer_id: String,
+        selection: TaildropSelection,
+        cx: &mut Context<Self>,
+    ) {
+        let lang = self.lang();
+        let current = self.service.mesh_file_generation(&profile_id, &peer_id);
+        let Some(path) = selection.checked_path(current) else {
+            self.service
+                .toast(ToastLevel::Warning, file_target_changed(lang));
+            return;
+        };
+        let prompt_title = match path {
+            TaildropPath::Controlled => self.tr("选择并请求发送", "Select and request transfer"),
+            TaildropPath::Native => self.tr("选择并发送", "Select and send"),
         };
         let prompt = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -117,7 +307,16 @@ impl AppView {
         );
         cx.spawn(async move |_, _| match prompt.await {
             Ok(Ok(Some(paths))) if !paths.is_empty() => {
-                service.mesh_send_taildrop(&profile_id, &peer_id, paths);
+                let current = service.mesh_file_generation(&profile_id, &peer_id);
+                match selection.checked_path(current) {
+                    Some(TaildropPath::Controlled) => {
+                        service.mesh_send_taildrop(&profile_id, &peer_id, paths)
+                    }
+                    Some(TaildropPath::Native) => {
+                        service.mesh_send_native_taildrop(&profile_id, &peer_id, paths)
+                    }
+                    None => service.toast(ToastLevel::Warning, file_target_changed(lang)),
+                }
             }
             Ok(Ok(_)) => {}
             _ => service.toast(ToastLevel::Error, picker_error.to_string()),
@@ -132,12 +331,7 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let key = peer_pref_key(&profile_id, &peer_id);
-        if self.snapshot.mesh_peer_prefs.contains_key(&key) {
-            self.service.mesh_quick_ssh(&profile_id, &peer_id);
-        } else {
-            self.open_ssh_connect_dialog(profile_id, peer_id, true, window, cx);
-        }
+        self.open_ssh_connect_dialog(profile_id, peer_id, true, window, cx);
     }
 
     pub(crate) fn open_ssh_connect_dialog(
@@ -148,48 +342,23 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((provider, peer, dns_suffix)) = self
-            .snapshot
-            .mesh
-            .networks
-            .iter()
-            .find(|n| n.profile_id == profile_id)
-            .and_then(|n| {
-                n.peers
-                    .iter()
-                    .find(|p| p.id == peer_id)
-                    .map(|p| (n.provider, p.clone(), n.dns_suffix.clone()))
-            })
-        else {
-            self.service.toast(
-                ToastLevel::Error,
-                self.tr("未找到目标设备", "Target device not found")
-                    .to_string(),
-            );
-            return;
+        let target = if connect_immediately {
+            match self.service.mesh_ssh_target(&profile_id, &peer_id) {
+                Ok(target) => Some(target),
+                Err(err) => {
+                    self.service.toast(ToastLevel::Error, err.to_string());
+                    return;
+                }
+            }
+        } else {
+            None
         };
-
-        let Some(host) = peer.ssh_host(provider, dns_suffix.as_deref()) else {
-            self.service.toast(
-                ToastLevel::Error,
-                self.tr(
-                    "目标设备暂无可用的虚拟地址或域名",
-                    "No virtual IP or hostname available for this peer",
-                )
-                .to_string(),
-            );
-            return;
-        };
-
-        let key = peer_pref_key(&profile_id, &peer_id);
-        let prefs = self
-            .snapshot
-            .mesh_peer_prefs
-            .get(&key)
-            .cloned()
-            .unwrap_or_default();
-
-        let user_placeholder = self.tr("留空使用系统当前用户", "Blank uses current OS user");
+        let peer_name = target
+            .as_ref()
+            .map(|t| peer_label(t.peer_name()))
+            .unwrap_or_else(|| self.preference_peer_name(&profile_id, &peer_id));
+        let prefs = self.service.mesh_peer_prefill(&profile_id, &peer_id);
+        let user_placeholder = self.tr("留空使用 SSH 默认用户", "Blank uses SSH defaults");
         let user_input = cx.new(|cx| {
             let mut input = InputState::new(window, cx).placeholder(user_placeholder);
             if !prefs.ssh_user.is_empty() {
@@ -206,18 +375,17 @@ impl AppView {
         self.ssh_dialog = Some(SshConnectDialogState {
             profile_id,
             peer_id,
-            peer_name: peer.name,
-            host,
-            tailscale_ssh: provider == MeshProvider::Tailscale && peer.tailscale_ssh,
-            connect_immediately,
+            peer_name,
+            target,
+            revealed: false,
             user: user_input,
             port: port_input,
-            remember: true,
+            remember: false,
             error: None,
         });
 
         let view = cx.entity().downgrade();
-        window.open_dialog(cx, move |dialog, _window, cx| {
+        window.open_dialog(cx, move |dialog, window, cx| {
             let Some(view) = view.upgrade() else {
                 return dialog;
             };
@@ -227,24 +395,34 @@ impl AppView {
                 let Some(state) = this.ssh_dialog.as_ref() else {
                     return dialog;
                 };
-                let connect_immediately = state.connect_immediately;
+                let connect_immediately = state.target.is_some();
                 let title = if connect_immediately {
-                    tr(lang, "终端 SSH 连接", "Open SSH in terminal")
+                    tr(lang, "打开 SSH 终端？", "Open an SSH terminal?")
                 } else {
                     tr(lang, "SSH 连接设置", "SSH connection settings")
                 };
-                let suffixes = this.snapshot.mesh.magic_dns_suffixes();
-                let display_name = if this.hide_ips {
-                    mask_magic_dns_name(&state.peer_name, &suffixes)
+                let hidden = this.hide_ips && !state.revealed;
+                let tailscale_ssh = state.target.as_ref().is_some_and(|t| t.tailscale_ssh());
+                let review = this.review_external_target(&state.peer_name, state.target.as_ref(), hidden, false, cx);
+                let hint = if !connect_immediately {
+                    tr(
+                        lang,
+                        "仅预填启动参数。清空用户名并恢复端口 22 可清除偏好。",
+                        "Prefill only. Clear the user and restore port 22 to remove this preference.",
+                    )
+                } else if tailscale_ssh {
+                    tr(
+                        lang,
+                        "检测到 Tailscale SSH，登录仍受网络和 SSH 策略限制。如终端提示验证，请按提示在浏览器中完成。",
+                        "Tailscale SSH detected. Network and SSH policies still apply. If prompted, complete verification in your browser.",
+                    )
                 } else {
-                    state.peer_name.clone()
+                    tr(
+                        lang,
+                        "请在系统终端中核对主机密钥并登录。如终端提示验证，请按提示在浏览器中完成。",
+                        "Check the host key and sign in through the terminal. If prompted, complete verification in your browser.",
+                    )
                 };
-                let display_host = if this.hide_ips {
-                    mask_magic_dns_name(&state.host, &suffixes)
-                } else {
-                    state.host.clone()
-                };
-                let tailscale_ssh = state.tailscale_ssh;
                 let remember = state.remember;
                 let user_entity = state.user.clone();
                 let port_entity = state.port.clone();
@@ -255,63 +433,25 @@ impl AppView {
                     .flex_col()
                     .gap_3()
                     .pb_1()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .p_2p5()
-                            .rounded_md()
-                            .bg(p.row_bg())
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(p.fg)
-                                    .truncate()
-                                    .child(display_name),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_family(cx.theme().mono_font_family.clone())
-                                    .text_color(p.muted_fg)
-                                    .child(display_host),
-                            ),
-                    )
-                    .when(tailscale_ssh, |d| {
-                        d.child(
-                            div()
-                                .text_xs()
-                                .text_color(p.info)
-                                .whitespace_normal()
-                                .child(tr(
-                                    lang,
-                                    "对端已启用 Tailscale SSH；若策略免密，留空用户名即可直接打开默认终端连接。",
-                                    "Peer advertises Tailscale SSH; leave username blank if ACL allows passwordless login.",
-                                )),
-                        )
+                    .child(review)
+                    .child(div().text_xs().text_color(p.muted_fg).whitespace_normal().child(hint))
+                    .when(!hidden, |d| {
+                        d.child(dialog_field_with_desc(
+                            &p,
+                            tr(lang, "SSH 用户名（可选）", "SSH username (optional)"),
+                            tr(lang, "留空使用 SSH 客户端的默认用户。", "Leave blank to use the SSH client default."),
+                            &user_entity,
+                            FieldWidth::Full,
+                        ))
+                        .child(dialog_field_with_desc(
+                            &p,
+                            tr(lang, "端口", "Port"),
+                            tr(lang, "默认 SSH 端口为 22。", "Default SSH port is 22."),
+                            &port_entity,
+                            FieldWidth::Compact,
+                        ))
                     })
-                    .child(dialog_field_with_desc(
-                        &p,
-                        tr(lang, "SSH 用户名（可选）", "SSH username (optional)"),
-                        tr(
-                            lang,
-                            "仅支持标准用户名字符；留空则使用本机默认账户。",
-                            "Standard username characters only; blank uses the local user.",
-                        ),
-                        &user_entity,
-                        FieldWidth::Full,
-                    ))
-                    .child(dialog_field_with_desc(
-                        &p,
-                        tr(lang, "端口", "Port"),
-                        tr(lang, "默认 SSH 端口为 22。", "Default SSH port is 22."),
-                        &port_entity,
-                        FieldWidth::Compact,
-                    ))
-                    .when(connect_immediately, |d| {
+                    .when(!hidden && connect_immediately, |d| {
                         let toggle_view = cx.entity().downgrade();
                         d.child(
                             div()
@@ -335,8 +475,8 @@ impl AppView {
                                         .child(
                                             div().text_xs().text_color(p.muted_fg).child(tr(
                                                 lang,
-                                                "下次点击设备行的终端图标时直接启动连接。",
-                                                "Next click on the terminal button launches directly.",
+                                                "仅预填用户名和端口，每次打开前仍需确认。",
+                                                "Prefill the user and port. Confirm each launch.",
                                             )),
                                         ),
                                 )
@@ -363,7 +503,7 @@ impl AppView {
                             this.ssh_dialog = None;
                         });
                     })
-                    .child(body)
+                    .child(dialog_scroll_body("mesh-ssh-review", window.viewport_size().height * 0.6, body))
                     .footer(dialog_footer(
                         &p,
                         error,
@@ -384,8 +524,9 @@ impl AppView {
                             .child(
                                 Button::new("ssh-dialog-submit")
                                     .primary()
+                                    .disabled(hidden || (connect_immediately && this.snapshot.busy.iter().any(|s| s == "mesh-ssh")))
                                     .label(if connect_immediately {
-                                        tr(lang, "连接", "Connect")
+                                        tr(lang, "打开终端", "Open terminal")
                                     } else {
                                         tr(lang, "保存", "Save")
                                     })
@@ -402,6 +543,9 @@ impl AppView {
     }
 
     fn submit_ssh_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !foreground(window) {
+            return;
+        }
         let port_err = self
             .tr(
                 "SSH 端口必须是 1 到 65535 之间的整数",
@@ -434,39 +578,19 @@ impl AppView {
             }
         };
 
-        let profile_id = state.profile_id.clone();
-        let peer_id = state.peer_id.clone();
-        let remember = state.remember;
-        let connect_immediately = state.connect_immediately;
-
-        if connect_immediately {
-            self.service
-                .mesh_connect_ssh(&profile_id, &peer_id, validated_user, port, remember);
-            self.ssh_dialog = None;
-            window.close_dialog(cx);
-            cx.notify();
+        if self.hide_ips && !state.revealed {
             return;
         }
-
-        let key = peer_pref_key(&profile_id, &peer_id);
-        let existing_url = self
-            .snapshot
-            .mesh_peer_prefs
-            .get(&key)
-            .map(|p| p.tailremote_url.clone())
-            .unwrap_or_default();
-        if let Err(err) = self.service.save_mesh_peer_prefs(
-            &profile_id,
-            &peer_id,
-            MeshPeerPrefs {
-                ssh_user: validated_user,
-                ssh_port: port,
-                tailremote_url: existing_url,
-            },
+        if let Some(target) = state.target.take() {
+            self.service
+                .mesh_connect_ssh(target, validated_user, port, state.remember);
+        } else if let Err(err) = self.service.save_mesh_ssh_prefs(
+            &state.profile_id,
+            &state.peer_id,
+            &validated_user,
+            port,
         ) {
-            if let Some(s) = self.ssh_dialog.as_mut() {
-                s.error = Some(err.to_string());
-            }
+            state.error = Some(err.to_string());
             cx.notify();
             return;
         }
@@ -476,6 +600,32 @@ impl AppView {
         cx.notify();
     }
 
+    pub(crate) fn trigger_peer_desktop(
+        &mut self,
+        profile_id: String,
+        peer_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = match self.service.mesh_desktop_target(&profile_id, &peer_id) {
+            Ok(target) => target,
+            Err(err) => {
+                self.service.toast(ToastLevel::Error, err.to_string());
+                return;
+            }
+        };
+        self.remote_desktop_dialog = Some(RemoteDesktopDialogState {
+            profile_id,
+            peer_id,
+            peer_name: peer_label(target.peer_name()),
+            target: Some(target),
+            revealed: false,
+            url: None,
+            error: None,
+        });
+        self.show_desktop_dialog(window, cx);
+    }
+
     pub(crate) fn open_remote_desktop_dialog(
         &mut self,
         profile_id: String,
@@ -483,62 +633,33 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((provider, peer, dns_suffix)) = self
-            .snapshot
-            .mesh
-            .networks
-            .iter()
-            .find(|n| n.profile_id == profile_id)
-            .and_then(|n| {
-                n.peers
-                    .iter()
-                    .find(|p| p.id == peer_id)
-                    .map(|p| (n.provider, p.clone(), n.dns_suffix.clone()))
-            })
-        else {
-            return;
-        };
-
-        let host = peer
-            .remote_desktop_host(provider, dns_suffix.as_deref())
-            .unwrap_or_else(|| "127.0.0.1".to_owned());
-        let discovered_port = peer.xrose.as_ref().and_then(|x| x.tailremote_port);
-        let discovered_direct = peer
-            .xrose
-            .as_ref()
-            .map(|x| x.tailremote_direct)
-            .unwrap_or(provider == MeshProvider::EasyTier);
-        let default_url = build_peer_url("", &host, discovered_port, discovered_direct)
-            .unwrap_or_else(|_| format!("https://{host}:{DEFAULT_PORT}"));
-
-        let key = peer_pref_key(&profile_id, &peer_id);
-        let saved_url = self
-            .snapshot
-            .mesh_peer_prefs
-            .get(&key)
-            .map(|p| p.tailremote_url.clone())
-            .unwrap_or_default();
-
-        let placeholder = default_url.clone();
-        let url_input = cx.new(|cx| {
-            let mut input = InputState::new(window, cx).placeholder(placeholder);
-            if !saved_url.is_empty() {
-                input.set_value(saved_url, window, cx);
+        let saved = self
+            .service
+            .mesh_peer_prefill(&profile_id, &peer_id)
+            .tailremote_url;
+        let peer_name = self.preference_peer_name(&profile_id, &peer_id);
+        let input = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).placeholder("https://");
+            if !saved.is_empty() {
+                input.set_value(saved, window, cx);
             }
             input
         });
-
         self.remote_desktop_dialog = Some(RemoteDesktopDialogState {
             profile_id,
             peer_id,
-            peer_name: peer.name,
-            default_url,
-            url: url_input,
+            peer_name,
+            target: None,
+            revealed: false,
+            url: Some(input),
             error: None,
         });
+        self.show_desktop_dialog(window, cx);
+    }
 
+    fn show_desktop_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let view = cx.entity().downgrade();
-        window.open_dialog(cx, move |dialog, _window, cx| {
+        window.open_dialog(cx, move |dialog, window, cx| {
             let Some(view) = view.upgrade() else {
                 return dialog;
             };
@@ -548,160 +669,92 @@ impl AppView {
                 let Some(state) = this.remote_desktop_dialog.as_ref() else {
                     return dialog;
                 };
-                let suffixes = this.snapshot.mesh.magic_dns_suffixes();
-                let display_name = if this.hide_ips {
-                    mask_magic_dns_name(&state.peer_name, &suffixes)
+                let hidden = this.hide_ips && !state.revealed;
+                let launch = state.target.is_some();
+                let title = if launch {
+                    tr(lang, "打开远程桌面？", "Open remote desktop?")
                 } else {
-                    state.peer_name.clone()
+                    tr(lang, "远程桌面地址设置", "Remote desktop settings")
                 };
-                let display_default =
-                    mask_url_for_display(&state.default_url, this.hide_ips, &suffixes);
-                let url_entity = state.url.clone();
-                let error = state.error.clone();
-
-                let body = div()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .pb_1()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .p_2p5()
-                            .rounded_md()
-                            .bg(p.row_bg())
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(p.fg)
-                                    .child(display_name),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_family(cx.theme().mono_font_family.clone())
-                                    .text_color(p.muted_fg)
-                                    .child(format!(
-                                        "{}: {display_default}",
-                                        tr(lang, "默认推算地址", "Default URL")
-                                    )),
-                            ),
-                    )
-                    .child(dialog_field_with_desc(
-                        &p,
-                        tr(lang, "自定义访问地址（可选）", "Custom URL (optional)"),
-                        tr(
+                let mut body = div().flex().flex_col().gap_3().pb_1()
+                    .child(this.review_external_target(&state.peer_name, state.target.as_ref(), hidden, true, cx));
+                if let Some(target) = &state.target {
+                    let note = tr(
+                        lang,
+                        "请核对站点和端口。登录由 TailRemote 验证，配对不授予桌面控制权限。",
+                        "Check the site and port. TailRemote verifies sign-in. Pairing does not grant desktop control.",
+                    );
+                    body = body.child(div().text_sm().text_color(p.muted_fg).whitespace_normal().child(note));
+                    if target.bridge().is_some() {
+                        let direct = tr(
                             lang,
-                            "仅支持 http:// 或 https://；留空则自动使用组网域名/虚拟 IP 与默认端口。",
-                            "http:// or https:// only; leave blank to derive automatically.",
-                        ),
-                        &url_entity,
-                        FieldWidth::Full,
-                    ));
-
+                            "直连访问令牌请在对端 TailRemote 面板中查看，按原生页面提示输入。",
+                            "For direct access, check the remote TailRemote panel and enter the token on its sign-in page if requested.",
+                        );
+                        body = body.child(div().text_xs().text_color(p.muted_fg).whitespace_normal().child(direct));
+                    }
+                } else if !hidden && let Some(input) = &state.url {
+                    let hint = tr(
+                        lang,
+                        "仅填写该设备的 HTTP 或 HTTPS 站点和端口，留空恢复默认。旧版含登录信息的地址已停用，请重新设置。",
+                        "Enter only this device’s HTTP or HTTPS site and port. Leave blank to reset. Replace any old links that contained sign-in details.",
+                    );
+                    body = body.child(dialog_field_with_desc(&p,tr(lang, "自定义站点（可选）", "Custom site (optional)"), hint, input, FieldWidth::Full));
+                }
+                let actions = div().flex().items_center().gap_2()
+                    .when(!launch && !hidden, |d| {
+                        d.child(Button::new("remote-desktop-reset").ghost()
+                            .label(tr(lang, "恢复默认", "Reset default"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if let Some(input) = this.remote_desktop_dialog.as_ref().and_then(|s| s.url.as_ref()) {
+                                    input.update(cx, |i, cx| i.set_value("", window, cx));
+                                }
+                            })))
+                    })
+                    .child(Button::new("remote-desktop-cancel")
+                        .label(tr(lang, "取消", "Cancel"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.remote_desktop_dialog = None;
+                            window.close_dialog(cx);
+                        })))
+                    .child(Button::new("remote-desktop-save").primary()
+                        .disabled(hidden || (launch && this.snapshot.busy.iter().any(|s| s == "mesh-desktop")))
+                        .label(if launch { tr(lang, "打开浏览器", "Open browser") } else { tr(lang, "保存", "Save") })
+                        .on_click(cx.listener(|this, _, window, cx| this.submit_remote_desktop_dialog(window, cx))));
                 let close_view = cx.entity().downgrade();
-                let reset_view = cx.entity().downgrade();
-                let cancel_view = cx.entity().downgrade();
-                let save_view = cx.entity().downgrade();
-
-                dialog_shell(
-                    dialog,
-                    tr(lang, "远程桌面地址设置", "Remote desktop settings"),
-                    DIALOG_WIDTH,
-                    &p,
-                )
-                .on_close(move |_, _, cx| {
-                    let _ = close_view.update(cx, |this, _| {
-                        this.remote_desktop_dialog = None;
-                    });
-                })
-                .child(body)
-                .footer(dialog_footer(
-                    &p,
-                    error,
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .w_full()
-                        .gap_2()
-                        .child(
-                            Button::new("remote-desktop-reset")
-                                .ghost()
-                                .label(tr(lang, "恢复默认", "Reset default"))
-                                .on_click(move |_, window, cx| {
-                                    let _ = reset_view.update(cx, |this, cx| {
-                                        if let Some(s) = this.remote_desktop_dialog.as_ref() {
-                                            s.url.update(cx, |input, cx| {
-                                                input.set_value("", window, cx);
-                                            });
-                                        }
-                                    });
-                                }),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .gap_2()
-                                .child(
-                                    Button::new("remote-desktop-cancel")
-                                        .label(tr(lang, "取消", "Cancel"))
-                                        .on_click(move |_, window, cx| {
-                                            let _ = cancel_view.update(cx, |this, cx| {
-                                                this.remote_desktop_dialog = None;
-                                                window.close_dialog(cx);
-                                            });
-                                        }),
-                                )
-                                .child(
-                                    Button::new("remote-desktop-save")
-                                        .primary()
-                                        .label(tr(lang, "保存", "Save"))
-                                        .on_click(move |_, window, cx| {
-                                            let _ = save_view.update(cx, |this, cx| {
-                                                this.submit_remote_desktop_dialog(window, cx);
-                                            });
-                                        }),
-                                ),
-                        ),
-                ))
+                dialog_shell(dialog, title, DIALOG_WIDTH, &p)
+                    .on_close(move |_, _, cx| {
+                        let _ = close_view.update(cx, |this, _| this.remote_desktop_dialog = None);
+                    })
+                    .child(dialog_scroll_body("mesh-desktop-review", window.viewport_size().height * 0.6, body))
+                    .footer(dialog_footer(&p, state.error.clone(), actions))
             })
         });
         cx.notify();
     }
 
     fn submit_remote_desktop_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(state) = self.remote_desktop_dialog.as_ref() else {
+        if !foreground(window) {
+            return;
+        }
+        let Some(state) = self.remote_desktop_dialog.as_mut() else {
             return;
         };
-        let custom_url = state.url.read(cx).value().trim().to_owned();
-        let profile_id = state.profile_id.clone();
-        let peer_id = state.peer_id.clone();
-        let key = peer_pref_key(&profile_id, &peer_id);
-        let existing = self
-            .snapshot
-            .mesh_peer_prefs
-            .get(&key)
-            .cloned()
-            .unwrap_or_default();
-
-        if let Err(err) = self.service.save_mesh_peer_prefs(
-            &profile_id,
-            &peer_id,
-            MeshPeerPrefs {
-                ssh_user: existing.ssh_user,
-                ssh_port: existing.ssh_port,
-                tailremote_url: custom_url,
-            },
-        ) {
-            if let Some(s) = self.remote_desktop_dialog.as_mut() {
-                s.error = Some(err.to_string());
-            }
-            cx.notify();
+        if self.hide_ips && !state.revealed {
             return;
+        }
+        if let Some(target) = state.target.take() {
+            self.service.mesh_open_remote_desktop(target);
+        } else if let Some(input) = &state.url {
+            let custom_url = input.read(cx).value().to_string();
+            if let Err(err) =
+                self.service
+                    .save_mesh_desktop_prefs(&state.profile_id, &state.peer_id, &custom_url)
+            {
+                state.error = Some(err.to_string());
+                cx.notify();
+                return;
+            }
         }
         self.remote_desktop_dialog = None;
         self.refresh_snapshot();
@@ -771,13 +824,6 @@ impl AppView {
             .filter(|ip| !ip.is_empty())
             .map(str::to_owned)
             .collect();
-        let suffixes: Vec<String> = self
-            .snapshot
-            .mesh
-            .magic_dns_suffixes()
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
         let view = cx.entity().downgrade();
 
         Some(
@@ -802,7 +848,6 @@ impl AppView {
                         lang,
                         hide_ips,
                         &mesh_ips,
-                        &suffixes,
                         view.clone(),
                         &palette(cx),
                     )
@@ -811,22 +856,17 @@ impl AppView {
     }
 
     fn tailremote_popover_content(
-        status: &xrose_core::tailremote::TailRemoteStatus,
+        status: &TailRemoteStatus,
         busy: bool,
         lang: Language,
         hide_ips: bool,
         mesh_ips: &[String],
-        suffixes: &[String],
         view: gpui_kit::WeakEntity<Self>,
         p: &Palette,
     ) -> gpui_kit::Div {
         let direct_only = status.running && status.url.is_none() && status.direct_enabled;
         let (badge_label, badge_fg, badge_bg) = if direct_only {
-            (
-                tr(lang, "直连模式", "LAN / VPN"),
-                p.ok_text,
-                p.success.opacity(SEMANTIC_ALPHA),
-            )
+            (tr(lang, "直连模式", "LAN / VPN"), p.muted_fg, p.row_bg())
         } else if status.running {
             (
                 tr(lang, "运行中", "Running"),
@@ -838,31 +878,13 @@ impl AppView {
         } else {
             (tr(lang, "未安装", "Not installed"), p.muted_fg, p.row_bg())
         };
-        let suffix_refs: Vec<&str> = suffixes.iter().map(String::as_str).collect();
-        let preferred_direct_url = status
-            .direct_urls
-            .iter()
-            .find(|url| mesh_ips.iter().any(|ip| url.contains(ip.as_str())))
-            .map(String::as_str)
-            .or(status.direct_url.as_deref());
-        let active_url = if direct_only {
-            preferred_direct_url.or(status.url.as_deref())
-        } else {
-            status.url.as_deref().or(preferred_direct_url)
-        };
-        let url_display = active_url.map(|u| mask_url_for_display(u, hide_ips, &suffix_refs));
+        let active_url = host_address(status, mesh_ips);
 
         let view_refresh = view.clone();
         let view_toggle = view.clone();
         let view_panel = view.clone();
         let view_install = view.clone();
         let view_copy = view;
-
-        let port = status.port.unwrap_or(if direct_only {
-            xrose_core::tailremote::DEFAULT_DIRECT_PORT
-        } else {
-            DEFAULT_PORT
-        });
 
         div()
             .w(px(TAILREMOTE_POPOVER_WIDTH))
@@ -913,35 +935,30 @@ impl AppView {
                             "Screen recording or accessibility permission required; open TailRemote panel to grant access.",
                         )
                         .to_string()
-                    } else if direct_only {
-                        if lang == Language::Zh {
-                            format!(
-                                "已通过 LAN / VPN 直连模式运行（端口 {port}）。TailRemote 的「Tailscale」页签仅检测官方 Tailscale 客户端，无法识别 Xrose 内置用户态 Tailscale；搭配 EasyTier 可直接跨网互通，也可复制下方直连地址在同网浏览器打开。"
-                            )
-                        } else {
-                            format!(
-                                "Running in LAN / VPN Direct mode (port {port}). TailRemote's Tailscale tab only detects the official Tailscale client, not Xrose's embedded Tailscale; use EasyTier for cross-network access or copy the direct URL below."
-                            )
-                        }
+                    } else if status.running && status.direct_enabled {
+                        tr(
+                            lang,
+                            "复制的地址不含凭据。直连访问令牌请在 TailRemote 面板中查看。若面板未显示，请直接打开 TailRemote 应用。",
+                            "Copied addresses contain no credentials. Check the TailRemote panel for the direct access token. If the panel does not appear, open the TailRemote app.",
+                        ).to_string()
                     } else if status.running {
                         tr(
                             lang,
-                            "本机远程桌面主机已在运行，可在组网设备列表通过监视器图标快速打开。",
-                            "Host is running; open peers from their quick action icon or copy the host URL.",
-                        )
-                        .to_string()
+                            "访问由 TailRemote 验证。如需 LAN / VPN 直连，请在 TailRemote 面板中启用。",
+                            "TailRemote verifies access. Enable LAN / VPN direct access in the TailRemote panel if needed.",
+                        ).to_string()
                     } else {
                         tr(
                             lang,
-                            "已就绪，点击下方“启动主机”以允许组网设备访问本机桌面。",
-                            "Ready. Start the host so mesh peers can connect from their browser.",
-                        )
-                        .to_string()
+                            "启动主机后，访问仍由 TailRemote 验证。请在原生应用中管理直连与授权。",
+                            "TailRemote verifies access after startup. Manage direct access and permissions in the native app.",
+                        ).to_string()
                     }),
             )
-            .when_some(url_display, |d, url_text| {
-                let raw_copy = active_url.unwrap_or_default().to_owned();
-                let toast_msg = tr(lang, "已复制访问地址", "Host URL copied");
+            .when_some(active_url, |d, origin| {
+                let url_text = mask_url_for_display(&origin, hide_ips);
+                let toast_msg = tr(lang, "已复制无凭据地址", "Address copied without credentials");
+                let copy_label = tr(lang, "仅复制主机地址", "Copy host address only");
                 d.child(
                     div()
                         .flex()
@@ -966,8 +983,10 @@ impl AppView {
                                 .small()
                                 .ghost()
                                 .icon(IconName::Copy)
-                                .on_click(move |_, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(raw_copy.clone()));
+                                .accessibility_label(copy_label.clone())
+                                .tooltip(copy_label)
+                                .on_click(move |_,_,cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(origin.clone()));
                                     let _ = view_copy.update(cx, |this, _| {
                                         this.service.toast(ToastLevel::Success, toast_msg.to_string());
                                     });
@@ -1050,6 +1069,8 @@ impl AppView {
                             .h(px(CONTROL_HEIGHT))
                             .ghost()
                             .icon(IconName::RefreshCw)
+                            .accessibility_label(tr(lang, "刷新状态", "Refresh status"))
+                            .tooltip(tr(lang, "刷新状态", "Refresh status"))
                             .disabled(busy)
                             .on_click(move |_, _, cx| {
                                 let _ = view_refresh.update(cx, |this, _| {
@@ -1058,5 +1079,93 @@ impl AppView {
                             }),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TaildropPath, TaildropSelection, taildrop_path};
+    use xrose_core::service::mesh_trust::DeviceView;
+    use xrose_core::tailremote::{TailRemoteStatus, host_address, mask_url_for_display};
+
+    #[test]
+    fn both_file_pickers_reject_missing_or_replaced_sessions_without_fallback() {
+        for path in [TaildropPath::Controlled, TaildropPath::Native] {
+            let selection = TaildropSelection {
+                generation: 1,
+                path,
+            };
+            assert_eq!(selection.checked_path(Some(1)), Some(path));
+            assert_eq!(selection.checked_path(Some(2)), None);
+            assert_eq!(selection.checked_path(None), None);
+        }
+    }
+
+    #[test]
+    fn controlled_selection_requires_support_and_a_matching_confirmed_record() {
+        let mut devices = [DeviceView {
+            id: "record".into(),
+            profile: "net".into(),
+            peer: "peer".into(),
+            locator: Vec::new(),
+            name: "demo".into(),
+            blocked: false,
+            confirmed: true,
+            deny_config: false,
+            file_grant: false,
+            file_limits: None,
+            grants: Vec::new(),
+        }];
+        assert_eq!(
+            taildrop_path(false, &devices, "net", "peer"),
+            TaildropPath::Native
+        );
+        assert_eq!(
+            taildrop_path(true, &devices, "net", "peer"),
+            TaildropPath::Controlled
+        );
+        assert_eq!(
+            taildrop_path(true, &devices, "other", "peer"),
+            TaildropPath::Native
+        );
+        assert_eq!(
+            taildrop_path(true, &devices, "net", "other"),
+            TaildropPath::Native
+        );
+        devices[0].blocked = true;
+        assert_eq!(
+            taildrop_path(true, &devices, "net", "peer"),
+            TaildropPath::Native
+        );
+        devices[0].blocked = false;
+        devices[0].confirmed = false;
+        assert_eq!(
+            taildrop_path(true, &devices, "net", "peer"),
+            TaildropPath::Native
+        );
+    }
+
+    #[test]
+    fn clipboard_uses_only_the_rebuilt_origin_and_matches_whole_addresses() {
+        let mut status = TailRemoteStatus {
+            running: true,
+            direct_enabled: true,
+            url: Some("https://demo.example/fixture-marker".into()),
+            direct_url: Some("http://fixture-marker@demo.example".into()),
+            direct_urls: vec![
+                "http://192.0.2.10:7444".into(),
+                "http://192.0.2.1:7444/".into(),
+            ],
+            ..Default::default()
+        };
+        let site = host_address(&status, &["192.0.2.1".into()]).unwrap();
+        assert_eq!(site, "http://192.0.2.1:7444");
+        assert_eq!(mask_url_for_display(&site, true), "http://•••:7444");
+        status.direct_urls = vec!["http://demo.example:7444/?token=fixture-marker".into()];
+        assert!(host_address(&status, &[]).is_none());
+        assert_eq!(mask_url_for_display(&status.direct_urls[0], false), "•••");
+        status.url = Some("https://demo.example:7443".into());
+        status.running = false;
+        assert!(host_address(&status, &[]).is_none());
     }
 }

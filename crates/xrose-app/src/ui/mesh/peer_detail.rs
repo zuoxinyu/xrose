@@ -27,6 +27,7 @@ pub(super) struct PeerDetailProps<'a> {
     pub peer: &'a MeshPeer,
     pub provider: MeshProvider,
     pub row_key: &'a str,
+    pub trust_actions: Option<Div>,
     pub subnets: &'a [String],
     pub active: bool,
     pub mesh_busy: bool,
@@ -465,8 +466,10 @@ pub(super) fn render_peer_detail_panel(
             .peer
             .ssh_host(props.provider, props.dns_suffix)
             .is_some();
-    let can_taildrop =
-        props.provider == MeshProvider::Tailscale && props.active && props.peer.online;
+    let can_taildrop = props.provider == MeshProvider::Tailscale
+        && props.active
+        && props.peer.online
+        && props.peer.can_receive_files;
     let can_remote_desktop = props.active
         && props.peer.online
         && props
@@ -616,7 +619,7 @@ pub(super) fn render_peer_detail_panel(
                 .compact()
                 .h(px(28.))
                 .icon(IconName::Download)
-                .label(tr(lang, "接收配置", "Receive config"))
+                .label(tr(lang, "临时接收…", "Temporary share…"))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     cx.stop_propagation();
                     this.run_command(
@@ -684,6 +687,7 @@ pub(super) fn render_peer_detail_panel(
                 )),
         )
         .child(link_section)
+        .children(props.trust_actions)
         .child(
             div()
                 .flex()
@@ -787,6 +791,7 @@ mod tests {
             tailscale_ssh: true,
             xrose: Some(Hello {
                 version: "0.5.1".into(),
+                trust_version: 1,
                 os: "linux".into(),
                 subnets: Vec::new(),
                 open_share: false,

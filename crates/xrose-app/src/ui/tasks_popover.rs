@@ -16,6 +16,7 @@ use xrose_core::util::{format_bytes, format_speed};
 
 use crate::i18n::tr;
 
+use super::mesh_trust::{self, InboxRow};
 use super::widgets::{divider, icon_button, pill};
 use super::{AppView, theme};
 
@@ -81,8 +82,8 @@ pub(super) struct TasksTriggerSummary {
     pub finished_count: usize,
 }
 
-pub(super) fn should_show_tasks_trigger(tasks: &[BackgroundTask]) -> bool {
-    !tasks.is_empty()
+fn should_show_tasks_trigger(tasks: &[BackgroundTask], pending: usize) -> bool {
+    !tasks.is_empty() || pending > 0
 }
 
 pub(super) fn summarize_tasks(tasks: &[BackgroundTask]) -> TasksTriggerSummary {
@@ -105,14 +106,23 @@ pub(super) fn summarize_tasks(tasks: &[BackgroundTask]) -> TasksTriggerSummary {
 }
 
 impl AppView {
+    pub(super) fn show_tasks_trigger(&self) -> bool {
+        should_show_tasks_trigger(
+            &self.snapshot.tasks,
+            mesh_trust::inbox_count(&self.snapshot),
+        )
+    }
+
     pub(super) fn header_tasks_popover(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = theme::palette(cx);
         let lang = self.lang();
         let tasks = &self.snapshot.tasks;
         let summary = summarize_tasks(tasks);
+        let requests = self.mesh_inbox();
+        let pending = requests.len();
         let open = self.tasks_popover_open;
 
-        let trigger_style = if summary.active_count > 0 || open {
+        let trigger_style = if summary.active_count > 0 || open || pending > 0 {
             ButtonCustomVariant::new(cx)
                 .color(p.accent)
                 .foreground(p.primary)
@@ -147,6 +157,11 @@ impl AppView {
             tr(lang, "后台任务", "Background tasks")
         };
 
+        let tooltip: SharedString = if pending > 0 {
+            format!("{tooltip} · {} {pending}", tr(lang, "待确认", "Pending")).into()
+        } else {
+            tooltip
+        };
         let mut trigger = Button::new("header-tasks-trigger")
             .compact()
             .flex_shrink_0()
@@ -157,19 +172,29 @@ impl AppView {
             .tooltip(tooltip.clone())
             .accessibility_label(tooltip);
 
-        trigger = if summary.active_count > 0 {
+        trigger = if summary.active_count > 0 || pending > 0 {
             trigger.px_2().child(
                 div()
                     .flex()
                     .items_center()
                     .gap_1p5()
-                    .child(Spinner::new().small().color(p.primary))
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(summary.active_count.to_string()),
-                    ),
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .when(summary.active_count > 0, |d| {
+                        d.child(Spinner::new().small().color(p.primary))
+                            .child(summary.active_count.to_string())
+                    })
+                    .when(pending > 0, |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .text_color(p.warn_text)
+                                .child(Icon::new(IconName::ListChecks).size(px(theme::ICON_SIZE)))
+                                .child(pending.to_string()),
+                        )
+                    }),
             )
         } else {
             trigger
@@ -208,6 +233,7 @@ impl AppView {
             .content(move |_, _, cx| {
                 Self::tasks_popover_content(
                     &tasks_for_content,
+                    &requests,
                     summary,
                     lang,
                     hide_ips,
@@ -220,6 +246,7 @@ impl AppView {
 
     fn tasks_popover_content(
         tasks: &[BackgroundTask],
+        requests: &[InboxRow],
         summary: TasksTriggerSummary,
         lang: Language,
         hide_ips: bool,
@@ -253,16 +280,13 @@ impl AppView {
                             let _ = clear_view.update(cx, |this, cx| {
                                 this.service.clear_finished_tasks();
                                 this.refresh_snapshot();
-                                if this.snapshot.tasks.is_empty() {
-                                    this.tasks_popover_open = false;
-                                }
                                 cx.notify();
                             });
                         }),
                 )
             });
 
-        let body = if tasks.is_empty() {
+        let body = if tasks.is_empty() && requests.is_empty() {
             div()
                 .py_6()
                 .flex()
@@ -282,6 +306,22 @@ impl AppView {
                 .gap_2()
                 .max_h(px(420.))
                 .overflow_y_scroll();
+            if !requests.is_empty() {
+                list = list
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.warn_text)
+                            .child(format!(
+                                "{} {}",
+                                tr(lang, "待确认", "Pending"),
+                                requests.len()
+                            )),
+                    )
+                    .child(mesh_trust::inbox_rows(requests, view.clone(), lang, &p, cx))
+                    .when(!tasks.is_empty(), |d| d.child(divider(&p)));
+            }
             for task in tasks {
                 list = list.child(Self::task_row(
                     task,
@@ -482,18 +522,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tasks_trigger_hides_only_when_active_and_history_are_both_empty() {
-        assert!(!should_show_tasks_trigger(&[]));
-        assert!(should_show_tasks_trigger(&[BackgroundTask {
-            id: "running".into(),
-            phase: TaskPhase::Running,
-            ..Default::default()
-        }]));
-        assert!(should_show_tasks_trigger(&[BackgroundTask {
-            id: "done".into(),
-            phase: TaskPhase::Completed,
-            ..Default::default()
-        }]));
+    fn tasks_trigger_stays_visible_with_only_pending_requests() {
+        assert!(!should_show_tasks_trigger(&[], 0));
+        assert!(should_show_tasks_trigger(&[], 1));
+        assert!(should_show_tasks_trigger(&[], 16));
+        assert!(should_show_tasks_trigger(
+            &[BackgroundTask {
+                id: "running".into(),
+                phase: TaskPhase::Running,
+                ..Default::default()
+            }],
+            0
+        ));
+        assert!(should_show_tasks_trigger(
+            &[BackgroundTask {
+                id: "done".into(),
+                phase: TaskPhase::Completed,
+                ..Default::default()
+            }],
+            0
+        ));
     }
 
     #[test]

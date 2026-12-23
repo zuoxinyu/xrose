@@ -26,9 +26,9 @@ pub enum MeshCommand {
         profile: MeshProfile,
         tailscale_binary: Option<PathBuf>,
         driver_archive: PathBuf,
-        #[serde(default)]
+        session_generation: u64,
         sync_port: u16,
-        #[serde(default)]
+        sync_username: MeshSecret,
         sync_password: MeshSecret,
         #[serde(default)]
         exit_bridge: Option<super::ExitBridge>,
@@ -78,10 +78,54 @@ pub enum MeshCommand {
     MarkTaildropRead {
         profile_id: String,
     },
+    TaildropControl {
+        profile_id: String,
+        session_generation: u64,
+        command: super::inbox::Command,
+    },
     StopAll,
 }
+/// Private endpoint metadata only flows through the worker pipe and owner IPC.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub(super) struct EndpointIdentity {
+    pub self_id: Option<MeshSecret>,
+    #[serde(skip)]
+    pub last_id: Option<MeshSecret>,
+    #[serde(skip)]
+    pub last_suffix: Option<String>,
+    pub revision: u64,
+    pub retired: bool,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub(super) struct WorkerState {
+    pub view: MeshRuntimeView,
+    pub endpoint: EndpointIdentity,
+}
+impl std::ops::Deref for WorkerState {
+    type Target = MeshRuntimeView;
+    fn deref(&self) -> &Self::Target {
+        &self.view
+    }
+}
+impl std::ops::DerefMut for WorkerState {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.view
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct DiscoveryStatus {
+    pub session_generation: u64,
+    pub endpoint: EndpointIdentity,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct MeshReply {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) taildrop: Option<super::inbox::Reply>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) discovery: BTreeMap<String, DiscoveryStatus>,
     pub version: u32,
     pub networks: Vec<MeshRuntimeView>,
     /// Private runtime metadata; never copy into the normal mesh snapshot.
@@ -110,8 +154,9 @@ fn helper_executable() -> Option<String> {
 pub struct Bootstrap {
     #[serde(default)]
     pub exit_bridge: Option<super::ExitBridge>,
-    #[serde(default)]
+    pub session_generation: u64,
     pub sync_port: u16,
+    pub sync_username: MeshSecret,
     pub sync_password: MeshSecret,
     pub profile: MeshProfile,
     pub directory: PathBuf,
@@ -145,6 +190,11 @@ pub enum WorkerCommand {
         file_name: String,
     },
     MarkTaildropRead,
+    TaildropControl {
+        id: uuid::Uuid,
+        session_generation: u64,
+        command: super::inbox::Command,
+    },
 }
 
 const WORKER_STOP_GRACE: Duration = Duration::from_secs(2);
@@ -164,9 +214,11 @@ fn stop_workers(workers: Vec<Arc<Worker>>, grace: Duration) {
 }
 
 struct Worker {
+    taildrop: Mutex<BTreeMap<uuid::Uuid, std::sync::mpsc::SyncSender<super::inbox::Reply>>>,
     child: Mutex<Child>,
     input: std::sync::mpsc::SyncSender<WorkerCommand>,
-    state: Mutex<MeshRuntimeView>,
+    session_generation: u64,
+    state: Mutex<WorkerState>,
     directory: PathBuf,
     owner: super::platform::OwnerProcess,
     stopped: Once,
@@ -273,9 +325,11 @@ pub fn dispatch(request: &MeshRequest) -> Result<MeshReply> {
             })
             .ok_or_else(|| Error::other("组网未连接"))?;
         worker.probe(ip)?;
-        let mut state = worker.state.lock().clone();
+        let mut state = worker.state.lock().view.clone();
         state.login_url = None;
         return Ok(MeshReply {
+            taildrop: None,
+            discovery: BTreeMap::new(),
             version: PROTOCOL_VERSION,
             networks: vec![state],
             helper_executable: helper_executable(),
@@ -283,6 +337,8 @@ pub fn dispatch(request: &MeshRequest) -> Result<MeshReply> {
     }
     if matches!(request.command, MeshCommand::Inspect) {
         return Ok(MeshReply {
+            taildrop: None,
+            discovery: BTreeMap::new(),
             version: PROTOCOL_VERSION,
             helper_executable: helper_executable(),
             networks: sessions
@@ -290,7 +346,7 @@ pub fn dispatch(request: &MeshRequest) -> Result<MeshReply> {
                 .flat_map(|s| s.workers.values())
                 .filter(|w| !w.user_stopped.load(std::sync::atomic::Ordering::Acquire))
                 .map(|w| {
-                    let mut s = w.state.lock().clone();
+                    let mut s = w.state.lock().view.clone();
                     s.login_url = None;
                     s
                 })
@@ -323,6 +379,8 @@ pub fn dispatch(request: &MeshRequest) -> Result<MeshReply> {
         drop(sessions);
         stop_workers(to_stop, WORKER_STOP_GRACE);
         return Ok(MeshReply {
+            taildrop: None,
+            discovery: BTreeMap::new(),
             version: PROTOCOL_VERSION,
             networks: Vec::new(),
             helper_executable: helper_executable(),
@@ -364,12 +422,27 @@ pub fn dispatch(request: &MeshRequest) -> Result<MeshReply> {
             profile,
             tailscale_binary,
             driver_archive,
+            session_generation,
             sync_port,
+            sync_username,
             sync_password,
             exit_bridge,
             taildrop_directory,
         } => {
             profile.validate()?;
+            let valid =
+                |v: &MeshSecret| v.0.len() == 32 && v.0.bytes().all(|c| c.is_ascii_hexdigit());
+            if *session_generation == 0
+                || (profile.provider == MeshProvider::Tailscale
+                    && (*sync_port < 1024
+                        || !valid(sync_username)
+                        || !valid(sync_password)
+                        || sync_username == sync_password))
+            {
+                return Err(Error::config(
+                    "组网发现服务未就绪，请重新启动应用并连接组网",
+                ));
+            }
             if profile.advertise_exit_node && profile.exit_routing == super::ExitRoutingMode::Rules
             {
                 exit_bridge
@@ -469,7 +542,9 @@ pub fn dispatch(request: &MeshRequest) -> Result<MeshReply> {
                 .ok_or_else(|| Error::other("组网 IPC 不可用"))?;
             let bootstrap = Bootstrap {
                 exit_bridge: exit_bridge.clone(),
+                session_generation: *session_generation,
                 sync_port: *sync_port,
+                sync_username: sync_username.clone(),
                 sync_password: sync_password.clone(),
                 profile: profile.clone(),
                 directory: directory.clone(),
@@ -488,14 +563,19 @@ pub fn dispatch(request: &MeshRequest) -> Result<MeshReply> {
                 return Err(Error::other("发送组网启动配置失败"));
             }
             let worker = Arc::new(Worker {
+                taildrop: Default::default(),
                 stopped: Once::new(),
                 user_stopped: Default::default(),
                 child: Mutex::new(child),
                 input: command_pipe(input),
-                state: Mutex::new(MeshRuntimeView {
-                    profile_id: profile.id.clone(),
-                    provider: profile.provider,
-                    phase: MeshPhase::Starting,
+                session_generation: *session_generation,
+                state: Mutex::new(WorkerState {
+                    view: MeshRuntimeView {
+                        profile_id: profile.id.clone(),
+                        provider: profile.provider,
+                        phase: MeshPhase::Starting,
+                        ..Default::default()
+                    },
                     ..Default::default()
                 }),
                 directory,
@@ -518,12 +598,36 @@ pub fn dispatch(request: &MeshRequest) -> Result<MeshReply> {
                     if line.len() > 1_048_576 {
                         break;
                     }
-                    if let Some(json) = line.strip_prefix("XROSE_MESH:") {
-                        if let Ok(mut state) = serde_json::from_str::<MeshRuntimeView>(json) {
-                            state.peers.truncate(1024);
-                            *reader.state.lock() = state;
-                        }
+                    if let Some(json) = line.strip_prefix("XROSE_TAILDROP:")
+                        && let Ok(response) = serde_json::from_str::<super::inbox::Response>(json)
+                        && let Some(waiter) = reader.taildrop.lock().remove(&response.id)
+                    {
+                        let _ = waiter.try_send(response.reply);
                     }
+                    if let Some(json) = line.strip_prefix("XROSE_MESH:") {
+                        let Ok(mut next) = serde_json::from_str::<WorkerState>(json) else {
+                            break;
+                        };
+                        let mut current = reader.state.lock();
+                        if next.profile_id != current.profile_id
+                            || next.provider != current.provider
+                        {
+                            break;
+                        }
+                        next.peers.truncate(1024);
+                        // Preserve an address/connection transition even between two GUI polls.
+                        if next.provider == MeshProvider::EasyTier {
+                            let changed = current.phase == MeshPhase::Connected
+                                && (next.phase != current.phase
+                                    || next.addresses != current.addresses);
+                            next.endpoint.revision = current.endpoint.revision + u64::from(changed);
+                        }
+                        *current = next;
+                    }
+                }
+                let mut current = reader.state.lock();
+                if !matches!(current.phase, MeshPhase::Disconnected | MeshPhase::Failed) {
+                    current.finish(Some("组网状态通道已关闭，请重新连接组网".into()));
                 }
             });
             let monitor = worker.clone();
@@ -598,6 +702,56 @@ pub fn dispatch(request: &MeshRequest) -> Result<MeshReply> {
                 .ok_or_else(|| Error::other("组网未连接"))?;
             w.probe(ip)?;
         }
+        MeshCommand::TaildropControl {
+            profile_id,
+            session_generation,
+            command,
+        } => {
+            super::inbox::require_controlled()?;
+            let worker = session
+                .workers
+                .get(&MeshProvider::Tailscale)
+                .filter(|w| {
+                    let state = w.state.lock();
+                    state.profile_id == *profile_id
+                        && state.phase == MeshPhase::Connected
+                        && *session_generation != 0
+                        && w.session_generation == *session_generation
+                        && !w.user_stopped.load(std::sync::atomic::Ordering::Acquire)
+                        && w.owner.alive()
+                })
+                .cloned()
+                .ok_or_else(|| Error::other("组网会话已失效，请重新连接"))?;
+            // Never hold the session map while waiting on a worker or a file stream.
+            drop(sessions);
+            let id = uuid::Uuid::new_v4();
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            {
+                let mut pending = worker.taildrop.lock();
+                if pending.len() >= 8 {
+                    return Err(Error::other("文件传输繁忙，请稍后重试"));
+                }
+                pending.insert(id, tx);
+            }
+            let result = worker
+                .send(WorkerCommand::TaildropControl {
+                    id,
+                    session_generation: *session_generation,
+                    command: command.clone(),
+                })
+                .and_then(|()| {
+                    rx.recv_timeout(Duration::from_secs(10))
+                        .map_err(|_| Error::other("文件交接超时，请核对收件状态"))
+                });
+            worker.taildrop.lock().remove(&id);
+            return Ok(MeshReply {
+                version: PROTOCOL_VERSION,
+                networks: Vec::new(),
+                helper_executable: None,
+                discovery: BTreeMap::new(),
+                taildrop: Some(result?),
+            });
+        }
         MeshCommand::SendTaildrop {
             profile_id,
             transfer_id,
@@ -665,18 +819,29 @@ pub fn dispatch(request: &MeshRequest) -> Result<MeshReply> {
             }
         }
     }
+    let mut discovery = BTreeMap::new();
     let reply = MeshReply {
+        taildrop: None,
         version: PROTOCOL_VERSION,
         helper_executable: helper_executable(),
         networks: session
             .workers
             .values()
             .map(|w| {
-                let mut state = w.state.lock().clone();
+                let current = w.state.lock();
+                let mut state = current.view.clone();
                 state.user_stopped = w.user_stopped.load(std::sync::atomic::Ordering::Acquire);
+                discovery.insert(
+                    state.profile_id.clone(),
+                    DiscoveryStatus {
+                        session_generation: w.session_generation,
+                        endpoint: current.endpoint.clone(),
+                    },
+                );
                 state
             })
             .collect(),
+        discovery,
     };
     // Release SESSIONS before waiting on worker teardown so concurrent helper
     // requests (such as Status/Ping/TUN stop) are never blocked behind StopAll.
@@ -736,8 +901,10 @@ mod tests {
         .unwrap();
         assert!(legacy.helper_executable.is_none());
         let reply = MeshReply {
+            taildrop: None,
             version: PROTOCOL_VERSION,
             networks: Vec::new(),
+            discovery: BTreeMap::new(),
             helper_executable: Some("/fixture/private-helper".into()),
         };
         assert!(!format!("{reply:?}").contains("/fixture/private-helper"));
@@ -805,11 +972,16 @@ mod tests {
         }
         let input = command_pipe(child.stdin.take().unwrap());
         Arc::new(Worker {
+            taildrop: Default::default(),
             child: Mutex::new(child),
             input,
-            state: Mutex::new(MeshRuntimeView {
-                provider,
-                phase: MeshPhase::Connected,
+            session_generation: 1,
+            state: Mutex::new(WorkerState {
+                view: MeshRuntimeView {
+                    provider,
+                    phase: MeshPhase::Connected,
+                    ..Default::default()
+                },
                 ..Default::default()
             }),
             directory: directory.to_path_buf(),

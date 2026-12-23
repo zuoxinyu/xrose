@@ -612,7 +612,7 @@ pub fn invalidate_status() {
 }
 
 /// Revision number bumped when helper behavior changes without a wire protocol bump.
-pub const HELPER_REVISION: u32 = 5;
+pub const HELPER_REVISION: u32 = 6;
 const HELPER_FINGERPRINT: &str = env!("XROSE_HELPER_FINGERPRINT");
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -657,6 +657,16 @@ fn parse_helper_signature(message: &str) -> Option<ParsedHelperSignature> {
 
 fn probe_helper(timeout: Duration) -> Option<bool> {
     ping_is_current(&call_with_timeout(&HelperRequest::Ping, timeout).ok()?)
+}
+
+/// Never rely on the cached UI status or the protocol number alone for worker startup.
+pub(crate) fn require_current_helper() -> Result<()> {
+    if probe_helper(Duration::from_secs(2)) != Some(true) {
+        return Err(Error::other(
+            "无法确认提权助手与当前应用匹配，请在设置中更新并重启提权助手",
+        ));
+    }
+    Ok(())
 }
 
 fn probe_helper_details(timeout: Duration) -> Option<(bool, Option<ParsedHelperSignature>)> {
@@ -2490,6 +2500,13 @@ mod tests {
             crate::system::tun_process::VERSION,
             crate::mesh::PROTOCOL_VERSION
         );
+        let prior_revision = format!(
+            "pong:{}:{}:{}:{}-{HELPER_FINGERPRINT}",
+            env!("CARGO_PKG_VERSION"),
+            crate::system::tun_process::VERSION,
+            crate::mesh::PROTOCOL_VERSION,
+            HELPER_REVISION - 1
+        );
         let flipped_char = if HELPER_FINGERPRINT.starts_with('0') {
             '1'
         } else {
@@ -2506,6 +2523,7 @@ mod tests {
             "pong",
             "pong:0.0.0:0",
             &legacy_three_part,
+            &prior_revision,
             &wrong_mesh,
             &without_fingerprint,
             &mismatched_fingerprint,

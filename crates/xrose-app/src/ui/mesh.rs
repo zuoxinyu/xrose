@@ -3,6 +3,7 @@ mod advanced;
 mod forwards;
 mod peer_actions;
 mod peer_detail;
+mod trust_devices;
 use super::{
     AppView,
     menus::{self, MenuTarget},
@@ -850,10 +851,12 @@ const PEER_COMPACT_BADGE_THRESHOLD: usize = 4;
 fn peer_title_tag_count(
     peer: &xrose_core::mesh::MeshPeer,
     provider: MeshProvider,
+    has_pair_badge: bool,
     has_subnets: bool,
     has_probe: bool,
 ) -> usize {
     usize::from(peer.xrose.is_some())
+        + usize::from(has_pair_badge)
         + usize::from(peer.offers_exit)
         + usize::from(has_subnets)
         + usize::from(provider == MeshProvider::Tailscale && peer.tailscale_ssh)
@@ -1771,7 +1774,12 @@ impl AppView {
         let taildrop_total =
             state.taildrop_waiting + state.taildrop_receiving + state.taildrop_unread;
         let taildrop_dir = state.taildrop_dir.clone();
-        if taildrop_total > 0 || taildrop_dir.is_some() {
+        let controlled = profile.provider == MeshProvider::Tailscale
+            && xrose_core::mesh::inbox::controlled_available();
+        if taildrop_total > 0
+            || taildrop_dir.is_some()
+            || (controlled && state.phase == MeshPhase::Connected)
+        {
             let summary = if taildrop_total > 0 {
                 if self.lang() == Language::Zh {
                     format!(
@@ -1790,11 +1798,37 @@ impl AppView {
             };
             let open_dir_profile = taildrop_dir.clone();
             let mark_profile_id = profile.id.clone();
+            let review_profile_id = profile.id.clone();
             let taildrop_actions = div()
                 .flex()
                 .items_center()
                 .gap_1()
+                .flex_wrap()
                 .flex_shrink_0()
+                .when(controlled && state.phase == MeshPhase::Connected, |d| {
+                    let busy = self
+                        .snapshot
+                        .busy
+                        .iter()
+                        .any(|key| key == "mesh-file-review");
+                    d.child(
+                        Button::new(SharedString::from(format!("taildrop-inbox-{}", profile.id)))
+                            .compact()
+                            .small()
+                            .ghost()
+                            .label(self.tr("暂存收件…", "Review inbox…"))
+                            .disabled(busy)
+                            .loading(busy)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if !super::mesh_trust::foreground(window) {
+                                    return;
+                                }
+                                this.service.review_mesh_inbox(&review_profile_id);
+                                this.sync(cx);
+                                this.open_mesh_queue(window, cx);
+                            })),
+                    )
+                })
                 .when_some(open_dir_profile, |d, dir| {
                     d.child(
                         Button::new(SharedString::from(format!("taildrop-open-{}", profile.id)))
@@ -1822,7 +1856,11 @@ impl AppView {
                 });
             secondary_tiles.push(mesh_metric_tile(
                 IconName::Download,
-                SharedString::from("Taildrop"),
+                if controlled {
+                    self.tr("Taildrop · 暂存收件", "Taildrop · Staged inbox")
+                } else {
+                    self.tr("Taildrop · 原生接收", "Taildrop · Native delivery")
+                },
                 div()
                     .flex()
                     .flex_wrap()
@@ -1917,6 +1955,7 @@ impl AppView {
                 cx,
             );
             let probe = self.mesh_probe_feedback.for_peer(profile_id, peer, now);
+            let pair_badge = self.mesh_pair_badge(profile_id, &peer.id);
             let mut subnets = peer.subnets.clone();
             if let Some(x) = &peer.xrose {
                 subnets.extend(x.subnets.clone());
@@ -1925,7 +1964,13 @@ impl AppView {
             subnets.dedup();
             let compact_badges = should_compact_peer_badges(
                 compact,
-                peer_title_tag_count(peer, provider, !subnets.is_empty(), probe.is_some()),
+                peer_title_tag_count(
+                    peer,
+                    provider,
+                    pair_badge.is_some(),
+                    !subnets.is_empty(),
+                    probe.is_some(),
+                ),
             );
 
             let menu = menus::builder(
@@ -1936,18 +1981,13 @@ impl AppView {
             let chevron_hover = p.neutral_hover();
             let hover_group: SharedString = SharedString::from(format!("hover-{dom_id}"));
             let can_ssh = active && peer.online && peer.ssh_host(provider, dns_suffix).is_some();
-            let can_taildrop = provider == MeshProvider::Tailscale && active && peer.online;
+            let can_taildrop = provider == MeshProvider::Tailscale
+                && active
+                && peer.online
+                && peer.can_receive_files;
             let can_remote_desktop =
                 active && peer.online && peer.remote_desktop_host(provider, dns_suffix).is_some();
-            let has_ssh_prefs = self
-                .snapshot
-                .mesh_peer_prefs
-                .contains_key(&xrose_core::mesh::peer_pref_key(profile_id, &peer.id));
-            let ssh_label = if has_ssh_prefs {
-                tr(lang, "快捷 SSH 连接", "Quick SSH connect")
-            } else {
-                tr(lang, "终端 SSH 连接…", "Open SSH in terminal…")
-            };
+            let ssh_label = tr(lang, "终端 SSH 连接…", "Open SSH in terminal…");
             let pid_ssh = profile_id.to_owned();
             let peer_ssh = peer.id.clone();
             let pid_send = profile_id.to_owned();
@@ -2008,9 +2048,16 @@ impl AppView {
                             tr(lang, "打开远程桌面", "Open remote desktop"),
                             cx,
                         )
-                        .on_click(cx.listener(move |this, _, _, _| {
-                            this.service.mesh_open_remote_desktop(&pid_rd, &peer_rd);
-                        })),
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.trigger_peer_desktop(
+                                    pid_rd.clone(),
+                                    peer_rd.clone(),
+                                    window,
+                                    cx,
+                                );
+                            },
+                        )),
                     )
                 });
 
@@ -2054,6 +2101,7 @@ impl AppView {
                         peer,
                         provider,
                         row_key: &row_key,
+                        trust_actions: self.mesh_trust_actions(profile_id, peer, cx),
                         subnets: &subnets,
                         active,
                         mesh_busy,
@@ -2132,6 +2180,10 @@ impl AppView {
                                                     p.primary,
                                                     p.panel,
                                                 ))
+                                            })
+                                            .when_some(pair_badge, |d, (label, tone)| {
+                                                let (fg, bg) = tone.colors(p);
+                                                d.child(pill(label, fg, bg))
                                             })
                                             .when(peer.offers_exit, |d| {
                                                 d.child(peer_capability_badge(
@@ -2622,6 +2674,7 @@ impl AppView {
                             )
                         }),
                 )
+                .children(self.mesh_trust_status(&p, cx))
                 .when(forward_busy, |d| {
                     d.child(
                         div()
@@ -2739,6 +2792,13 @@ impl AppView {
             } else {
                 None
             };
+            let pairing_seconds = self
+                .snapshot
+                .mesh_trust
+                .windows
+                .get(&id)
+                .copied()
+                .unwrap_or_default();
             let mut network = card(&p).child(
                 div()
                     .flex()
@@ -2790,7 +2850,31 @@ impl AppView {
                                             .build(window, cx)
                                         })
                                     }),
-                            ),
+                            )
+                            .when(pairing_seconds > 0, |d| {
+                                let pid = id.clone();
+                                d.child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "mesh-pairing-open-{}",
+                                            profile.id
+                                        )))
+                                        .flex_shrink_0()
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.open_mesh_permissions(pid.clone(), window, cx);
+                                        }))
+                                        .child(pill(
+                                            format!(
+                                                "{} · {}",
+                                                tr(lang, "允许配对", "Pairing open"),
+                                                super::mesh_trust::remaining(lang, pairing_seconds)
+                                            ),
+                                            p.warn_text,
+                                            p.warning.opacity(SEMANTIC_ALPHA),
+                                        )),
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -2800,6 +2884,17 @@ impl AppView {
                             .justify_end()
                             .gap_2()
                             .flex_shrink_0()
+                            .child(
+                                more_button(
+                                    SharedString::from(format!("mesh-menu-{id}")),
+                                    tr(lang, "组网操作", "Network actions"),
+                                    cx,
+                                )
+                                .dropdown_menu(menus::builder(
+                                    cx.entity().downgrade(),
+                                    MenuTarget::Mesh(id.clone()),
+                                )),
+                            )
                             .when_some(auth_action, |d, (label, url)| {
                                 d.child(
                                     Button::new(SharedString::from(format!("mesh-auth-{id}")))
@@ -2828,17 +2923,6 @@ impl AppView {
                                         ),
                                     )
                                 },
-                            )
-                            .child(
-                                more_button(
-                                    SharedString::from(format!("mesh-menu-{id}")),
-                                    tr(lang, "组网操作", "Network actions"),
-                                    cx,
-                                )
-                                .dropdown_menu(menus::builder(
-                                    cx.entity().downgrade(),
-                                    MenuTarget::Mesh(id.clone()),
-                                )),
                             )
                             .child(
                                 Button::new(SharedString::from(format!("mesh-connect-{id}")))
@@ -3186,6 +3270,7 @@ mod card_tab_tests {
             tailscale_ssh: true,
             xrose: Some(sync::Hello {
                 version: "0.6.1".into(),
+                trust_version: 1,
                 os: "linux".into(),
                 subnets: Vec::new(),
                 open_share: false,
@@ -3195,20 +3280,25 @@ mod card_tab_tests {
             ..Default::default()
         };
         // Xrose + exit + subnets + Tailscale SSH = 4 tags -> keep text badges on wide window.
-        let four_tags = peer_title_tag_count(&peer, MeshProvider::Tailscale, true, false);
+        let four_tags = peer_title_tag_count(&peer, MeshProvider::Tailscale, false, true, false);
         assert_eq!(four_tags, 4);
         assert!(!should_compact_peer_badges(false, four_tags));
         assert!(should_compact_peer_badges(true, four_tags));
 
+        // Adding a pairing badge reaches 5 tags (> 4) -> compact capability badges to icons.
+        let with_pair = peer_title_tag_count(&peer, MeshProvider::Tailscale, true, true, false);
+        assert_eq!(with_pair, 5);
+        assert!(should_compact_peer_badges(false, with_pair));
+
         // Adding TailRemote reaches 5 tags (> 4) -> compact capability badges to icons.
         peer.xrose.as_mut().unwrap().tailremote_port = Some(8443);
-        let five_tags = peer_title_tag_count(&peer, MeshProvider::Tailscale, true, false);
+        let five_tags = peer_title_tag_count(&peer, MeshProvider::Tailscale, false, true, false);
         assert_eq!(five_tags, 5);
         assert!(should_compact_peer_badges(false, five_tags));
 
         // Four base tags plus transient probe pill also reaches 5 tags.
         peer.xrose.as_mut().unwrap().tailremote_port = None;
-        let with_probe = peer_title_tag_count(&peer, MeshProvider::Tailscale, true, true);
+        let with_probe = peer_title_tag_count(&peer, MeshProvider::Tailscale, false, true, true);
         assert_eq!(with_probe, 5);
         assert!(should_compact_peer_badges(false, with_probe));
     }

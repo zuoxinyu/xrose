@@ -989,6 +989,21 @@ impl Render for PopupView {
                             .text_base()
                             .child("Xrose"),
                     )
+                    .when(d.pending_requests > 0, |header| {
+                        header.child(
+                            Button::new("tray-mesh-inbox")
+                                .compact()
+                                .custom(icon_button_style(&p, true, cx))
+                                .label(format!(
+                                    "{} ({})",
+                                    tr(lang, "待确认请求", "Pending requests"),
+                                    d.pending_requests
+                                ))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.action(TrayAction::ShowMeshRequests, window, cx)
+                                })),
+                        )
+                    })
                     .child({
                         let any_active = d.any_service_active();
                         let power_tip = tr(
@@ -1702,6 +1717,7 @@ mod tests {
             busy_proxy: false,
             busy_latency: false,
             busy_failed_rule: false,
+            pending_requests: 0,
             failed_count,
             failed_only_stalled: false,
             recent_failures: (0..recent_len)

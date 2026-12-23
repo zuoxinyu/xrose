@@ -213,7 +213,11 @@ pub async fn check_configuration(paths: &crate::paths::AppPaths) -> Result<()> {
         );
         crate::adapters::singbox::allow_mesh_discovery(
             &mut config,
-            (19093, &uuid::Uuid::new_v4().simple().to_string()),
+            (
+                19093,
+                &uuid::Uuid::new_v4().simple().to_string(),
+                &uuid::Uuid::new_v4().simple().to_string(),
+            ),
         );
         let path = directory.join(if publish {
             "publish.json"
@@ -326,7 +330,7 @@ pub async fn check_api(paths: &crate::paths::AppPaths) -> Result<()> {
         &directory,
         &archive_path(paths),
         false,
-        (0, ""),
+        (0, "", ""),
         None,
         None,
     )
@@ -400,8 +404,34 @@ struct EndpointStatus {
 }
 
 impl EndpointStatus {
-    fn apply_status(self, view: &mut MeshRuntimeView) {
+    fn apply_status(self, view: &mut MeshRuntimeView, endpoint: &mut super::ipc::EndpointIdentity) {
+        let was_online = view.phase == MeshPhase::Connected;
         self.update_auth(view);
+        let online = view.phase == MeshPhase::Connected;
+        let id = self.self_peer.as_ref().map(|peer| &peer.id).filter(|id| {
+            online && !id.trim().is_empty() && id.len() <= 256 && !id.chars().any(char::is_control)
+        });
+        let next_id = id.cloned().map(super::MeshSecret);
+        let suffix = self.suffix.trim_end_matches('.');
+        let old_suffix = view.dns_suffix.as_deref().unwrap_or_default();
+        if was_online && (!online || next_id != endpoint.self_id || suffix != old_suffix) {
+            endpoint.revision += 1;
+            // A running sing-box cannot rotate its fixed SOCKS login in place.
+            endpoint.retired |= !online;
+        }
+        // A transient gap suspends trust, but cannot erase the last stable identity.
+        if let Some(id) = &next_id {
+            endpoint.retired |= endpoint.last_id.as_ref().is_some_and(|old| old != id);
+            endpoint.last_id = Some(id.clone());
+        }
+        if online && !suffix.is_empty() {
+            endpoint.retired |= endpoint
+                .last_suffix
+                .as_deref()
+                .is_some_and(|old| old != suffix);
+            endpoint.last_suffix = Some(suffix.to_owned());
+        }
+        endpoint.self_id = next_id;
         let cached: std::collections::HashMap<
             String,
             (
@@ -428,7 +458,12 @@ impl EndpointStatus {
                 )
             })
             .collect();
-        let local_id = self.self_peer.as_ref().map(|peer| peer.id.as_str());
+        let local_id = self
+            .self_peer
+            .as_ref()
+            .map(|peer| peer.id.as_str())
+            .filter(|id| !id.is_empty())
+            .or_else(|| endpoint.last_id.as_ref().map(|id| id.0.as_str()));
         view.peers = self
             .groups
             .into_iter()
@@ -931,20 +966,27 @@ impl Client {
         )
         .await
         .map(|r| r.into_inner())
-        .map_err(|status| Error::other(format!("发送 Taildrop 文件失败：{}", status.message())))
+        .map_err(|_| Error::other("Taildrop 发送失败，请检查对端状态和接收权限"))
     }
 }
+#[path = "inbox/worker.rs"]
+mod controlled;
+
 pub struct Backend {
     pub(super) forwards: super::forwards::Forwards,
     services: super::service_gateway::Gateway,
     child: Child,
+    // Dropped after the child exits. The persistent login directory is not removed.
+    _runtime_config: tempfile::TempPath,
     client: Client,
     state: Arc<Mutex<MeshRuntimeView>>,
+    endpoint: Arc<Mutex<super::ipc::EndpointIdentity>>,
     notify: Arc<tokio::sync::Notify>,
     active_sends:
         Arc<Mutex<std::collections::HashMap<String, tokio_util::sync::CancellationToken>>>,
     task: tokio::task::JoinHandle<()>,
     inbox_task: tokio::task::JoinHandle<()>,
+    controlled: Option<controlled::Worker>,
     ping_task: tokio::task::JoinHandle<()>,
     profile: MeshProfile,
 }
@@ -1065,12 +1107,27 @@ fn read_startup_failure(input: impl Read) -> Option<StartupFailure> {
     }
 }
 
+fn private_runtime_config(
+    directory: &Path,
+    config: &serde_json::Value,
+) -> Result<tempfile::TempPath> {
+    use std::io::Write;
+    let mut file = tempfile::Builder::new()
+        .prefix("mesh-runtime-")
+        .suffix(".json")
+        .tempfile_in(directory)
+        .map_err(|_| Error::other("无法创建私有组网配置，请检查组网目录权限"))?;
+    file.write_all(&serde_json::to_vec(config)?)
+        .map_err(|_| Error::other("无法写入私有组网配置，请检查可用空间"))?;
+    Ok(file.into_temp_path())
+}
+
 impl Backend {
     pub async fn start(
         p: MeshProfile,
         directory: &Path,
         archive: &Path,
-        discovery_relay: (u16, &str),
+        discovery_relay: (u16, &str, &str),
         exit_bridge: Option<&super::ExitBridge>,
         taildrop_directory: Option<&Path>,
     ) -> Result<Self> {
@@ -1095,7 +1152,7 @@ impl Backend {
         directory: &Path,
         archive: &Path,
         with_interface: bool,
-        discovery_relay: (u16, &str),
+        discovery_relay: (u16, &str, &str),
         exit_bridge: Option<&super::ExitBridge>,
         taildrop_directory: Option<&Path>,
     ) -> Result<Self> {
@@ -1108,7 +1165,24 @@ impl Backend {
         }
         let configured_taildrop_dir = (!p.tailscale.taildrop_directory.trim().is_empty())
             .then(|| p.tailscale.taildrop_directory.trim().to_owned());
-        if with_interface && let Some(dir) = &configured_taildrop_dir {
+        // Keep the user-selected delivery directory out of privileged file operations
+        // in protected mode, including profiles with a custom Taildrop directory.
+        let store = if with_interface && super::inbox::controlled_available() {
+            let store = super::inbox::Store::open(directory, crate::util::now_unix())
+                .map_err(|_| Error::other("无法建立受限收件区，已停止受保护的组网连接"))?;
+            p.tailscale.taildrop_directory = store
+                .incoming()
+                .to_str()
+                .ok_or_else(|| Error::other("受限收件目录不可用，已停止组网连接"))?
+                .to_owned();
+            Some(store)
+        } else {
+            None
+        };
+        if with_interface
+            && store.is_none()
+            && let Some(dir) = &configured_taildrop_dir
+        {
             let _ = std::fs::create_dir_all(dir);
         }
         let executable = unpack(archive, directory)?;
@@ -1155,8 +1229,8 @@ impl Backend {
             config["inbounds"] = serde_json::json!([]);
             config["route"]["rules"] = serde_json::json!([]);
         }
-        let path = directory.join("config.json");
-        crate::util::atomic_write_json(&path, &config)?;
+        // Keep worker-only relay credentials in a private file for this child only.
+        let path = private_runtime_config(directory, &config)?;
         let report =
             crate::adapters::validate(crate::model::CoreKind::SingBox, &executable, &path).await?;
         if !report.ok {
@@ -1166,7 +1240,7 @@ impl Backend {
         }
         let mut cmd = Command::new(&executable);
         cmd.args(["run", "-c"])
-            .arg(&path)
+            .arg(path.as_os_str())
             .current_dir(directory)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -1252,24 +1326,37 @@ impl Backend {
             Mutex<std::collections::HashMap<String, tokio_util::sync::CancellationToken>>,
         > = Default::default();
         let observed = state.clone();
+        let endpoint = Arc::new(Mutex::new(super::ipc::EndpointIdentity::default()));
+        let identity = endpoint.clone();
         let watcher = client.clone();
         let status_notify = notify.clone();
         let task = tokio::spawn(async move {
             loop {
                 if let Ok(mut stream) = watcher.status().await {
                     while let Ok(Some(update)) = stream.message().await {
-                        if let Some(e) = update.endpoints.into_iter().find(|e| e.tag == "mesh-ts") {
-                            let mut s = observed.lock();
-                            e.apply_status(&mut s);
+                        let mut endpoints =
+                            update.endpoints.into_iter().filter(|e| e.tag == "mesh-ts");
+                        let mut s = observed.lock();
+                        let mut endpoint = identity.lock();
+                        if let (Some(e), None) = (endpoints.next(), endpoints.next()) {
+                            e.apply_status(&mut s, &mut endpoint);
                             s.updated_at = crate::util::now_unix();
                             s.error = None;
-                            status_notify.notify_one();
+                        } else {
+                            endpoint.self_id = None;
+                            endpoint.revision += 1;
+                            s.error = Some("暂时无法确认 Tailscale 连接状态，请稍后重试".into());
                         }
+                        status_notify.notify_one();
                     }
                 }
                 {
                     let mut state = observed.lock();
                     state.login_url = None;
+                    let mut endpoint = identity.lock();
+                    endpoint.self_id = None;
+                    endpoint.revision += 1;
+                    status_notify.notify_one();
                     // Keep known addresses for the active TUN bypass plan.
                     for peer in &mut state.peers {
                         peer.offers_exit = false;
@@ -1283,10 +1370,19 @@ impl Backend {
         let inbox_state = state.clone();
         let inbox_client = client.clone();
         let inbox_notify = notify.clone();
+        let controlled =
+            store.map(|store| controlled::Worker::start(store, client.clone(), state.clone()));
+        let staging = controlled.as_ref().map(controlled::Worker::store);
         let inbox_task = tokio::spawn(async move {
             loop {
                 if let Ok(mut stream) = inbox_client.subscribe_taildrop_inbox().await {
                     while let Ok(Some(inbox)) = stream.message().await {
+                        if let Some(storage) = &staging {
+                            controlled::Worker::observe(storage.clone(), &inbox_client, inbox)
+                                .await;
+                            inbox_notify.notify_one();
+                            continue;
+                        }
                         let mut view = inbox_state.lock();
                         view.taildrop_files = inbox
                             .files
@@ -1366,12 +1462,15 @@ impl Backend {
             forwards,
             services,
             child,
+            _runtime_config: path,
             client,
             state,
+            endpoint,
             notify,
             active_sends,
             task,
             inbox_task,
+            controlled,
             ping_task,
             profile: p,
         })
@@ -1392,6 +1491,9 @@ impl Backend {
         Ok(())
     }
     pub fn snapshot(&mut self) -> Result<MeshRuntimeView> {
+        Ok(self.worker_snapshot()?.view)
+    }
+    pub(super) fn worker_snapshot(&mut self) -> Result<super::ipc::WorkerState> {
         if self
             .child
             .try_wait()
@@ -1400,7 +1502,13 @@ impl Backend {
         {
             return Err(Error::other("Tailscale 组网进程已退出"));
         }
-        let mut s = self.state.lock().clone();
+        let (mut s, endpoint) = {
+            let view = self.state.lock();
+            (view.clone(), self.endpoint.lock().clone())
+        };
+        if endpoint.retired {
+            s.warning = Some("组网身份或连接已变更，请重新连接组网以恢复设备发现".into());
+        }
         s.routes = s
             .addresses
             .iter()
@@ -1418,7 +1526,14 @@ impl Backend {
         s.routes.extend(self.profile.remote_subnets.clone());
         s.routes.sort();
         s.routes.dedup();
-        Ok(s)
+        if let Some(count) = self
+            .controlled
+            .as_ref()
+            .and_then(controlled::Worker::pending)
+        {
+            s.taildrop_waiting = count;
+        }
+        Ok(super::ipc::WorkerState { view: s, endpoint })
     }
     pub async fn logout(&self) -> Result<()> {
         self.client.logout().await
@@ -1440,6 +1555,13 @@ impl Backend {
             apply_ping_response(peer, &p);
         }
         Ok(Some(p.latency))
+    }
+    pub(super) fn taildrop_control(&self, id: uuid::Uuid, command: super::inbox::Command) {
+        if let Some(worker) = &self.controlled {
+            worker.command(id, command);
+        } else {
+            super::inbox::Response::publish(id, Err(Error::other("当前仅支持原生 Taildrop")));
+        }
     }
     pub async fn send_taildrop(
         &self,
@@ -1490,7 +1612,7 @@ impl Backend {
                     return Err(record_early_failure(
                         String::new(),
                         Vec::new(),
-                        Error::config(format!("无法读取待发送文件：{}", path.display())),
+                        Error::config("无法读取待发送文件，请检查文件权限"),
                     ));
                 }
             };
@@ -1498,7 +1620,7 @@ impl Backend {
                 return Err(record_early_failure(
                     String::new(),
                     Vec::new(),
-                    Error::config(format!("Taildrop 仅支持发送普通文件：{}", path.display())),
+                    Error::config("Taildrop 仅支持发送普通文件"),
                 ));
             }
             let Some(name) = path
@@ -1527,15 +1649,22 @@ impl Backend {
         }
         let file_names: Vec<String> = items.iter().map(|(_, n, _)| n.clone()).collect();
         let peer_name = {
-            let view = self.state.lock();
-            if view.phase != MeshPhase::Connected {
+            // Early failures also lock the view to publish the failed task.
+            let (phase, peer) = {
+                let view = self.state.lock();
+                (
+                    view.phase,
+                    view.peers.iter().find(|p| p.id == peer_id).cloned(),
+                )
+            };
+            if phase != MeshPhase::Connected {
                 return Err(record_early_failure(
                     String::new(),
                     file_names,
                     Error::other("请先连接 Tailscale 网络后再发送文件"),
                 ));
             }
-            let Some(peer) = view.peers.iter().find(|p| p.id == peer_id) else {
+            let Some(peer) = peer else {
                 return Err(record_early_failure(
                     String::new(),
                     file_names,
@@ -1727,7 +1856,7 @@ impl Backend {
 
                     let mut file = tokio::fs::File::open(path)
                         .await
-                        .map_err(|err| Error::other(format!("无法打开待发送文件 {name}：{err}")))?;
+                        .map_err(|_| Error::other("无法打开待发送文件，请检查文件权限"))?;
                     loop {
                         while pushed_bytes.saturating_sub(acked.load(Ordering::Acquire))
                             >= MAX_IN_FLIGHT
@@ -1751,7 +1880,7 @@ impl Backend {
                             _ = cancel.cancelled() => return Err(Error::other("已取消发送")),
                             _ = writer_stop.cancelled() => return Ok(()),
                             res = file.read(&mut buf) => res
-                                .map_err(|err| Error::other(format!("读取文件 {name} 失败：{err}")))?,
+                                .map_err(|_| Error::other("读取文件失败，请检查文件是否可用"))?,
                         };
                         if n == 0 {
                             break;
@@ -1829,11 +1958,8 @@ impl Backend {
                         None => {}
                     },
                     Ok(None) => break Ok(()),
-                    Err(status) => {
-                        break Err(Error::other(format!(
-                            "Taildrop 发送失败：{}",
-                            status.message()
-                        )));
+                    Err(_) => {
+                        break Err(Error::other("Taildrop 发送失败，请检查对端状态和接收权限"));
                     }
                 }
             },
@@ -1880,6 +2006,7 @@ impl Backend {
         }
         self.task.abort();
         self.inbox_task.abort();
+        self.controlled.take();
         self.ping_task.abort();
         if self.child.try_wait().ok().flatten().is_none() {
             let _ = self.child.kill();
@@ -1922,7 +2049,7 @@ mod tests {
                 }],
                 ..Default::default()
             }
-            .apply_status(&mut view);
+            .apply_status(&mut view, &mut Default::default());
             assert_eq!(view.local_hostname, expected);
             assert_eq!(view.peers.len(), 1);
             assert_eq!(view.peers[0].id, remote.id);
@@ -1933,8 +2060,65 @@ mod tests {
             }],
             ..Default::default()
         }
-        .apply_status(&mut view);
+        .apply_status(&mut view, &mut Default::default());
         assert!(view.local_hostname.is_empty());
+    }
+
+    #[test]
+    fn runtime_config_is_private_and_removed_independently_of_persistent_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let persistent = dir.path().join("state.fixture");
+        std::fs::write(&persistent, b"persistent").unwrap();
+        let temp = private_runtime_config(dir.path(), &serde_json::json!({})).unwrap();
+        let path = temp.to_path_buf();
+        assert!(path.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o077,
+                0
+            );
+        }
+        drop(temp);
+        assert!(!path.exists());
+        assert!(persistent.is_file());
+    }
+
+    #[test]
+    fn private_identity_survives_a_gap_without_exposing_an_id_or_reusing_a_changed_relay() {
+        use crate::mesh::ipc::WorkerState;
+        let mut state = WorkerState::default();
+        let update = |state: &mut WorkerState, id: Option<&str>| {
+            EndpointStatus {
+                state: "Running".into(),
+                suffix: "overlay.example.".into(),
+                self_peer: id.map(|id| Peer {
+                    id: id.into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }
+            .apply_status(&mut state.view, &mut state.endpoint);
+        };
+        update(&mut state, Some("fixture-private-self"));
+        let wire = serde_json::to_string(&state).unwrap();
+        let decoded: WorkerState = serde_json::from_str(&wire).unwrap();
+        assert_eq!(decoded.endpoint.self_id.unwrap().0, "fixture-private-self");
+        assert!(
+            !serde_json::to_string(&decoded.view)
+                .unwrap()
+                .contains("fixture-private-self")
+        );
+        update(&mut state, None);
+        assert!(state.endpoint.self_id.is_none());
+        assert!(!state.endpoint.retired);
+        assert!(state.endpoint.revision > 0);
+        update(&mut state, Some("fixture-private-self"));
+        assert!(!state.endpoint.retired);
+        update(&mut state, None);
+        update(&mut state, Some("fixture-replacement"));
+        assert!(state.endpoint.retired);
     }
 
     #[test]
@@ -2060,7 +2244,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        status.apply_status(&mut view);
+        status.apply_status(&mut view, &mut Default::default());
         assert!(view.can_share_files);
         assert_eq!(
             (
@@ -2084,7 +2268,7 @@ mod tests {
             }],
             ..Default::default()
         }
-        .apply_status(&mut view);
+        .apply_status(&mut view, &mut Default::default());
         assert!(view.peers[0].latency_ms.is_none());
         assert!(view.peers[0].endpoint.is_none());
 
@@ -2514,7 +2698,8 @@ mod tests {
         .expect("Taildrop send must unblock writer on server error")
         .unwrap_err();
         assert!(
-            err.to_string().contains("peer unreachable"),
+            err.to_string().contains("Taildrop 发送失败")
+                && !err.to_string().contains("peer unreachable"),
             "unexpected error: {err}"
         );
 

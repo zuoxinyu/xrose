@@ -469,13 +469,25 @@ fn invalid() -> std::io::Error {
 }
 
 pub(super) async fn authenticate(socket: &mut TcpStream, password: &str) -> std::io::Result<()> {
+    authenticate_with(socket, |username, supplied| {
+        (username == b"xrose" && !password.is_empty() && supplied == password.as_bytes())
+            .then_some(())
+    })
+    .await
+}
+
+/// The discovery relay alone supplies a per-worker login verifier.
+pub(super) async fn authenticate_with<T>(
+    socket: &mut TcpStream,
+    verify: impl FnOnce(&[u8], &[u8]) -> Option<T>,
+) -> std::io::Result<T> {
     if socket.read_u8().await? != 5 {
         return Err(invalid());
     }
     let count = socket.read_u8().await?;
     let mut methods = vec![0; usize::from(count)];
     socket.read_exact(&mut methods).await?;
-    if !methods.contains(&2) || password.is_empty() {
+    if !methods.contains(&2) {
         socket.write_all(&[5, 255]).await?;
         return Err(invalid());
     }
@@ -489,11 +501,12 @@ pub(super) async fn authenticate(socket: &mut TcpStream, password: &str) -> std:
     let count = socket.read_u8().await?;
     let mut supplied = vec![0; usize::from(count)];
     socket.read_exact(&mut supplied).await?;
-    if username != b"xrose" || supplied != password.as_bytes() {
+    let Some(result) = verify(&username, &supplied) else {
         socket.write_all(&[1, 1]).await?;
         return Err(invalid());
-    }
-    socket.write_all(&[1, 0]).await
+    };
+    socket.write_all(&[1, 0]).await?;
+    Ok(result)
 }
 
 fn is_routable_target(addr: &SocketAddr, has_v4: bool, has_v6: bool) -> bool {

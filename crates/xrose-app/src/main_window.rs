@@ -9,6 +9,7 @@ use xrose_core::{AppService, settings::ThemeMode};
 pub enum ShowTarget {
     Current,
     FailedConnections,
+    MeshRequests,
     #[cfg(target_os = "macos")]
     About,
     #[cfg(target_os = "macos")]
@@ -197,12 +198,14 @@ impl MainWindow {
                 tray::show_main_window();
                 let _ = handle.update(cx, |_, window, cx| {
                     if target != ShowTarget::Current {
-                        if window.has_active_dialog(cx) {
+                        // Opening the inbox must not discard an unsaved editor or a live preview.
+                        if target != ShowTarget::MeshRequests && window.has_active_dialog(cx) {
                             window.close_all_dialogs(cx);
                         }
                         let _ = view.update(cx, |view, cx| {
                             match target {
                                 ShowTarget::Current => {}
+                                ShowTarget::MeshRequests => view.open_mesh_requests(window, cx),
                                 ShowTarget::FailedConnections => {
                                     view.open_failed_connections(window, cx)
                                 }
@@ -211,7 +214,9 @@ impl MainWindow {
                                 #[cfg(target_os = "macos")]
                                 ShowTarget::Updates => view.open_updates_settings(cx),
                             }
-                            view.focus_handle.focus(window, cx);
+                            if target != ShowTarget::MeshRequests {
+                                view.focus_handle.focus(window, cx);
+                            }
                         });
                     }
                     window.activate_window();

@@ -11,7 +11,7 @@ pub fn effective_port(port: u16) -> u16 {
 }
 
 pub fn validate_ssh_host(raw: &str) -> Result<String> {
-    let trimmed = raw.trim().trim_end_matches('.');
+    let trimmed = raw.strip_suffix('.').unwrap_or(raw);
     if trimmed.is_empty()
         || trimmed.len() > 253
         || trimmed.starts_with('-')
@@ -20,7 +20,12 @@ pub fn validate_ssh_host(raw: &str) -> Result<String> {
         return Err(Error::config("SSH 目标主机名或 IP 地址无效"));
     }
     if let Ok(ip) = trimmed.parse::<IpAddr>() {
-        if ip.is_unspecified() || ip.is_multicast() {
+        if ip.is_unspecified()
+            || ip.is_multicast()
+            || ip.is_loopback()
+            || ip == std::net::Ipv4Addr::BROADCAST
+            || matches!(ip, IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some() || v6.is_unicast_link_local())
+        {
             return Err(Error::config("SSH 目标 IP 地址无效"));
         }
         return Ok(ip.to_string());
@@ -40,13 +45,21 @@ pub fn validate_ssh_host(raw: &str) -> Result<String> {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-')
     });
-    if !valid_labels {
+    // Reject addresses that the URL parser and the SSH client might interpret differently.
+    if !valid_labels
+        || trimmed.eq_ignore_ascii_case("localhost")
+        || trimmed.to_ascii_lowercase().ends_with(".localhost")
+        || !matches!(url::Host::parse(trimmed), Ok(url::Host::Domain(_)))
+    {
         return Err(Error::config("SSH 目标主机名格式无效"));
     }
     Ok(trimmed.to_owned())
 }
 
 pub fn validate_ssh_user(raw: &str) -> Result<Option<String>> {
+    if raw.chars().any(char::is_control) {
+        return Err(Error::config("SSH 用户名不能包含控制字符"));
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(None);
@@ -75,14 +88,8 @@ pub fn build_ssh_args(host: &str, user: Option<&str>, port: u16) -> Result<Vec<S
         None => host,
     };
     let port = effective_port(port);
-    let mut args = Vec::new();
-    if port != 22 {
-        args.push("-p".into());
-        args.push(port.to_string());
-    }
-    args.push("--".into());
-    args.push(dest);
-    Ok(args)
+    // Do not let a matching SSH config silently substitute a different port.
+    Ok(vec!["-p".into(), port.to_string(), "--".into(), dest])
 }
 
 pub(crate) fn launch_ssh_terminal(
@@ -92,8 +99,7 @@ pub(crate) fn launch_ssh_terminal(
     runtime_dir: &Path,
 ) -> Result<()> {
     let args = build_ssh_args(host, user, port)?;
-    let dest = args.last().cloned().unwrap_or_default();
-    launch_platform(&args, &dest, runtime_dir)
+    launch_platform(&args, runtime_dir)
 }
 
 #[cfg(target_os = "windows")]
@@ -109,7 +115,7 @@ fn find_in_path(name: &str) -> Option<std::path::PathBuf> {
 }
 
 #[cfg(target_os = "windows")]
-fn launch_platform(args: &[String], dest: &str, _runtime_dir: &Path) -> Result<()> {
+fn launch_platform(args: &[String], _runtime_dir: &Path) -> Result<()> {
     let ssh_exe = {
         let system_root = std::env::var_os("SystemRoot")
             .map(std::path::PathBuf::from)
@@ -136,7 +142,7 @@ fn launch_platform(args: &[String], dest: &str, _runtime_dir: &Path) -> Result<(
         let mut cmd = Command::new(&wt);
         cmd.arg("new-tab")
             .arg("--title")
-            .arg(format!("SSH {dest}"))
+            .arg("SSH")
             .arg("--")
             .arg(&ssh_exe)
             .args(args)
@@ -154,22 +160,23 @@ fn launch_platform(args: &[String], dest: &str, _runtime_dir: &Path) -> Result<(
     cmd.args(args).creation_flags(CREATE_NEW_CONSOLE);
     cmd.spawn()
         .map(|_| ())
-        .map_err(|e| Error::other(format!("无法启动 SSH 终端：{e}")))
+        .map_err(|_| Error::other("无法启动终端，请检查系统 SSH 客户端"))
 }
 
 #[cfg(target_os = "macos")]
-fn launch_platform(args: &[String], _dest: &str, runtime_dir: &Path) -> Result<()> {
+fn launch_platform(args: &[String], runtime_dir: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    std::fs::create_dir_all(runtime_dir).map_err(|e| crate::error::io_context(runtime_dir, e))?;
+    let prepare_error = || Error::other("无法准备 SSH 终端，请检查运行目录权限");
+    std::fs::create_dir_all(runtime_dir).map_err(|_| prepare_error())?;
     let script = runtime_dir.join(format!("ssh-{}.command", uuid::Uuid::new_v4().simple()));
     let quoted_args: Vec<String> = args.iter().map(|a| format!("'{a}'")).collect();
     let content = format!(
         "#!/bin/sh\nrm -f -- \"$0\"\nexec /usr/bin/ssh {}\n",
         quoted_args.join(" ")
     );
-    crate::util::atomic_write_private(&script, content.as_bytes())?;
+    crate::util::atomic_write_private(&script, content.as_bytes()).map_err(|_| prepare_error())?;
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))
-        .map_err(|e| crate::error::io_context(&script, e))?;
+        .map_err(|_| prepare_error())?;
     Command::new("/usr/bin/open")
         .arg(&script)
         .stdin(Stdio::null())
@@ -177,7 +184,10 @@ fn launch_platform(args: &[String], _dest: &str, runtime_dir: &Path) -> Result<(
         .stderr(Stdio::null())
         .spawn()
         .map(|_| ())
-        .map_err(|e| Error::other(format!("无法启动默认终端：{e}")))
+        .map_err(|_| {
+            let _ = std::fs::remove_file(&script);
+            Error::other("无法启动默认终端，请检查系统终端设置")
+        })
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -193,7 +203,7 @@ fn find_in_path_unix(name: &str) -> Option<std::path::PathBuf> {
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-fn launch_platform(args: &[String], _dest: &str, _runtime_dir: &Path) -> Result<()> {
+fn launch_platform(args: &[String], _runtime_dir: &Path) -> Result<()> {
     let mut candidates: Vec<(std::path::PathBuf, &'static str)> = Vec::new();
     if let Ok(term) = std::env::var("TERMINAL") {
         let trimmed = term.trim();
@@ -250,7 +260,7 @@ mod tests {
     fn validates_hosts_and_users_and_builds_safe_args() {
         assert_eq!(
             build_ssh_args("100.64.0.12", None, 22).unwrap(),
-            vec!["--", "100.64.0.12"]
+            vec!["-p", "22", "--", "100.64.0.12"]
         );
         assert_eq!(
             build_ssh_args("dev-box.example.ts.net.", Some("alice"), 2222).unwrap(),
@@ -258,7 +268,7 @@ mod tests {
         );
         assert_eq!(
             build_ssh_args("fd7a:115c:a1e0::1", Some("ops_1"), 0).unwrap(),
-            vec!["--", "ops_1@fd7a:115c:a1e0::1"]
+            vec!["-p", "22", "--", "ops_1@fd7a:115c:a1e0::1"]
         );
 
         for bad_host in [
@@ -269,10 +279,24 @@ mod tests {
             "0.0.0.0",
             "224.0.0.1",
             "bad..host",
+            "localhost.",
+            "127.1",
+            "0x7f000001",
+            "::ffff:127.0.0.1",
+            "demo.example\n",
+            "demo.example..",
+            "example;command",
         ] {
             assert!(validate_ssh_host(bad_host).is_err(), "{bad_host}");
         }
-        for bad_user in ["-oPermitLocalCommand=yes", "a b", "alice;id", "user`id`"] {
+        for bad_user in [
+            "-oPermitLocalCommand=yes",
+            "a b",
+            "alice;id",
+            "user`id`",
+            "demo\n",
+            "demo@host",
+        ] {
             assert!(validate_ssh_user(bad_user).is_err(), "{bad_user}");
         }
     }

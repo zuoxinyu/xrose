@@ -3,6 +3,7 @@
 pub mod crypto;
 mod health;
 mod mesh_sync;
+mod mesh_trust;
 mod traffic_statistics;
 
 use std::collections::BTreeMap;

@@ -1,6 +1,7 @@
 //! Versioned discovery and explicitly shared configuration over mesh TCP.
 pub mod data;
 
+use super::controller::DiscoverySession;
 use crate::{Error, Result};
 use chacha20poly1305::{
     ChaCha20Poly1305, Key, Nonce,
@@ -24,6 +25,8 @@ const TTL: Duration = Duration::from_secs(600);
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Hello {
     pub version: String,
+    #[serde(default)]
+    pub trust_version: u8,
     pub os: String,
     pub subnets: Vec<String>,
     #[serde(default)]
@@ -38,6 +41,7 @@ impl Hello {
     pub fn local(subnets: Vec<String>) -> Self {
         Self {
             version: crate::service::APP_VERSION.into(),
+            trust_version: 1,
             os: std::env::consts::OS.into(),
             subnets,
             open_share: false,
@@ -76,6 +80,7 @@ pub enum ShareMode {
 
 pub(crate) struct Offer {
     pub profile: String,
+    pub generation: u64,
     pub expires: Instant,
     pub mode: ShareMode,
     key: Key,
@@ -103,6 +108,7 @@ impl Offer {
         );
         Ok(Self {
             profile,
+            generation: 0,
             expires: Instant::now() + TTL,
             mode,
             key,
@@ -132,6 +138,10 @@ async fn request(s: &mut TcpStream, kind: u8) -> Result<()> {
     s.write_u8(kind).await?;
     Ok(())
 }
+pub(crate) async fn request_trust(s: &mut TcpStream, pairing: bool) -> Result<()> {
+    request(s, if pairing { 3 } else { 4 }).await
+}
+
 pub(crate) async fn discover(mut s: TcpStream) -> Result<Hello> {
     request(&mut s, 0).await?;
     let mut magic = [0; 6];
@@ -144,34 +154,73 @@ pub(crate) async fn discover(mut s: TcpStream) -> Result<Hello> {
     Ok(hello)
 }
 // The userspace Tailscale endpoint is the only caller allowed on the app's loopback relay.
-pub(crate) async fn accept_relay(s: &mut TcpStream, password: &str) -> Result<()> {
-    let (command, target) = super::service_gateway::read_request(s, password).await?;
-    if command != 1 || !target.ip().is_loopback() || target.port() != PORT {
+pub(crate) async fn accept_relay(
+    s: &mut TcpStream,
+    verify: impl FnOnce(&[u8], &[u8]) -> Option<DiscoverySession>,
+) -> Result<DiscoverySession> {
+    let binding = super::easytier_gateway::authenticate_with(s, verify).await?;
+    let (command, target) = tokio::select! {
+        biased;
+        _ = binding.stopped.cancelled() => return Err(Error::other("组网连接已变更")),
+        result = super::service_gateway::read_destination(s) => result?,
+    };
+    let local = target.ip() == std::net::Ipv4Addr::LOCALHOST
+        || target.ip() == std::net::Ipv6Addr::LOCALHOST;
+    if command != 1 || !local || target.port() != PORT {
         s.write_all(&[5, 2, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
         return Err(Error::config("组网同步转发请求无效"));
     }
     s.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]).await?;
-    Ok(())
+    Ok(binding)
 }
 
-pub(crate) async fn serve(
-    mut s: TcpStream,
-    mut hello: Hello,
-    offer: impl Fn() -> Option<Arc<Offer>>,
-) -> Result<()> {
+pub(crate) enum Command {
+    Discover,
+    Fetch,
+    Open,
+    Trust { pairing: bool },
+}
+
+pub(crate) async fn read_command(s: &mut TcpStream) -> Result<Command> {
     let mut magic = [0; 6];
     s.read_exact(&mut magic).await?;
     if &magic != MAGIC {
-        return Ok(());
+        return Err(Error::config("组网请求版本不兼容"));
     }
-    let active_offer = || offer().filter(|o| o.expires > Instant::now());
     match s.read_u8().await? {
-        0 => {
+        0 => Ok(Command::Discover),
+        1 => Ok(Command::Fetch),
+        2 => Ok(Command::Open),
+        3 => Ok(Command::Trust { pairing: true }),
+        4 => Ok(Command::Trust { pairing: false }),
+        _ => Err(Error::config("组网请求类型不支持")),
+    }
+}
+
+#[cfg(test)]
+pub(crate) async fn serve(
+    mut s: TcpStream,
+    hello: Hello,
+    offer: impl Fn() -> Option<Arc<Offer>>,
+) -> Result<()> {
+    let command = read_command(&mut s).await?;
+    serve_legacy(s, command, hello, offer).await
+}
+
+pub(crate) async fn serve_legacy(
+    mut s: TcpStream,
+    command: Command,
+    mut hello: Hello,
+    offer: impl Fn() -> Option<Arc<Offer>>,
+) -> Result<()> {
+    let active_offer = || offer().filter(|o| o.expires > Instant::now());
+    match command {
+        Command::Discover => {
             hello.open_share = active_offer().is_some_and(|o| o.mode == ShareMode::Unauthenticated);
             s.write_all(MAGIC).await?;
             frame(&mut s, &serde_json::to_vec(&hello)?).await?;
         }
-        1 => {
+        Command::Fetch => {
             let challenge = Nonce::generate();
             s.write_all(&challenge).await?;
             let mut tag = [0; 16];
@@ -185,7 +234,7 @@ pub(crate) async fn serve(
                 s.write_u32(0).await?;
             }
         }
-        2 => {
+        Command::Open => {
             let init = read_frame(&mut s, 32).await?;
             if let Some(offer) = active_offer().filter(|o| o.mode == ShareMode::Unauthenticated) {
                 let mut handshake = open_handshake()?
@@ -204,7 +253,7 @@ pub(crate) async fn serve(
                 s.write_u32(0).await?;
             }
         }
-        _ => {}
+        Command::Trust { .. } => return Err(Error::config("设备认证请求不能使用临时共享")),
     }
     Ok(())
 }
@@ -292,6 +341,43 @@ mod tests {
     use super::*;
     use crate::model::{AppModel, Node, Protocol};
     use tokio::net::TcpListener;
+    #[test]
+    fn trust_hint_is_optional_and_contains_no_private_binding() {
+        let legacy: Hello = serde_json::from_value(serde_json::json!({
+            "version":"0.1.0", "subnets":[], "os":"linux"
+        }))
+        .unwrap();
+        assert_eq!(legacy.trust_version, 0);
+        let hello = Hello::local(vec![]);
+        assert_eq!(hello.trust_version, 1);
+        assert_eq!(
+            serde_json::to_value(&hello)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .len(),
+            7
+        );
+    }
+
+    #[tokio::test]
+    async fn trust_commands_are_distinct_and_leave_the_handshake_unread() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        for pairing in [true, false] {
+            let mut out = TcpStream::connect(addr).await.unwrap();
+            let (mut input, _) = listener.accept().await.unwrap();
+            request_trust(&mut out, pairing).await.unwrap();
+            out.write_u8(91).await.unwrap();
+            assert!(
+                matches!(read_command(&mut input).await.unwrap(), Command::Trust { pairing: actual } if actual == pairing)
+            );
+            assert_eq!(input.read_u8().await.unwrap(), 91);
+            request(&mut out, 255).await.unwrap();
+            assert!(read_command(&mut input).await.is_err());
+        }
+    }
+
     #[tokio::test]
     async fn discovery_and_authenticated_pull_do_not_consume_or_reveal_unselected_data() {
         let mut model = AppModel::default();
@@ -401,28 +487,45 @@ mod tests {
 
     #[tokio::test]
     async fn local_relay_accepts_only_authenticated_sync_connections() {
+        let username = uuid::Uuid::new_v4().simple().to_string();
         let password = uuid::Uuid::new_v4().simple().to_string();
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = async {
-            for expected in [false, false, true] {
+            for expected in [false, false, false, false, false, true] {
                 let (mut s, _) = listener.accept().await.unwrap();
-                assert_eq!(accept_relay(&mut s, &password).await.is_ok(), expected);
+                let result = accept_relay(&mut s, |u, p| {
+                    (u == username.as_bytes() && p == password.as_bytes()).then(|| {
+                        DiscoverySession {
+                            profile: "fixture".into(),
+                            generation: 17,
+                            stopped: Default::default(),
+                        }
+                    })
+                })
+                .await;
+                assert_eq!(result.ok().map(|s| s.generation), expected.then_some(17));
             }
         };
         let client = async {
             let mut bare = TcpStream::connect(addr).await.unwrap();
             request(&mut bare, 2).await.unwrap();
             drop(bare);
-            for port in [PORT - 1, PORT] {
+            for (u, p, host, port, expected) in [
+                ("xrose", password.as_str(), 1, PORT, false),
+                (username.as_str(), "wrong", 1, PORT, false),
+                (username.as_str(), password.as_str(), 2, PORT, false),
+                (username.as_str(), password.as_str(), 1, PORT - 1, false),
+                (username.as_str(), password.as_str(), 1, PORT, true),
+            ] {
                 let mut s = TcpStream::connect(addr).await.unwrap();
-                let target = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-                let auth = async_socks5::Auth::new("xrose", &password);
+                let target = std::net::SocketAddr::from(([127, 0, 0, host], port));
+                let auth = async_socks5::Auth::new(u, p);
                 assert_eq!(
                     async_socks5::connect(&mut s, target, Some(auth))
                         .await
                         .is_ok(),
-                    port == PORT
+                    expected
                 );
             }
         };

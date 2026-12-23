@@ -17,6 +17,7 @@ pub use easytier_options::{
 };
 mod forwards;
 pub(crate) mod http_rewrite;
+pub mod inbox;
 pub mod ipc;
 pub mod platform;
 mod service_gateway;
@@ -24,6 +25,7 @@ pub mod sync;
 pub mod tailscale;
 mod tailscale_options;
 pub use tailscale_options::{TailscaleOptions, TailscaleOptionsView, TailscaleSshServerOptions};
+pub(crate) mod trust;
 pub mod worker;
 
 use crate::{Error, Result};

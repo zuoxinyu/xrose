@@ -11,6 +11,7 @@ use crate::tasks::{BackgroundTask, TaskAction, TaskKind, TaskPhase};
 #[derive(Default)]
 pub(crate) struct TaildropTracker {
     initialized_profiles: HashSet<String>,
+    staged: HashMap<String, u32>,
     known_files: HashSet<(String, String, i64)>,
     active_receiving: HashMap<(String, String, String), ReceivingProgress>,
     send_rates: HashMap<String, (u64, Instant, Option<u64>)>,
@@ -279,7 +280,81 @@ impl AppService {
         }
     }
 
+    /// Capture the selected helper session, not just a possibly reused peer id.
+    pub fn mesh_file_generation(&self, profile: &str, peer: &str) -> Option<u64> {
+        let generation = self
+            .inner
+            .mesh
+            .discovery_sessions()
+            .get(profile)?
+            .generation;
+        let view = self.inner.mesh.snapshot();
+        let n = view.networks.iter().find(|n| {
+            n.profile_id == profile
+                && n.provider == MeshProvider::Tailscale
+                && n.phase == MeshPhase::Connected
+        })?;
+        if !n
+            .peers
+            .iter()
+            .any(|p| p.id == peer && p.online && p.can_receive_files)
+        {
+            return None;
+        }
+        let trust = self.inner.mesh_trust.devices();
+        if trust.error.is_some()
+            || trust
+                .devices
+                .iter()
+                .any(|d| d.profile == profile && d.peer == peer && d.blocked)
+        {
+            return None;
+        }
+        Some(generation)
+    }
+
     pub fn mesh_send_taildrop(&self, profile_id: &str, peer_id: &str, files: Vec<PathBuf>) {
+        if !crate::mesh::inbox::controlled_available() {
+            self.toast(
+                ToastLevel::Warning,
+                "当前仅支持原生 Taildrop，请确认发送方式",
+            );
+            return;
+        }
+        self.mesh_controlled_send(profile_id.to_owned(), peer_id.to_owned(), files);
+    }
+
+    pub fn mesh_send_native_taildrop(&self, profile_id: &str, peer_id: &str, files: Vec<PathBuf>) {
+        let Some(generation) = self.mesh_file_generation(profile_id, peer_id) else {
+            self.toast(ToastLevel::Warning, "目标设备已变化或不可用，请重新选择");
+            return;
+        };
+        if crate::mesh::inbox::controlled_available()
+            && self
+                .inner
+                .mesh_trust
+                .devices()
+                .devices
+                .iter()
+                .any(|d| d.profile == profile_id && d.peer == peer_id && d.confirmed)
+        {
+            self.toast(ToastLevel::Warning, "已配对设备请使用受控发送");
+            return;
+        }
+        let (profile, peer) = (profile_id.to_owned(), peer_id.to_owned());
+        let service = self.clone();
+        self.inner.rt.spawn_blocking(move || {
+            service.start_native_taildrop(&profile, &peer, generation, files)
+        });
+    }
+
+    fn start_native_taildrop(
+        &self,
+        profile_id: &str,
+        peer_id: &str,
+        generation: u64,
+        files: Vec<PathBuf>,
+    ) {
         if files.is_empty() {
             return;
         }
@@ -290,14 +365,11 @@ impl AppService {
         let mut names = Vec::with_capacity(files.len());
         let mut total_bytes: u64 = 0;
         for path in &files {
-            let Ok(meta) = std::fs::metadata(path) else {
-                self.toast(
-                    ToastLevel::Error,
-                    format!("无法读取待发送文件：{}", path.display()),
-                );
+            let Ok(meta) = std::fs::symlink_metadata(path) else {
+                self.toast(ToastLevel::Error, "无法读取待发送文件，请检查权限后重试");
                 return;
             };
-            if !meta.is_file() {
+            if !meta.is_file() || std::fs::File::open(path).is_err() {
                 self.toast(ToastLevel::Warning, "Taildrop 仅支持发送普通文件");
                 return;
             }
@@ -351,12 +423,17 @@ impl AppService {
         let profile_id = profile_id.to_owned();
         let peer_id = peer_id.to_owned();
         self.spawn(async move {
-            if let Err(err) = service
-                .inner
-                .mesh
-                .send_taildrop(&profile_id, &transfer_id, &peer_id, files)
-                .await
+            let result = if service.mesh_file_generation(&profile_id, &peer_id) != Some(generation)
             {
+                Err(crate::Error::other("目标设备已变化，请重新选择"))
+            } else {
+                service
+                    .inner
+                    .mesh
+                    .send_taildrop(&profile_id, &transfer_id, &peer_id, files)
+                    .await
+            };
+            if let Err(err) = result {
                 let msg = err.to_string();
                 service.inner.tasks.upsert_external(
                     BackgroundTask {
@@ -379,7 +456,7 @@ impl AppService {
                     },
                     None,
                 );
-                service.notify(ToastLevel::Error, msg);
+                service.notify(ToastLevel::Error, "Taildrop 发送失败，请查看后台任务");
             }
         });
     }
@@ -426,6 +503,8 @@ impl AppService {
 
     pub(super) fn reconcile_taildrop_tasks(&self, networks: &[MeshRuntimeView]) {
         let mut notifications: Vec<(ToastLevel, String)> = Vec::new();
+        let mut started = 0usize;
+        let mut completed = 0usize;
         let now_instant = Instant::now();
         let now_ts = super::now_unix();
         let mut tracker = self.inner.taildrop_tracker.lock();
@@ -445,6 +524,7 @@ impl AppService {
             .collect();
         for profile_id in stale_profiles {
             tracker.initialized_profiles.remove(&profile_id);
+            tracker.staged.remove(&profile_id);
             tracker.known_files.retain(|(p, _, _)| p != &profile_id);
             let interrupted: Vec<_> = tracker
                 .active_receiving
@@ -491,6 +571,18 @@ impl AppService {
             .filter(|n| n.provider == MeshProvider::Tailscale && n.phase == MeshPhase::Connected)
         {
             let profile_id = &net.profile_id;
+            if crate::mesh::inbox::controlled_available() {
+                let previous = tracker
+                    .staged
+                    .insert(profile_id.clone(), net.taildrop_waiting)
+                    .unwrap_or_default();
+                if net.taildrop_waiting > previous {
+                    notifications.push((
+                        ToastLevel::Info,
+                        format!("Taildrop 有 {} 个暂存文件待处理", net.taildrop_waiting),
+                    ));
+                }
+            }
             if tracker.initialized_profiles.insert(profile_id.clone()) {
                 for file in &net.taildrop_files {
                     tracker.known_files.insert((
@@ -542,10 +634,7 @@ impl AppService {
                         },
                         None,
                     );
-                    notifications.push((
-                        ToastLevel::Success,
-                        format!("已接收来自 {sender} 的文件：{}", file.name),
-                    ));
+                    completed += 1;
                 }
             }
 
@@ -573,10 +662,7 @@ impl AppService {
                     None => {
                         let task_id =
                             format!("td-recv-{profile_id}-{}-{}", rec.sender_id, rec.name);
-                        notifications.push((
-                            ToastLevel::Info,
-                            format!("正在接收来自 {sender} 的文件：{}", rec.name),
-                        ));
+                        started += 1;
                         tracker.active_receiving.insert(
                             key.clone(),
                             ReceivingProgress {
@@ -601,7 +687,7 @@ impl AppService {
                         kind: TaskKind::TaildropReceive,
                         phase: TaskPhase::Running,
                         title: format!("接收 {} ← {sender}", rec.name),
-                        detail: "Taildrop 正在写入接收目录…".into(),
+                        detail: "原生 Taildrop 正在写入接收目录…".into(),
                         progress_bytes: rec.received_bytes,
                         total_bytes: rec.size,
                         items_done: None,
@@ -713,11 +799,7 @@ impl AppService {
                                 .insert(send.transfer_id.clone(), TaildropSendPhase::Completed);
                             notifications.push((
                                 ToastLevel::Success,
-                                format!(
-                                    "已向 {} 发送 {}",
-                                    send.peer_name,
-                                    file_list_summary(&send.file_names)
-                                ),
+                                format!("Taildrop 已发送 {} 个文件", send.file_names.len()),
                             ));
                         }
                         (
@@ -750,7 +832,10 @@ impl AppService {
                             tracker
                                 .notified_sends
                                 .insert(send.transfer_id.clone(), TaildropSendPhase::Failed);
-                            notifications.push((ToastLevel::Error, msg.clone()));
+                            notifications.push((
+                                ToastLevel::Error,
+                                "Taildrop 发送失败，请查看后台任务".into(),
+                            ));
                         }
                         (TaskPhase::Failed, msg, None, false, Some(now_ts))
                     }
@@ -793,6 +878,18 @@ impl AppService {
             }
         }
         drop(tracker);
+        if started > 0 {
+            self.notify(
+                ToastLevel::Info,
+                format!("原生 Taildrop 正在接收 {started} 个文件"),
+            );
+        }
+        if completed > 0 {
+            self.notify(
+                ToastLevel::Success,
+                format!("原生 Taildrop 已接收 {completed} 个文件"),
+            );
+        }
         for (level, msg) in notifications {
             self.notify(level, msg);
         }

@@ -271,8 +271,8 @@ pub fn uninstall(paths: &AppPaths) -> Result<()> {
 
 fn configure_cmd(cmd: &mut Command) {
     cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -280,68 +280,145 @@ fn configure_cmd(cmd: &mut Command) {
     }
 }
 
-async fn run_cli_raw(bin: &Path, args: &[&str], timeout_secs: u64) -> Result<(bool, String)> {
-    let bin = bin.to_path_buf();
-    let owned_args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
-    let handle = tokio::task::spawn_blocking(move || {
-        let mut cmd = Command::new(&bin);
-        cmd.args(&owned_args);
-        configure_cmd(&mut cmd);
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| Error::other(format!("无法执行 TailRemote：{e}")))?;
-        let deadline = std::time::Instant::now() + Duration::from_secs(timeout_secs);
-        loop {
-            if let Some(status) = child
-                .try_wait()
-                .map_err(|e| Error::other(format!("等待 TailRemote 进程失败：{e}")))?
-            {
-                let mut stdout = String::new();
-                let mut stderr = String::new();
-                if let Some(mut out) = child.stdout.take() {
-                    let _ = std::io::Read::read_to_string(&mut out, &mut stdout);
-                }
-                if let Some(mut err) = child.stderr.take() {
-                    let _ = std::io::Read::read_to_string(&mut err, &mut stderr);
-                }
-                let combined = if stdout.trim().is_empty() {
-                    stderr
-                } else {
-                    stdout
-                };
-                return Ok((status.success(), combined));
-            }
-            if std::time::Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(Error::other("TailRemote 命令执行超时"));
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-    });
-    handle
-        .await
-        .map_err(|_| Error::other("TailRemote 命令任务异常中止"))?
+// Only the status command needs captured output. Drain both pipes while the
+// process is running, and never relay raw CLI data from a failure.
+async fn read_status(bin: &Path) -> Result<(bool, String)> {
+    let mut cmd = Command::new(bin);
+    configure_cmd(&mut cmd);
+    cmd.arg("status")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let output = tokio::time::timeout(
+        Duration::from_secs(8),
+        tokio::process::Command::from(cmd)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| Error::other("查询 TailRemote 状态超时"))?
+    .map_err(|_| Error::other("无法读取 TailRemote 状态"))?;
+    let data = if output.stdout.iter().all(u8::is_ascii_whitespace) {
+        output.stderr
+    } else {
+        output.stdout
+    };
+    let text =
+        String::from_utf8(data).map_err(|_| Error::other("TailRemote 返回的状态格式无效"))?;
+    Ok((output.status.success(), text))
 }
 
-async fn run_cli(bin: &Path, args: &[&str], timeout_secs: u64) -> Result<String> {
-    let (ok, output) = run_cli_raw(bin, args, timeout_secs).await?;
-    if ok {
-        Ok(output)
-    } else {
-        let detail = output.trim();
-        Err(Error::other(if detail.is_empty() {
-            "TailRemote 返回非零状态".to_owned()
-        } else {
-            detail.to_owned()
-        }))
+async fn run_cli(bin: &Path, args: &[&str], timeout_secs: u64) -> Result<()> {
+    let mut cmd = Command::new(bin);
+    configure_cmd(&mut cmd);
+    cmd.args(args);
+    let status = tokio::time::timeout(
+        Duration::from_secs(timeout_secs),
+        tokio::process::Command::from(cmd)
+            .kill_on_drop(true)
+            .status(),
+    )
+    .await
+    .map_err(|_| Error::other("TailRemote 命令执行超时"))?
+    .map_err(|_| Error::other("无法执行 TailRemote，请检查组件安装"))?;
+    if !status.success() {
+        return Err(Error::other("TailRemote 操作失败，请在原生面板中检查状态"));
     }
+    Ok(())
+}
+
+/// Accept only an unambiguous HTTP(S) origin, not a login or navigation URL.
+/// Validate the raw authority first: URL normalization can hide userinfo,
+/// backslashes, escaped labels, shorthand IPv4 and dot segments.
+pub fn host_origin(raw: &str) -> Option<String> {
+    if raw.len() > 320
+        || !raw.is_ascii()
+        || raw
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return None;
+    }
+    let (scheme, authority) = raw.strip_suffix('/').unwrap_or(raw).split_once("://")?;
+    if !matches!(scheme, "http" | "https")
+        || authority.is_empty()
+        || authority.ends_with(':')
+        || authority.contains(['@', '/', '?', '#', '%', '\\'])
+    {
+        return None;
+    }
+    let parsed = url::Url::parse(raw).ok()?;
+    let host = parsed.host_str()?;
+    let literal = authority.get(..host.len())?;
+    if !literal.eq_ignore_ascii_case(host)
+        || !matches!(authority.as_bytes().get(host.len()), None | Some(b':'))
+        || parsed.port_or_known_default()? == 0
+    {
+        return None;
+    }
+    crate::system::terminal::validate_ssh_host(host.trim_matches(['[', ']'])).ok()?;
+    Some(parsed.origin().ascii_serialization())
+}
+
+/// The clipboard and the displayed site share one allow-listed origin.
+pub fn host_address(status: &TailRemoteStatus, mesh_ips: &[String]) -> Option<String> {
+    if !status.running {
+        return None;
+    }
+    if let Some(origin) = status.url.as_deref().and_then(host_origin) {
+        return Some(origin);
+    }
+    if !status.direct_enabled {
+        return None;
+    }
+    let mut candidates = status
+        .direct_urls
+        .iter()
+        .chain(status.direct_url.iter())
+        .filter_map(|s| host_origin(s));
+    let fallback = candidates.clone().next();
+    candidates
+        .find(|site| {
+            let Some(parsed) = url::Url::parse(site).ok() else {
+                return false;
+            };
+            let ip = match parsed.host() {
+                Some(url::Host::Ipv4(v4)) => std::net::IpAddr::V4(v4),
+                Some(url::Host::Ipv6(v6)) => std::net::IpAddr::V6(v6),
+                _ => return false,
+            };
+            mesh_ips
+                .iter()
+                .any(|s| s.parse::<std::net::IpAddr>() == Ok(ip))
+        })
+        .or(fallback)
+}
+
+pub fn mask_url_for_display(raw: &str, hide_ips: bool) -> String {
+    let Some(site) = host_origin(raw) else {
+        return "•••".into();
+    };
+    if !hide_ips {
+        return site;
+    }
+    let Ok(parsed) = url::Url::parse(&site) else {
+        return "•••".into();
+    };
+    let suffix = parsed
+        .port()
+        .map(|port| format!(":{port}"))
+        .unwrap_or_default();
+    format!("{}://•••{suffix}", parsed.scheme())
 }
 
 fn extract_http_url(raw: &str) -> Option<String> {
-    raw.split_whitespace()
-        .find(|token| token.starts_with("https://") || token.starts_with("http://"))
-        .map(|token| token.trim_end_matches([',', ';', ')']).to_owned())
+    let token = raw
+        .split_whitespace()
+        .find(|token| token.starts_with("https://") || token.starts_with("http://"))?
+        .trim_end_matches([',', ';', ')']);
+    // Status may include a direct-access token. Rebuild from the authority only.
+    let (scheme, rest) = token.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    host_origin(&format!("{scheme}://{authority}"))
 }
 
 fn extract_paren_port(raw: &str) -> Option<u16> {
@@ -379,8 +456,7 @@ pub fn parse_status_output(text: &str, managed: bool) -> TailRemoteStatus {
     let mut action_required = false;
     let mut in_action_section = false;
     let mut in_direct_section = false;
-    let mut action_items = Vec::new();
-    let mut detail_parts = Vec::new();
+    let mut has_action = false;
     for line in text.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -389,10 +465,7 @@ pub fn parse_status_output(text: &str, managed: bool) -> TailRemoteStatus {
             continue;
         }
         if in_action_section && let Some(item) = trimmed.strip_prefix("- ") {
-            let item = item.trim();
-            if !item.is_empty() {
-                action_items.push(item.to_owned());
-            }
+            has_action |= !item.trim().is_empty();
             continue;
         }
         if in_direct_section && let Some(item) = trimmed.strip_prefix("- ") {
@@ -410,8 +483,13 @@ pub fn parse_status_output(text: &str, managed: bool) -> TailRemoteStatus {
         in_direct_section = matches!(key_lc.as_str(), "direct" | "direct url" | "direct_url");
         match key_lc.as_str() {
             "version" => {
-                if !val.is_empty() {
-                    status.version = Some(val.trim_start_matches('v').to_owned());
+                let version = val.strip_prefix('v').unwrap_or(val);
+                if version.split('.').count() == 3
+                    && version.split('.').all(|s| {
+                        !s.is_empty() && s.len() <= 3 && s.bytes().all(|b| b.is_ascii_digit())
+                    })
+                {
+                    status.version = Some(version.to_owned());
                 }
             }
             "state" | "status" => {
@@ -435,7 +513,6 @@ pub fn parse_status_output(text: &str, managed: bool) -> TailRemoteStatus {
                         action_required = true;
                     }
                 }
-                detail_parts.push(val.to_owned());
             }
             "url" => {
                 if let Some(url) = extract_http_url(val) {
@@ -470,12 +547,7 @@ pub fn parse_status_output(text: &str, managed: bool) -> TailRemoteStatus {
             "lasterror" | "last_error" | "error" => {
                 let v = val.to_ascii_lowercase();
                 if !val.is_empty() && v != "none" && v != "-" {
-                    status.error = Some(val.to_owned());
-                }
-            }
-            "displays" | "sessions" => {
-                if !val.is_empty() {
-                    detail_parts.push(format!("{}: {val}", key.trim()));
+                    status.error = Some("TailRemote 报告异常，请在原生面板中检查状态".into());
                 }
             }
             _ => {}
@@ -495,12 +567,9 @@ pub fn parse_status_output(text: &str, managed: bool) -> TailRemoteStatus {
         && status.error.is_none()
         && status.url.is_none()
         && status.direct_url.is_none()
-        && !action_items.is_empty()
+        && has_action
     {
-        status.error = Some(action_items.join("；"));
-    }
-    if !detail_parts.is_empty() {
-        status.detail = Some(detail_parts.join(" · "));
+        status.error = Some("请打开 TailRemote 原生面板完成设置".into());
     }
     status
 }
@@ -514,7 +583,7 @@ pub async fn query_status(paths: &AppPaths) -> TailRemoteStatus {
     let Some((bin, managed)) = resolve_binary(paths) else {
         return base;
     };
-    match run_cli_raw(&bin, &["status"], 8).await {
+    match read_status(&bin).await {
         Ok((ok, output)) => {
             let trimmed = output.trim();
             if ok
@@ -529,20 +598,16 @@ pub async fn query_status(paths: &AppPaths) -> TailRemoteStatus {
                     installed: true,
                     managed,
                     version: managed.then(|| VERSION.to_owned()),
-                    error: Some(if trimmed.is_empty() {
-                        "TailRemote 返回非零状态".to_owned()
-                    } else {
-                        trimmed.to_owned()
-                    }),
+                    error: Some("无法读取 TailRemote 状态，请打开原生面板检查".into()),
                     ..base
                 }
             }
         }
-        Err(err) => TailRemoteStatus {
+        Err(_) => TailRemoteStatus {
             installed: true,
             managed,
             version: managed.then(|| VERSION.to_owned()),
-            error: Some(err.to_string()),
+            error: Some("无法查询 TailRemote 状态，请检查组件安装".into()),
             ..base
         },
     }
@@ -555,16 +620,10 @@ pub async fn start_host(paths: &AppPaths) -> Result<TailRemoteStatus> {
     let args: &[&str] = &["up"];
     #[cfg(not(all(unix, not(target_os = "macos"))))]
     let args: &[&str] = &["start", "--headless"];
-    let _ = run_cli(&bin, args, 15).await?;
+    run_cli(&bin, args, 15).await?;
     tokio::time::sleep(Duration::from_millis(250)).await;
-    let status = query_status(paths).await;
-    if status.url.is_none() && !status.direct_enabled {
-        // When only Xrose's embedded mesh is active (no official tailscaled),
-        // enable TailRemote's LAN / VPN Direct Network listener automatically.
-        let _ = run_cli(&bin, &["direct", "on"], 10).await;
-        return Ok(query_status(paths).await);
-    }
-    Ok(status)
+    // A missing URL is not consent to enable a LAN/VPN listener.
+    Ok(query_status(paths).await)
 }
 
 pub async fn stop_host(paths: &AppPaths) -> Result<TailRemoteStatus> {
@@ -579,7 +638,7 @@ pub async fn stop_host(paths: &AppPaths) -> Result<TailRemoteStatus> {
             .stderr(Stdio::null())
             .status();
     }
-    let _ = run_cli(&bin, &["stop"], 10).await;
+    run_cli(&bin, &["stop"], 10).await?;
     Ok(query_status(paths).await)
 }
 
@@ -597,56 +656,39 @@ fn stop_host_blocking(paths: &AppPaths) -> Result<()> {
 pub fn open_panel(paths: &AppPaths) -> Result<()> {
     let (bin, _) =
         resolve_binary(paths).ok_or_else(|| Error::binary("尚未安装 TailRemote 组件"))?;
+    // Request the native UI only. Process creation cannot prove the panel
+    // opened or that an existing headless host exposes token management.
+    let panel_error = || Error::other("无法打开面板，请直接在 TailRemote 应用中管理主机");
     #[cfg(target_os = "macos")]
-    {
-        if let Some(app_bundle) = bin.ancestors().nth(3)
-            && app_bundle
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("app"))
-        {
-            Command::new("/usr/bin/open")
-                .args(["-a"])
-                .arg(app_bundle)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .map(|_| ())
-                .map_err(|e| Error::other(format!("无法打开 TailRemote 面板：{e}")))?;
-            return Ok(());
+    let mut cmd = {
+        let bundle = bin
+            .ancestors()
+            .find(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("app")))
+            .ok_or_else(panel_error)?;
+        let mut cmd = Command::new("/usr/bin/open");
+        cmd.arg("-a").arg(bundle);
+        cmd
+    };
+    #[cfg(windows)]
+    let mut cmd = {
+        let exe = bin.with_file_name("TailRemote.exe");
+        if !exe.is_file() {
+            return Err(panel_error());
         }
-    }
+        Command::new(exe)
+    };
     #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        let mut cmd = Command::new(&bin);
+    let mut cmd = {
+        let mut cmd = Command::new(bin);
         cmd.arg("panel");
-        configure_cmd(&mut cmd);
-        cmd.spawn()
-            .map(|_| ())
-            .map_err(|e| Error::other(format!("无法打开 TailRemote 面板：{e}")))?;
-        return Ok(());
-    }
-    #[cfg(not(all(unix, not(target_os = "macos"))))]
-    {
-        let gui_bin = {
-            #[cfg(windows)]
-            {
-                let exe = bin.with_file_name("TailRemote.exe");
-                if exe.is_file() { exe } else { bin }
-            }
-            #[cfg(not(windows))]
-            {
-                bin
-            }
-        };
-        let mut cmd = Command::new(&gui_bin);
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        cmd.spawn()
-            .map(|_| ())
-            .map_err(|e| Error::other(format!("无法打开 TailRemote 面板：{e}")))
-    }
+        cmd
+    };
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|_| panel_error())
 }
 
 pub async fn wake_peer(paths: &AppPaths, target: &str) -> Result<()> {
@@ -662,8 +704,7 @@ pub async fn wake_peer(paths: &AppPaths, target: &str) -> Result<()> {
     }
     let (bin, _) =
         resolve_binary(paths).ok_or_else(|| Error::binary("请先安装 TailRemote 组件再执行唤醒"))?;
-    let _ = run_cli(&bin, &["wake", trimmed], 12).await?;
-    Ok(())
+    run_cli(&bin, &["wake", trimmed], 12).await
 }
 
 pub fn build_peer_url(
@@ -672,17 +713,10 @@ pub fn build_peer_url(
     discovered_port: Option<u16>,
     direct: bool,
 ) -> Result<String> {
-    let custom = custom_url.trim();
-    if !custom.is_empty() {
-        if custom.len() > 1024 || custom.chars().any(|c| c.is_whitespace() || c.is_control()) {
-            return Err(Error::config("远程桌面地址格式无效"));
-        }
-        let parsed = url::Url::parse(custom)
-            .map_err(|_| Error::config("远程桌面地址无效，请填写 http:// 或 https:// 链接"))?;
-        if !matches!(parsed.scheme(), "http" | "https") || !parsed.has_host() {
-            return Err(Error::config("远程桌面地址仅支持 http:// 或 https:// 协议"));
-        }
-        return Ok(parsed.to_string());
+    if !custom_url.is_empty() {
+        return host_origin(custom_url).ok_or_else(|| {
+            Error::config("请仅填写 HTTP 或 HTTPS 站点和端口，不含登录信息、路径或参数")
+        });
     }
     let inner_host = host.trim().trim_start_matches('[').trim_end_matches(']');
     let validated = crate::system::terminal::validate_ssh_host(inner_host)?;
@@ -699,10 +733,12 @@ pub fn build_peer_url(
     } else {
         ("https", DEFAULT_PORT)
     };
-    let port = discovered_port
-        .filter(|&p| p >= 1024)
-        .unwrap_or(default_port);
-    Ok(format!("{scheme}://{bracketed}:{port}"))
+    let port = discovered_port.unwrap_or(default_port);
+    if port < 1024 {
+        return Err(Error::config("远程桌面发现端口无效"));
+    }
+    host_origin(&format!("{scheme}://{bracketed}:{port}"))
+        .ok_or_else(|| Error::config("无法确认远程桌面目标地址"))
 }
 
 #[cfg(test)]
@@ -729,7 +765,7 @@ LastError: none
             status.url.as_deref(),
             Some("https://demo-host.example.ts.net:7443")
         );
-        assert!(status.direct_url.is_some());
+        assert_eq!(status.direct_url.as_deref(), Some("http://192.0.2.10:7444"));
         assert!(!status.needs_permission);
         assert!(status.error.is_none());
 
@@ -753,10 +789,7 @@ LastError: none
         );
         assert!(win_action.running);
         assert_eq!(win_action.port, None);
-        assert_eq!(
-            win_action.error.as_deref(),
-            Some("Install Tailscale for Windows")
-        );
+        assert!(win_action.error.is_some());
 
         let win_direct = parse_status_output(
             "Device:   demo-host\nVersion:  2.1.0\nStatus:   Ready\nURL:      (unavailable)\nDirect:   enabled (port 7444)\n  - http://192.0.2.10:7444/?token=fixture-a\n  - http://10.126.126.2:7444/?token=fixture-b\nDisplays:\n  - DISPLAY1\nSessions: none\nPeers:    unavailable (Install Tailscale for Windows)\n",
@@ -768,7 +801,7 @@ LastError: none
         assert_eq!(win_direct.port, Some(7444));
         assert_eq!(
             win_direct.direct_url.as_deref(),
-            Some("http://192.0.2.10:7444/?token=fixture-a")
+            Some("http://192.0.2.10:7444")
         );
         assert_eq!(win_direct.direct_urls.len(), 2);
         assert!(win_direct.error.is_none());
@@ -789,17 +822,59 @@ LastError: none
             "https://[fd7a:115c:a1e0::5]:8443"
         );
         assert_eq!(
-            build_peer_url(
-                "http://100.64.0.12:7444/?token=abc",
-                "100.64.0.12",
-                None,
-                false
-            )
-            .unwrap(),
-            "http://100.64.0.12:7444/?token=abc"
+            build_peer_url("https://demo.example/", "", None, false).unwrap(),
+            "https://demo.example"
         );
+        assert!(build_peer_url("", "demo.example", Some(80), false).is_err());
+        for url in [
+            "http://demo.example:7444/?token=fixture",
+            "http://demo.example:7444/#fixture",
+            "https://user:fixture@demo.example",
+            "https://@demo.example",
+            "https://demo.example/a/..",
+            "https://demo.example/%2e",
+            "https://demo.example/fixture",
+            "https://demo.example:0",
+            "https://demo.example\\fixture",
+            "https://0x7f000001",
+            "https://127.1",
+            "https://demo.example\n",
+            "http://%64emo.example/",
+        ] {
+            assert!(build_peer_url(url, "", None, false).is_err());
+        }
         assert!(build_peer_url("file:///etc/passwd", "100.64.0.12", None, false).is_err());
         assert!(build_peer_url("javascript:alert(1)", "100.64.0.12", None, true).is_err());
+    }
+
+    #[test]
+    fn cli_text_never_reaches_serialized_status_or_debug_output() {
+        let status = parse_status_output(
+            concat!(
+                "State: running fixture-marker\nVersion: 2.1.0 fixture-marker\n",
+                "URL: https://demo.example:7443/fixture-marker?key=fixture-marker\n",
+                "Direct: enabled (port 7444)\n  - http://[2001:db8::1]:7444/#fixture-marker\n",
+                "  - http://fixture-marker@demo.example:7444\n",
+                "Sessions: fixture-marker\nDisplays: fixture-marker\nLastError: fixture-marker\n",
+                "Action required:\n  - fixture-marker\n"
+            ),
+            false,
+        );
+        assert_eq!(status.url.as_deref(), Some("https://demo.example:7443"));
+        assert_eq!(status.direct_urls, ["http://[2001:db8::1]:7444"]);
+        assert!(status.version.is_none() && status.detail.is_none() && status.error.is_some());
+        assert!(
+            !serde_json::to_string(&status)
+                .unwrap()
+                .contains("fixture-marker")
+        );
+        assert!(!format!("{status:?}").contains("fixture-marker"));
+        let action = parse_status_output(
+            "State: Action required\nAction required:\n  - fixture-marker",
+            false,
+        );
+        assert!(action.error.is_some());
+        assert!(!format!("{action:?}").contains("fixture-marker"));
     }
 
     #[test]

@@ -1187,10 +1187,13 @@ impl AppView {
             .child(dialog_field_with_desc(
                 p,
                 self.tr("Taildrop 接收目录（可选）", "Taildrop directory (optional)"),
-                self.tr(
-                    "填写本机绝对路径以保存接收文件；留空默认保存到系统下载目录下的 Taildrop 文件夹。",
-                    "Absolute local path for received files; blank defaults to Downloads/Taildrop.",
-                ),
+                if xrose_core::mesh::inbox::controlled_available() {self.tr(
+                    "文件先暂存，确认后保存到此目录。填写本机绝对路径，留空使用下载目录下的 Taildrop 文件夹。",
+                    "Staged files are delivered here after approval. Use an absolute local path or leave blank for Downloads/Taildrop.",
+                )} else {self.tr(
+                    "Taildrop 原生收件直接写入此目录，不经配对审批或隔离。填写本机绝对路径，留空使用下载目录下的 Taildrop 文件夹。",
+                    "Native Taildrop writes here without pairing approval or quarantine. Use an absolute local path or leave blank for Downloads/Taildrop.",
+                )},
                 &self.mesh_form.ts_taildrop_dir,
                 FieldWidth::Full,
             ))

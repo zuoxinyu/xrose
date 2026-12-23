@@ -11,6 +11,8 @@ mod menus;
 mod mesh;
 mod mesh_popover;
 mod mesh_sync;
+mod mesh_trust;
+pub(crate) use mesh_trust::inbox_count as mesh_inbox_count;
 mod network_diagnostics;
 mod node_selector;
 mod nodes;
@@ -547,7 +549,6 @@ pub struct AppView {
     pub(super) vpn_portal_modal: Option<(String, String)>,
     pub(crate) vpn_auth_dialog: Option<VpnAuthDialogState>,
     forward_editor: Option<mesh::ForwardEditor>,
-    mesh_sync_ui: mesh_sync::SyncUi,
     config_import_ui: config_import::ConfigImportUi,
     mesh_probe_feedback: mesh::ProbeFeedback,
     mesh_expanded: std::collections::HashSet<String>,
@@ -918,7 +919,6 @@ impl AppView {
             vpn_portal_modal: None,
             vpn_auth_dialog: None,
             forward_editor: None,
-            mesh_sync_ui: mesh_sync::SyncUi::new(window, cx),
             config_import_ui: config_import::ConfigImportUi::default(),
             mesh_probe_feedback: mesh::ProbeFeedback::default(),
             mesh_expanded: std::collections::HashSet::new(),
@@ -1255,7 +1255,7 @@ impl AppView {
             self.service.touch_toasts();
         }
         self.snapshot = self.service.snapshot();
-        if self.snapshot.tasks.is_empty() {
+        if !self.show_tasks_trigger() {
             self.tasks_popover_open = false;
         }
         self.sync_diagnostic_rule_defaults();
@@ -1356,7 +1356,7 @@ impl AppView {
                 let _ = view.update(cx, |view, cx| {
                     view.snapshot_task = None;
                     view.snapshot = snapshot;
-                    if view.snapshot.tasks.is_empty() {
+                    if !view.show_tasks_trigger() {
                         view.tasks_popover_open = false;
                     }
                     view.sync_diagnostic_rule_defaults();
@@ -1933,10 +1933,9 @@ impl AppView {
                                 .bg(p.hairline_border()),
                         )
                     })
-                    .when(
-                        tasks_popover::should_show_tasks_trigger(&self.snapshot.tasks),
-                        |d| d.child(self.header_tasks_popover(cx)),
-                    )
+                    .when(self.show_tasks_trigger(), |d| {
+                        d.child(self.header_tasks_popover(cx))
+                    })
                     .child(self.header_privacy_toggle(cx))
                     .child(WindowControls::new(p)),
             )

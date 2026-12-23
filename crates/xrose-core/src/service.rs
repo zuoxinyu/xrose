@@ -15,6 +15,8 @@ mod mesh_mode_tests;
 mod mesh_reconnect;
 pub mod mesh_sync;
 mod mesh_tools;
+pub use mesh_tools::MeshLaunchTarget;
+pub mod mesh_trust;
 mod network_diagnostics;
 mod node_switch;
 mod outbound_groups;
@@ -481,6 +483,8 @@ pub struct UiSnapshot {
     pub mesh_connection_errors: BTreeMap<String, String>,
     #[serde(default)]
     pub mesh_sync: mesh_sync::SyncView,
+    #[serde(skip)]
+    pub mesh_trust: mesh_trust::TrustView,
     pub app_version: String,
     pub settings: Settings,
     pub model: AppModel,
@@ -678,6 +682,7 @@ impl ConnectionState {
 struct Inner {
     local_binaries: Arc<RwLock<BTreeMap<String, crate::core::binary::LocalBinaryStatus>>>,
     mesh_sync: mesh_sync::SyncState,
+    mesh_trust: mesh_trust::State,
     mesh: crate::mesh::controller::MeshController,
     mesh_reconnect: Mutex<mesh_reconnect::ReconnectState>,
     core_recovery: Mutex<recovery::CoreRecovery>,
@@ -827,7 +832,8 @@ impl AppService {
             .map_err(|e| Error::other(format!("无法创建异步运行时：{e}")))?;
 
         let mesh = crate::mesh::controller::MeshController::new(paths.clone(), store.clone())?;
-        let mesh_peer_prefs = store.mesh_peer_prefs().unwrap_or_default();
+        let mesh_peer_prefs = mesh_tools::load_peer_prefs(&store);
+        let mesh_trust = mesh_trust::State::load(&store, &paths);
         let initial_tailremote = crate::tailremote::TailRemoteStatus {
             host_supported: crate::tailremote::host_supported(),
             download_supported: crate::tailremote::release_asset().is_some(),
@@ -875,6 +881,7 @@ impl AppService {
             local_binaries: Default::default(),
             statistics,
             mesh_sync: Default::default(),
+            mesh_trust,
             mesh_reconnect: Default::default(),
             core_recovery: Default::default(),
             network_recovering: AtomicBool::new(false),
@@ -1275,6 +1282,7 @@ impl AppService {
                 .as_ref()
                 .map(|result| result.visible(settings.privacy_mode)),
             mesh_sync: self.sync_view(),
+            mesh_trust: self.trust_view(),
             mesh_reconnecting: self.inner.mesh_reconnect.lock().pending(&mesh),
             mesh_connection_errors: self.inner.mesh_connection_errors.read().clone(),
             mesh,
@@ -7019,6 +7027,7 @@ impl AppService {
             let _write_lock = crate::mcp::owner::DirectoryWriteLock::acquire(&self.inner.paths)?;
             self.inner.mesh.save(profile)?
         };
+        self.refresh_trust();
         if !auto_reconnect {
             self.inner.mesh_reconnect.lock().forget(&id);
         }
@@ -7049,6 +7058,7 @@ impl AppService {
         {
             let _write_lock = crate::mcp::owner::DirectoryWriteLock::acquire(&self.inner.paths)?;
             self.inner.mesh.delete(id)?;
+            self.invalidate_trust(id)?;
         }
         self.inner.mesh_reconnect.lock().forget(id);
         self.inner.mesh_connection_errors.write().remove(id);
@@ -7207,6 +7217,9 @@ impl AppService {
                             format!("已按请求停止 {} 自动重连", provider.label()),
                         );
                         if action == "logout" {
+                            for id in &gateway_profiles {
+                                service.invalidate_trust(id)?;
+                            }
                             service.inner.mesh.logout(provider).await?;
                         } else {
                             service.inner.mesh.disconnect(provider).await?;
@@ -7395,6 +7408,7 @@ impl AppService {
                 let service = AppService {
                     inner: inner.clone(),
                 };
+                service.refresh_trust();
                 if !service.is_busy("core") && inner.core_recovery.lock().stop_pending() {
                     service.stop_core();
                 }
@@ -7621,6 +7635,7 @@ impl AppService {
 
     fn shutdown_inner(&self) {
         self.inner.shutting_down.store(true, Ordering::SeqCst);
+        self.inner.mesh_trust.close();
         self.inner.vpn_monitor.lock().stop();
         self.inner.vpn_endpoints.write().clear();
         self.inner.mcp.stop_owner();

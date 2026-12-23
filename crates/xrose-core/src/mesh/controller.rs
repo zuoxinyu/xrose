@@ -1,11 +1,14 @@
 //! Unprivileged mesh controller. Only cached, redacted values reach the UI.
 use super::{
-    MeshProfile, MeshProvider, MeshRuntimeView, MeshSecret, MeshSnapshot, PROTOCOL_VERSION,
+    MeshPhase, MeshProfile, MeshProvider, MeshRuntimeView, MeshSecret, MeshSnapshot,
+    PROTOCOL_VERSION,
     ipc::{self, MeshCommand, MeshRequest},
 };
 use crate::{Error, Result, paths::AppPaths, storage::Store};
 use parking_lot::{Mutex, RwLock};
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
+use tokio_util::sync::CancellationToken;
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum StartState {
     #[default]
@@ -14,13 +17,158 @@ enum StartState {
     Closed,
 }
 
+/// Only an online worker owns a live generation. Dropping it closes every in-flight listener task.
+#[derive(Clone)]
+pub(crate) struct DiscoverySession {
+    pub profile: String,
+    pub generation: u64,
+    pub stopped: CancellationToken,
+}
+
+struct ActiveSession {
+    session: DiscoverySession,
+    revision: u64,
+    self_id: Option<MeshSecret>,
+    ready: bool,
+}
+
+impl Drop for ActiveSession {
+    fn drop(&mut self) {
+        self.session.stopped.cancel();
+    }
+}
+
+struct WorkerBinding {
+    profile: String,
+    worker_generation: u64,
+    username: MeshSecret,
+    password: MeshSecret,
+    active: Option<ActiveSession>,
+}
+
+fn new_generation() -> u64 {
+    // A fresh boot must not reuse a previous process's counter.
+    (uuid::Uuid::new_v4().as_u128() as u64).max(1)
+}
+
+impl WorkerBinding {
+    fn reconcile(&mut self, net: &MeshRuntimeView, status: &ipc::DiscoveryStatus) -> bool {
+        if status.session_generation != self.worker_generation
+            || self.profile != net.profile_id
+            || net.user_stopped
+            || status.endpoint.retired
+            || matches!(
+                net.phase,
+                MeshPhase::Failed | MeshPhase::Disconnected | MeshPhase::Stopping
+            )
+        {
+            return false;
+        }
+        if net.phase != MeshPhase::Connected || net.error.is_some() {
+            self.active = None;
+            return true;
+        }
+        let self_id = status.endpoint.self_id.clone();
+        let ready = net.provider == MeshProvider::EasyTier
+            || (self_id.as_ref().is_some_and(|id| !id.0.is_empty())
+                && net.dns_suffix.as_ref().is_some_and(|s| !s.is_empty()));
+        if self.active.as_ref().is_none_or(|old| {
+            old.revision != status.endpoint.revision || old.self_id != self_id || old.ready != ready
+        }) {
+            self.active = Some(ActiveSession {
+                session: DiscoverySession {
+                    profile: self.profile.clone(),
+                    generation: new_generation(),
+                    stopped: CancellationToken::new(),
+                },
+                revision: status.endpoint.revision,
+                self_id,
+                ready,
+            });
+        }
+        true
+    }
+}
+
+#[derive(Default)]
+struct DiscoveryBindings(BTreeMap<MeshProvider, WorkerBinding>);
+
+impl DiscoveryBindings {
+    fn prepare(&mut self, command: &MeshCommand) {
+        match command {
+            MeshCommand::Start {
+                profile,
+                session_generation,
+                sync_username,
+                sync_password,
+                ..
+            } => {
+                self.0.insert(
+                    profile.provider,
+                    WorkerBinding {
+                        profile: profile.id.clone(),
+                        worker_generation: *session_generation,
+                        username: sync_username.clone(),
+                        password: sync_password.clone(),
+                        active: None,
+                    },
+                );
+            }
+            MeshCommand::Stop { provider } | MeshCommand::Logout { provider } => {
+                self.0.remove(provider);
+            }
+            MeshCommand::StopAll => self.0.clear(),
+            _ => {}
+        }
+    }
+
+    fn reconcile(
+        &mut self,
+        networks: &[MeshRuntimeView],
+        statuses: &BTreeMap<String, ipc::DiscoveryStatus>,
+    ) {
+        self.0.retain(|provider, binding| {
+            let mut matches = networks.iter().filter(|n| n.profile_id == binding.profile);
+            let Some(net) = matches.next() else {
+                return false;
+            };
+            if matches.next().is_some() || *provider != net.provider {
+                return false;
+            }
+            let Some(status) = statuses.get(&net.profile_id) else {
+                return false;
+            };
+            binding.reconcile(net, status)
+        });
+    }
+
+    fn authenticated(&self, username: &[u8], password: &[u8]) -> Option<DiscoverySession> {
+        let binding = self.0.get(&MeshProvider::Tailscale)?;
+        if username.is_empty()
+            || password.is_empty()
+            || username != binding.username.0.as_bytes()
+            || password != binding.password.0.as_bytes()
+        {
+            return None;
+        }
+        Some(binding.active.as_ref()?.session.clone())
+    }
+
+    fn current(&self, profile: &str) -> Option<(&WorkerBinding, &ActiveSession)> {
+        let binding = self.0.values().find(|b| b.profile == profile)?;
+        let active = binding.active.as_ref().filter(|a| a.ready)?;
+        Some((binding, active))
+    }
+}
+
 pub struct MeshController {
     start_state: Arc<Mutex<StartState>>,
     paths: AppPaths,
     store: Arc<Store>,
     session: MeshSecret,
     pub(crate) profiles: RwLock<Vec<MeshProfile>>,
-    pub(crate) sync_password: MeshSecret,
+    discovery: RwLock<DiscoveryBindings>,
+    ipc_lock: tokio::sync::Mutex<()>,
     pub(crate) sync_port: std::sync::atomic::AtomicU16,
     networks: RwLock<Vec<MeshRuntimeView>>,
     helper_executable: RwLock<Option<String>>,
@@ -34,7 +182,8 @@ impl MeshController {
         let installed = super::tailscale::archive_path(&paths).exists();
         Ok(Self {
             start_state: Default::default(),
-            sync_password: MeshSecret(uuid::Uuid::new_v4().simple().to_string()),
+            discovery: Default::default(),
+            ipc_lock: Default::default(),
             sync_port: Default::default(),
             paths,
             store,
@@ -87,7 +236,13 @@ impl MeshController {
 
     pub(crate) fn add_log_redactions(&self, rules: &mut crate::core::logs::redact::RedactionRules) {
         rules.secret(&self.session.0);
-        rules.secret(&self.sync_password.0);
+        for binding in self.discovery.read().0.values() {
+            rules.secret(&binding.username.0);
+            rules.secret(&binding.password.0);
+            if let Some(id) = binding.active.as_ref().and_then(|s| s.self_id.as_ref()) {
+                rules.secret(&id.0);
+            }
+        }
         for bridge in self.exit_bridges.read().values() {
             rules.secret(&bridge.password.0);
         }
@@ -490,11 +645,74 @@ impl MeshController {
                 return Err(Error::other("等待端口转发更新超时"));
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            self.send(MeshCommand::Status).await?;
+            self.poll_status().await?;
         }
     }
 
-    fn request(&self, command: MeshCommand) -> MeshRequest {
+    /// Does not expose the local node ID through MeshSnapshot or ordinary helper inspection.
+    pub(crate) fn trust_session(&self, profile: &str) -> Option<(u64, Option<String>)> {
+        let state = self.discovery.read();
+        let (_, active) = state.current(profile)?;
+        Some((
+            active.session.generation,
+            active.self_id.as_ref().map(|id| id.0.clone()),
+        ))
+    }
+
+    pub(super) fn worker_generation(&self, profile_id: &str, generation: u64) -> Option<u64> {
+        let state = self.discovery.read();
+        let (worker, active) = state.current(profile_id)?;
+        (generation == active.session.generation).then_some(worker.worker_generation)
+    }
+
+    pub(crate) fn relay_session(
+        &self,
+        username: &[u8],
+        password: &[u8],
+    ) -> Option<DiscoverySession> {
+        self.discovery.read().authenticated(username, password)
+    }
+
+    pub(crate) fn discovery_sessions(&self) -> BTreeMap<String, DiscoverySession> {
+        self.discovery
+            .read()
+            .0
+            .values()
+            .filter_map(|worker| {
+                let active = worker.active.as_ref()?;
+                Some((worker.profile.clone(), active.session.clone()))
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_trust_test_session(&self, view: MeshRuntimeView, generation: u64) {
+        let mut networks = self.networks.write();
+        networks.retain(|net| net.provider != view.provider);
+        let mut discovery = self.discovery.write();
+        let mut binding = WorkerBinding {
+            profile: view.profile_id.clone(),
+            worker_generation: generation,
+            username: MeshSecret::default(),
+            password: MeshSecret::default(),
+            active: None,
+        };
+        let status = ipc::DiscoveryStatus {
+            session_generation: generation,
+            endpoint: Default::default(),
+        };
+        if binding.reconcile(&view, &status) {
+            if let Some(active) = &mut binding.active {
+                active.session.generation = generation;
+            }
+            discovery.0.insert(view.provider, binding);
+        } else {
+            discovery.0.remove(&view.provider);
+        }
+        networks.push(view);
+    }
+
+    pub(super) fn request(&self, command: MeshCommand) -> MeshRequest {
         MeshRequest {
             version: PROTOCOL_VERSION,
             owner_pid: std::process::id(),
@@ -503,6 +721,9 @@ impl MeshController {
         }
     }
     async fn send(&self, command: MeshCommand) -> Result<()> {
+        // A delayed Status reply cannot reactivate a session retired by a newer command.
+        let _ipc = self.ipc_lock.lock().await;
+        self.discovery.write().prepare(&command);
         let request = self.request(command);
         // Serialize Start with the final StopAll, including a start that has not yet returned its first snapshot.
         let start_state = self.start_state.clone();
@@ -513,6 +734,7 @@ impl MeshController {
                     return Err(Error::other("应用正在退出"));
                 }
                 *state = StartState::Started;
+                crate::system::privilege::require_current_helper()?;
                 return ipc::call(request);
             }
             ipc::call(request)
@@ -520,12 +742,17 @@ impl MeshController {
         .await
         .map_err(|_| Error::other("组网助手任务异常"))??;
         if reply.version != PROTOCOL_VERSION {
+            self.discovery.write().0.clear();
             return Err(Error::other("组网助手版本不兼容，请在设置中更新提权助手"));
         }
         *self.helper_executable.write() = reply.helper_executable.filter(|path| {
             std::path::Path::new(path).is_absolute() && !path.chars().any(char::is_control)
         });
-        *self.networks.write() = reply.networks;
+        let mut networks = self.networks.write();
+        self.discovery
+            .write()
+            .reconcile(&reply.networks, &reply.discovery);
+        *networks = reply.networks;
         Ok(())
     }
     pub(crate) fn profile(&self, id: &str) -> Result<MeshProfile> {
@@ -538,10 +765,20 @@ impl MeshController {
     }
     /// Query this exact session even if the last cached status was terminal.
     pub(crate) async fn poll_status(&self) -> Result<()> {
-        self.send(MeshCommand::Status).await
+        self.send(MeshCommand::Status)
+            .await
+            .inspect_err(|_| self.suspend_discovery())
+    }
+    fn suspend_discovery(&self) {
+        for binding in self.discovery.write().0.values_mut() {
+            binding.active = None;
+        }
     }
     /// Test legacy helpers before changing any proxy or network state.
     pub(crate) async fn verify_protocol(&self) -> Result<()> {
+        tokio::task::spawn_blocking(crate::system::privilege::require_current_helper)
+            .await
+            .map_err(|_| Error::other("无法确认提权助手版本，请在设置中更新提权助手"))??;
         self.poll_status().await.map_err(|error| {
             Error::other(format!(
                 "无法确认提权助手支持当前组网协议，请在设置中更新助手后重试：{error}"
@@ -583,11 +820,14 @@ impl MeshController {
         };
         let provider = profile.provider;
         let exit_bridge = self.exit_bridges.read().get(&id).cloned();
+        let credential = || MeshSecret(uuid::Uuid::new_v4().simple().to_string());
         self.send(MeshCommand::Start {
             exit_bridge,
             profile,
             tailscale_binary: binary,
-            sync_password: self.sync_password.clone(),
+            session_generation: new_generation(),
+            sync_username: credential(),
+            sync_password: credential(),
             sync_port: self.sync_port.load(std::sync::atomic::Ordering::Acquire),
             driver_archive,
             taildrop_directory,
@@ -597,7 +837,7 @@ impl MeshController {
         // result so a failed child cannot be followed by a success toast.
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
         loop {
-            self.send(MeshCommand::Status).await?;
+            self.poll_status().await?;
             if startup_ready(&self.networks.read(), &id, expected_exit)? {
                 return Ok(());
             }
@@ -624,6 +864,7 @@ impl MeshController {
             return Ok(());
         }
         if let Err(error) = poll.await {
+            self.suspend_discovery();
             for state in self.networks.write().iter_mut() {
                 state.finish(Some("与提权助手失去联系，请检查助手状态".into()));
             }
@@ -709,6 +950,7 @@ impl MeshController {
         Ok(())
     }
     pub fn shutdown(&self) {
+        self.discovery.write().0.clear();
         let previous = std::mem::replace(&mut *self.start_state.lock(), StartState::Closed);
         if previous == StartState::Started || !self.networks.read().is_empty() {
             let _ = ipc::call_with_timeout(
@@ -723,6 +965,7 @@ impl MeshController {
     /// the controller or marking networks as user-stopped, so auto-reconnect
     /// can restore them once the helper is back.
     pub(crate) async fn stop_all_for_helper_change(&self) {
+        self.discovery.write().0.clear();
         if !self.networks.read().is_empty() {
             let _ = self.send(MeshCommand::StopAll).await;
             self.networks.write().clear();
@@ -786,6 +1029,122 @@ fn startup_ready(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relay_and_trust_sessions_end_before_replacement_and_do_not_recover_from_stale_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_root(dir.path());
+        paths.ensure().unwrap();
+        let controller = MeshController::new(paths.clone(), Store::open(&paths).unwrap()).unwrap();
+        let profile = "fixture";
+        let provider = MeshProvider::Tailscale;
+        let net = MeshRuntimeView {
+            provider,
+            profile_id: profile.into(),
+            phase: MeshPhase::Connected,
+            dns_suffix: Some("overlay.example".into()),
+            ..Default::default()
+        };
+        controller.networks.write().push(net.clone());
+        let start = |worker_generation, login: &str| {
+            controller.discovery.write().prepare(&MeshCommand::Start {
+                profile: MeshProfile {
+                    provider,
+                    id: profile.into(),
+                    ..Default::default()
+                },
+                session_generation: worker_generation,
+                sync_port: 19090,
+                sync_username: MeshSecret(login.into()),
+                sync_password: MeshSecret("fixture-secret".into()),
+                driver_archive: Default::default(),
+                taildrop_directory: None,
+                tailscale_binary: None,
+                exit_bridge: None,
+            });
+        };
+        let status = |worker_generation, revision, id: Option<&str>| {
+            controller.discovery.write().reconcile(
+                std::slice::from_ref(&net),
+                &[(
+                    profile.into(),
+                    ipc::DiscoveryStatus {
+                        session_generation: worker_generation,
+                        endpoint: ipc::EndpointIdentity {
+                            self_id: id.map(|v| MeshSecret(v.into())),
+                            revision,
+                            ..Default::default()
+                        },
+                    },
+                )]
+                .into(),
+            );
+        };
+        let relay = |user: &str| controller.relay_session(user.as_bytes(), b"fixture-secret");
+        start(10, "first");
+        assert!(relay("first").is_none());
+        status(10, 0, Some("fixture-private-self"));
+        let old = relay("first").unwrap();
+        assert!(relay("xrose").is_none());
+        assert!(controller.relay_session(b"first", b"wrong").is_none());
+        assert_eq!(
+            controller.trust_session(profile),
+            Some((old.generation, Some("fixture-private-self".into())))
+        );
+        assert_eq!(
+            controller.worker_generation(profile, old.generation),
+            Some(10)
+        );
+        assert!(
+            !serde_json::to_string(&controller.snapshot())
+                .unwrap()
+                .contains("fixture-private-self")
+        );
+        status(10, 1, None);
+        assert!(old.stopped.is_cancelled());
+        assert!(controller.trust_session(profile).is_none());
+        status(10, 2, Some("fixture-private-self"));
+        let resumed = relay("first").unwrap();
+        assert_ne!(resumed.generation, old.generation);
+        assert_eq!(controller.worker_generation(profile, old.generation), None);
+        start(20, "second");
+        assert!(resumed.stopped.is_cancelled());
+        assert!(relay("first").is_none());
+        status(20, 0, Some("fixture-private-self"));
+        let second = relay("second").unwrap();
+        assert_ne!(resumed.generation, second.generation);
+        controller
+            .discovery
+            .write()
+            .prepare(&MeshCommand::Stop { provider });
+        assert!(second.stopped.is_cancelled());
+        status(20, 0, Some("fixture-private-self"));
+        assert!(relay("second").is_none());
+        assert!(controller.trust_session(profile).is_none());
+    }
+
+    #[test]
+    fn easytier_reconnect_and_helper_loss_cancel_old_generations() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_root(dir.path());
+        paths.ensure().unwrap();
+        let controller = MeshController::new(paths.clone(), Store::open(&paths).unwrap()).unwrap();
+        let mut net = MeshRuntimeView {
+            profile_id: "overlay".into(),
+            phase: MeshPhase::Connected,
+            ..Default::default()
+        };
+        controller.set_trust_test_session(net.clone(), 1);
+        let previous = controller.discovery_sessions().remove("overlay").unwrap();
+        controller.suspend_discovery();
+        assert!(previous.stopped.is_cancelled());
+        assert!(controller.trust_session("overlay").is_none());
+        controller.set_trust_test_session(net.clone(), 2);
+        assert_eq!(controller.trust_session("overlay"), Some((2, None)));
+        net.phase = MeshPhase::Disconnected;
+        controller.set_trust_test_session(net, 3);
+        assert!(controller.trust_session("overlay").is_none());
+    }
 
     #[test]
     fn snapshot_lists_only_saved_profiles_and_stays_empty_after_deletion() {

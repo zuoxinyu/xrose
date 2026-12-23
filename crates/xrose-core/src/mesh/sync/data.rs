@@ -1,12 +1,14 @@
 //! Portable data and item-level reconciliation. The receiving device owns its listeners and identity.
 use crate::{
     Error, Result,
-    mesh::MeshProfile,
-    model::{AppModel, Node, NodeSource, RouteRule, RouteRuleGroup, RuleSet},
+    mesh::{MeshProfile, MeshProvider},
+    model::{AppModel, ChainHop, Node, NodeSource, RouteRule, RouteRuleGroup, RuleSet},
     subscription::Subscription,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+
+mod selection;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -56,6 +58,8 @@ pub(crate) struct Bundle {
     pub items: Vec<Item>,
     #[serde(default)]
     outbound_names: BTreeMap<String, String>,
+    #[serde(skip)]
+    baseline: String,
 }
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -70,6 +74,12 @@ pub struct ReviewRow {
     pub category: Category,
     pub name: String,
     pub difference: Difference,
+    #[serde(default)]
+    pub sensitive: bool,
+    #[serde(default)]
+    pub dependencies: Vec<String>,
+    #[serde(default)]
+    pub references: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -77,39 +87,51 @@ pub struct ShareRow {
     pub key: String,
     pub category: Category,
     pub name: String,
+    #[serde(default)]
+    pub sensitive: bool,
+    #[serde(default)]
+    pub dependencies: Vec<String>,
+    #[serde(default)]
+    pub references: Vec<String>,
 }
 
 fn portable_mesh(p: &MeshProfile) -> MeshProfile {
-    MeshProfile {
+    // Project only the active provider. Old options from another provider can
+    // still contain credentials, and SSH access is always a local decision.
+    let mut value = MeshProfile {
         id: p.id.clone(),
         name: p.name.clone(),
         provider: p.provider,
         // The device hostname is local and must not be sent with portable settings.
         hostname: "xrose".into(),
-        network_name: p.network_name.clone(),
-        easytier: super::super::EasyTierOptions {
-            device: Default::default(),
-            listeners: Vec::new(),
-            mapped_listeners: Vec::new(),
-            vpn_portal: Default::default(),
-            secure_mode: super::super::EasyTierSecureMode {
-                enabled: p.easytier.secure_mode.enabled,
-                private_key: Default::default(),
-                clear_private_key: false,
-            },
-            ..p.easytier.clone()
-        },
-        tailscale: super::super::TailscaleOptions {
-            advertise_tags: p.tailscale.advertise_tags.clone(),
-            ssh_server: p.tailscale.ssh_server.clone(),
-            ..Default::default()
-        },
-        network_secret: p.network_secret.clone(),
-        peers: p.peers.clone(),
         remote_subnets: p.remote_subnets.clone(),
-        control_url: p.control_url.clone(),
         ..Default::default()
+    };
+    match p.provider {
+        MeshProvider::EasyTier => {
+            value.network_name = p.network_name.clone();
+            value.network_secret = p.network_secret.clone();
+            value.peers = p.peers.clone();
+            value.easytier = super::super::EasyTierOptions {
+                acl: Default::default(),
+                device: Default::default(),
+                listeners: Vec::new(),
+                mapped_listeners: Vec::new(),
+                vpn_portal: Default::default(),
+                secure_mode: super::super::EasyTierSecureMode {
+                    enabled: p.easytier.secure_mode.enabled,
+                    private_key: Default::default(),
+                    clear_private_key: false,
+                },
+                ..p.easytier.clone()
+            };
+        }
+        MeshProvider::Tailscale => {
+            value.control_url = p.control_url.clone();
+            value.tailscale.advertise_tags = p.tailscale.advertise_tags.clone();
+        }
     }
+    value
 }
 fn portable_sub(s: &Subscription) -> Subscription {
     let mut copy = Subscription::new(&s.name, &s.url);
@@ -118,6 +140,7 @@ fn portable_sub(s: &Subscription) -> Subscription {
     copy.user_agent = s.user_agent.clone();
     copy.headers = s.headers.clone();
     copy.update_interval_secs = s.update_interval_secs;
+    copy.custom_update_interval_secs = s.custom_update_interval_secs;
     copy.import_routing = s.import_routing;
     copy.import_dns = s.import_dns;
     copy
@@ -133,7 +156,41 @@ impl Bundle {
         Self::collect(model, subs, networks, categories, true)
     }
     pub fn local(model: &AppModel, subs: &[Subscription], networks: &[MeshProfile]) -> Self {
-        Self::collect(model, subs, networks, &Category::ALL.into(), false)
+        // Changes to private settings and group membership must also expire
+        // a preview. Stream into an in-memory digest, not a second JSON copy.
+        use sha2::{Digest, Sha256};
+        struct Baseline(Sha256);
+        impl std::io::Write for Baseline {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.update(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut bundle = Self::collect(model, subs, networks, &Category::ALL.into(), false);
+        let mut digest = Baseline(Sha256::new());
+        // The projection already compares portable nodes and subscriptions.
+        // Do not bind a preview to timestamps, health or refresh metadata.
+        let settings = (
+            &model.groups,
+            &model.default_group,
+            &model.name,
+            &model.work_mode,
+            &model.inbounds,
+            &model.dns,
+            &model.mesh_mode,
+            &model.routing,
+            networks,
+        );
+        bundle.baseline = if serde_json::to_writer(&mut digest, &settings).is_ok() {
+            hex::encode(digest.0.finalize())
+        } else {
+            // A baseline that could not be serialized must never match a retry.
+            crate::util::new_id("unavailable")
+        };
+        bundle
     }
     fn collect(
         model: &AppModel,
@@ -143,13 +200,18 @@ impl Bundle {
         sharing: bool,
     ) -> Self {
         let mut items = Vec::new();
-        let mut outbound_names = BTreeMap::new();
         if categories.contains(&Category::Nodes) {
             items.extend(
                 model
                     .nodes
                     .iter()
-                    .filter(|n| !n.id.starts_with("mesh-exit-"))
+                    .filter(|n| {
+                        selection::portable_node(n)
+                            && !(sharing
+                                && n.is_chain()
+                                && matches!(n.chain_hops.first(), Some(ChainHop::Group(_)))
+                                && model.node_in_cycle(&n.id))
+                    })
                     .cloned()
                     .map(|mut n| {
                         n.sort = 0;
@@ -164,16 +226,21 @@ impl Bundle {
             items.extend(networks.iter().map(|p| Item::Network(portable_mesh(p))));
         }
         if categories.contains(&Category::Rules) {
-            let defaults = crate::model::route::default_rule_sets();
-            items.extend(
-                model
-                    .routing
-                    .rule_sets
-                    .iter()
-                    .filter(|s| !sharing || !defaults.contains(s))
-                    .cloned()
-                    .map(Item::Set),
-            );
+            let mut tags = BTreeSet::new();
+            for configured in &model.routing.rule_sets {
+                let set = if crate::adapters::default_rule_set(&configured.tag).is_some() {
+                    crate::adapters::resolve_rule_set(model, &configured.tag)
+                        .unwrap_or_else(|| configured.clone())
+                } else {
+                    configured.clone()
+                };
+                if !sharing
+                    || !tags.insert(set.tag.clone())
+                    || crate::adapters::default_rule_set(&set.tag).as_ref() != Some(&set)
+                {
+                    items.push(Item::Set(set));
+                }
+            }
             items.extend(model.routing.rule_groups.iter().cloned().map(Item::Group));
             items.extend(
                 model
@@ -184,110 +251,35 @@ impl Bundle {
                     .cloned()
                     .map(Item::Rule),
             );
-            for rule in model
-                .routing
-                .rules
-                .iter()
-                .chain(model.routing.rule_groups.iter().flat_map(|g| &g.rules))
-            {
-                if let Some(g) = rule.action.group.as_deref().and_then(|id| model.group(id)) {
-                    outbound_names.insert(g.id.clone(), g.name.clone());
+            // A mirror can replace an implicit built-in even without a saved definition.
+            if sharing {
+                let implicit: BTreeSet<_> = items
+                    .iter()
+                    .flat_map(Item::rules)
+                    .flat_map(selection::rule_tags)
+                    .filter(|tag| !tags.contains(tag))
+                    .collect();
+                for tag in implicit {
+                    if let Some(set) = crate::adapters::resolve_rule_set(model, &tag)
+                        && crate::adapters::default_rule_set(&tag).as_ref() != Some(&set)
+                    {
+                        items.push(Item::Set(set));
+                    }
                 }
             }
         }
-        if !sharing {
-            outbound_names = model
-                .groups
-                .iter()
-                .filter(|g| g.enabled)
-                .map(|g| (g.id.clone(), g.name.clone()))
-                .collect();
-        }
+        let referenced: BTreeSet<_> = items.iter().flat_map(Item::group_ids).collect();
+        let outbound_names = model
+            .groups
+            .iter()
+            .filter(|g| g.enabled && (!sharing || referenced.contains(g.id.as_str())))
+            .map(|g| (g.id.clone(), g.name.clone()))
+            .collect();
         Self {
             items,
             outbound_names,
+            baseline: String::new(),
         }
-    }
-    pub fn catalog(&self) -> Vec<ShareRow> {
-        self.items
-            .iter()
-            .map(|i| ShareRow {
-                key: i.key(),
-                category: i.parts().0,
-                name: i.parts().3.chars().take(128).collect(),
-            })
-            .collect()
-    }
-    pub fn selected(&self, keys: &BTreeSet<String>) -> Result<Self> {
-        let items: Vec<_> = self
-            .items
-            .iter()
-            .filter(|i| keys.contains(&i.key()))
-            .cloned()
-            .collect();
-        if items.is_empty() || items.len() != keys.len() {
-            return Err(Error::config("请选择当前列表中的共享项目"));
-        }
-        let mut outbound_names = BTreeMap::new();
-        let mut add = |r: &RouteRule| {
-            if let Some(id) = &r.action.group
-                && let Some(name) = self.outbound_names.get(id)
-            {
-                outbound_names.insert(id.clone(), name.clone());
-            }
-        };
-        for i in &items {
-            match i {
-                Item::Rule(r) => add(r),
-                Item::Group(g) => g.rules.iter().for_each(&mut add),
-                _ => {}
-            }
-        }
-        let selected = Self {
-            items,
-            outbound_names,
-        };
-        selected.validate()?;
-        Ok(selected)
-    }
-    pub fn validate(&self) -> Result<()> {
-        if self.items.is_empty() || self.items.len() > 10000 {
-            return Err(Error::config("请选择包含数据的类别，每次最多同步一万项"));
-        }
-        let mut seen = BTreeSet::new();
-        for item in &self.items {
-            let (_, _, id, _) = item.parts();
-            if id.is_empty()
-                || id.len() > 256
-                || id.contains(['/', '\\'])
-                || id.chars().any(char::is_control)
-                || !seen.insert(item.key())
-            {
-                return Err(Error::config("共享配置包含无效或重复的标识"));
-            }
-            match item {
-                Item::Network(p) => {
-                    portable_mesh(p).validate()?;
-                }
-                Item::Node(n)
-                    if n.id == crate::model::DIRECT_VIRTUAL_NODE_ID
-                        || n.id.starts_with("mesh-exit-")
-                        || n.tags.iter().any(|t| t == "mesh-exit")
-                        || n.server.trim().is_empty()
-                        || n.port == 0 =>
-                {
-                    return Err(Error::config("共享配置包含无效节点"));
-                }
-                Item::Subscription(s)
-                    if !url::Url::parse(&s.url)
-                        .is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.has_host()) =>
-                {
-                    return Err(Error::config("同步的节点订阅须使用 HTTP(S) 地址"));
-                }
-                _ => {}
-            }
-        }
-        Ok(())
     }
     /// Translate references to an existing destination identity before comparing or merging.
     pub fn resolve_local_ids(&mut self, local: &Self) {
@@ -310,17 +302,37 @@ impl Bundle {
                 _ => None,
             })
             .collect();
-        let resolve = |r: &mut RouteRule| {
-            if let Some(id) = &r.action.group
-                && !local.outbound_names.contains_key(id)
-                && let Some(name) = self.outbound_names.get(id)
-            {
-                let mut matched = local.outbound_names.iter().filter(|(_, n)| *n == name);
-                if let Some((target, _)) = matched.next()
-                    && matched.next().is_none()
-                {
-                    r.action.group = Some(target.clone());
+        let linked_subs: BTreeSet<_> = self
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                Item::Subscription(s) => Some(s.id.clone()),
+                _ => None,
+            })
+            .chain(aliases.values().cloned())
+            .collect();
+        let mut group_aliases = BTreeMap::new();
+        let mut names = BTreeMap::new();
+        for (id, name) in &self.outbound_names {
+            let target = if local.outbound_names.contains_key(id) {
+                id
+            } else {
+                let mut found = local.outbound_names.iter().filter(|(_, n)| *n == name);
+                match (found.next(), found.next()) {
+                    (Some((target, _)), None) => target,
+                    _ => id,
                 }
+            };
+            group_aliases.insert(id.clone(), target.clone());
+            names.insert(
+                target.clone(),
+                local.outbound_names.get(target).unwrap_or(name).clone(),
+            );
+        }
+        self.outbound_names = names;
+        let resolve = |r: &mut RouteRule| {
+            if let Some(target) = r.action.group.as_ref().and_then(|id| group_aliases.get(id)) {
+                r.action.group = Some(target.clone());
             }
         };
         for item in &mut self.items {
@@ -328,6 +340,21 @@ impl Bundle {
                 Item::Node(n) => {
                     if let Some(id) = n.subscription_id.as_ref().and_then(|id| aliases.get(id)) {
                         n.subscription_id = Some(id.clone());
+                    } else if n
+                        .subscription_id
+                        .as_ref()
+                        .is_some_and(|id| !linked_subs.contains(id))
+                    {
+                        // Older senders could include an ID without sharing its definition.
+                        n.subscription_id = None;
+                        n.source = NodeSource::Import;
+                    }
+                    for hop in &mut n.chain_hops {
+                        if let ChainHop::Group(id) = hop
+                            && let Some(target) = group_aliases.get(id)
+                        {
+                            *id = target.clone();
+                        }
                     }
                 }
                 Item::Rule(r) => resolve(r),
@@ -338,17 +365,8 @@ impl Bundle {
     }
     pub fn review(&self, local: &Bundle) -> Vec<ReviewRow> {
         let existing: BTreeMap<_, _> = local.items.iter().map(|i| (i.key(), i)).collect();
-        let node_fps: BTreeMap<_, _> = local
-            .items
-            .iter()
-            .filter_map(|i| {
-                if let Item::Node(n) = i {
-                    Some((n.fingerprint(), n))
-                } else {
-                    None
-                }
-            })
-            .collect();
+        let index = selection::Index::new(self);
+        let targets = self.node_targets(local);
         let urls: BTreeMap<_, _> = local
             .items
             .iter()
@@ -367,28 +385,21 @@ impl Bundle {
                 let key = i.key();
                 let old = existing.get(&key).copied();
                 let same = match i {
-                    Item::Node(n) => {
-                        let other = if let Some(Item::Node(old)) = old {
-                            Some(old)
-                        } else {
-                            node_fps.get(&n.fingerprint()).copied()
-                        };
-                        other.map(|other| {
-                            let mut n = n.clone();
-                            n.id = other.id.clone();
-                            n.sort = other.sort;
-                            if n.subscription_id
-                                .as_ref()
-                                .is_some_and(|id| !known_subs.contains(id))
-                                && other.subscription_id.is_none()
-                                && other.source == NodeSource::Import
-                            {
-                                n.subscription_id = None;
-                                n.source = NodeSource::Import;
-                            }
-                            n == *other
-                        })
-                    }
+                    Item::Node(n) => targets.get(&n.id).map(|&other| {
+                        let mut n = n.clone();
+                        remap_node(&mut n, &targets);
+                        n.sort = other.sort;
+                        if n.subscription_id
+                            .as_ref()
+                            .is_some_and(|id| !known_subs.contains(id))
+                            && other.subscription_id.is_none()
+                            && other.source == NodeSource::Import
+                        {
+                            n.subscription_id = None;
+                            n.source = NodeSource::Import;
+                        }
+                        n == *other
+                    }),
                     Item::Subscription(s) => {
                         let other = if let Some(Item::Subscription(old)) = old {
                             Some(old)
@@ -400,6 +411,12 @@ impl Bundle {
                             s.id = other.id.clone();
                             s == *other
                         })
+                    }
+                    Item::Set(set) => {
+                        old.map(|o| matches!(o, Item::Set(old) if same_set(set, old)))
+                    }
+                    Item::Network(p) => {
+                        old.map(|o| matches!(o, Item::Network(old) if portable_mesh(p) == *old))
                     }
                     Item::Group(g) => old.map(|o| match o {
                         Item::Group(local) => {
@@ -417,15 +434,44 @@ impl Bundle {
                     Some(false) => Difference::Conflict,
                     None => Difference::New,
                 };
+                let row = index.describe(i);
                 ReviewRow {
                     key,
-                    category: i.parts().0,
-                    name: i.parts().3.chars().take(128).collect(),
+                    category: row.category,
+                    name: row.name,
                     difference,
+                    sensitive: row.sensitive,
+                    dependencies: row.dependencies,
+                    references: row.references,
                 }
             })
             .collect()
     }
+
+    // Keep source keys on the wire and in review. Resolve destinations against
+    // the immutable baseline, never against another incoming edit.
+    fn node_targets<'a>(&self, local: &'a Bundle) -> BTreeMap<String, &'a Node> {
+        let mut ids = BTreeMap::new();
+        let mut fingerprints = BTreeMap::new();
+        for item in &local.items {
+            if let Item::Node(n) = item {
+                ids.insert(&n.id, n);
+                fingerprints.insert(n.fingerprint(), n);
+            }
+        }
+        self.items
+            .iter()
+            .filter_map(|item| {
+                let Item::Node(n) = item else {
+                    return None;
+                };
+                ids.get(&n.id)
+                    .or_else(|| fingerprints.get(&n.fingerprint()))
+                    .map(|&old| (n.id.clone(), old))
+            })
+            .collect()
+    }
+
     pub fn merge(
         &self,
         keys: &BTreeSet<String>,
@@ -433,6 +479,106 @@ impl Bundle {
         subs: &mut Vec<Subscription>,
         networks: &mut Vec<MeshProfile>,
         active_mesh: &BTreeSet<String>,
+    ) -> Result<()> {
+        self.validate()?;
+        let local = Self::collect(model, subs, networks, &Category::ALL.into(), false);
+        let mut incoming = self.clone();
+        incoming.resolve_local_ids(&local);
+        let rows = incoming.review(&local);
+        let mut approved = keys.clone();
+        approved.extend(
+            rows.iter()
+                .filter(|r| r.difference == Difference::Identical)
+                .map(|r| r.key.clone()),
+        );
+        let mut required = keys.clone();
+        for row in rows.iter().filter(|r| keys.contains(&r.key)) {
+            if row.dependencies.iter().any(|key| !approved.contains(key)) {
+                return Err(Error::config(
+                    "所选项目缺少必需的节点或规则集，请一并勾选后合并",
+                ));
+            }
+            required.extend(row.dependencies.iter().cloned());
+        }
+        let targets = incoming.node_targets(&local);
+        let mut destinations = BTreeSet::new();
+        let mut fingerprints = BTreeSet::new();
+        let mut expected_sets = BTreeMap::new();
+        let mut required_tags = BTreeSet::new();
+        for item in &incoming.items {
+            if !required.contains(&item.key()) {
+                continue;
+            }
+            if item
+                .group_ids()
+                .any(|id| !local.outbound_names.contains_key(id))
+            {
+                return Err(Error::config(
+                    "引用的出站组不存在、已禁用或名称不唯一，请先在本机配置对应出站组",
+                ));
+            }
+            required_tags.extend(item.rules().iter().flat_map(selection::rule_tags));
+            match item {
+                Item::Set(set) => {
+                    expected_sets.insert(set.tag.clone(), set.clone());
+                }
+                Item::Node(n) => {
+                    let target = targets.get(&n.id).copied().unwrap_or(n);
+                    if model
+                        .node(&n.id)
+                        .is_some_and(|old| !selection::portable_node(old))
+                        || !selection::portable_node(target)
+                        || target.is_chain() != n.is_chain()
+                        || !destinations.insert(&target.id)
+                        || !fingerprints.insert(n.fingerprint())
+                    {
+                        return Err(Error::config(
+                            "多个节点指向同一目标或与本机保留节点冲突，请检查后重试",
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+        for tag in required_tags {
+            if !expected_sets.contains_key(&tag) {
+                let builtin = crate::adapters::default_rule_set(&tag)
+                    .ok_or_else(|| Error::config("请一并选择依赖的规则集"))?;
+                expected_sets.insert(tag, builtin);
+            }
+        }
+        let mut candidate = model.clone();
+        let mut next_subs = subs.clone();
+        let mut next_networks = networks.clone();
+        incoming.apply(
+            keys,
+            &mut candidate,
+            &mut next_subs,
+            &mut next_networks,
+            active_mesh,
+            &targets,
+        )?;
+        for (tag, expected) in expected_sets {
+            if !crate::adapters::resolve_rule_set(&candidate, &tag)
+                .is_some_and(|s| same_set(&s, &expected))
+            {
+                return Err(Error::config(
+                    "本机规则集来源或更新设置与共享配置不一致，请核对后再合并",
+                ));
+            }
+        }
+        (*model, *subs, *networks) = (candidate, next_subs, next_networks);
+        Ok(())
+    }
+
+    fn apply(
+        &self,
+        keys: &BTreeSet<String>,
+        model: &mut AppModel,
+        subs: &mut Vec<Subscription>,
+        networks: &mut Vec<MeshProfile>,
+        active_mesh: &BTreeSet<String>,
+        targets: &BTreeMap<String, &Node>,
     ) -> Result<()> {
         let selected: Vec<_> = self
             .items
@@ -455,27 +601,6 @@ impl Bundle {
                 }
             })
             .collect();
-        let resolves = |rule: &mut RouteRule| -> Result<()> {
-            if let Some(id) = rule.action.group.as_ref()
-                && !model.groups.iter().any(|g| &g.id == id && g.enabled)
-            {
-                let name = self.outbound_names.get(id);
-                let mut groups = model
-                    .groups
-                    .iter()
-                    .filter(|g| g.enabled && Some(&g.name) == name);
-                let dest = groups
-                    .next()
-                    .filter(|_| groups.next().is_none())
-                    .ok_or_else(|| {
-                        Error::config(
-                            "规则引用的出站组不存在或名称不唯一，请先在本机配置对应出站组",
-                        )
-                    })?;
-                rule.action.group = Some(dest.id.clone());
-            }
-            Ok(())
-        };
         let mut extra_rules = Vec::new();
         let mut changed_rules = false;
         for item in selected {
@@ -508,6 +633,14 @@ impl Bundle {
                         if old.provider != p.provider {
                             return Err(Error::config("同一组网标识对应不同类型，无法合并"));
                         }
+                        if p.provider == MeshProvider::Tailscale
+                            && old.control_url != value.control_url
+                        {
+                            return Err(Error::config(
+                                "不能通过共享配置更改已保存组网的控制端，请在本机修改",
+                            ));
+                        }
+                        value.easytier.acl = old.easytier.acl.clone();
                         value.auto_reconnect = old.auto_reconnect;
                         value.easytier.device = old.easytier.device.clone();
                         value.easytier.listeners = old.easytier.listeners.clone();
@@ -533,13 +666,13 @@ impl Bundle {
                         value.exit_routing = old.exit_routing;
                         value.port_forwards = old.port_forwards.clone();
                         value.service_forwards = old.service_forwards.clone();
-                        let synced_tags = value.tailscale.advertise_tags.clone();
-                        let synced_ssh = value.tailscale.ssh_server.clone();
-                        value.tailscale = super::super::TailscaleOptions {
-                            advertise_tags: synced_tags,
-                            ssh_server: synced_ssh,
-                            ..old.tailscale.clone()
-                        };
+                        let tags = value.tailscale.advertise_tags;
+                        value.tailscale = old.tailscale.clone();
+                        if p.provider == MeshProvider::Tailscale
+                            && !value.tailscale.ssh_server.enabled
+                        {
+                            value.tailscale.advertise_tags = tags;
+                        }
                         value.validate()?;
                         *old = value;
                     } else {
@@ -556,14 +689,23 @@ impl Bundle {
                     }
                 }
                 Item::Set(s) => {
-                    upsert(&mut model.routing.rule_sets, s.clone(), |v| v.tag == s.tag);
+                    let mut set = s.clone();
+                    if let Some(old) = model.routing.rule_sets.iter().find(|v| v.tag == s.tag) {
+                        set.id = old.id.clone();
+                    } else if model
+                        .routing
+                        .rule_sets
+                        .iter()
+                        .any(|other| other.id == set.id)
+                    {
+                        set.id.clear();
+                    }
+                    set.ensure_id();
+                    upsert(&mut model.routing.rule_sets, set, |v| v.tag == s.tag);
                     changed_rules = true;
                 }
                 Item::Group(g) => {
                     let mut group = g.clone();
-                    for r in &mut group.rules {
-                        resolves(r)?;
-                    }
                     // Import the group's metadata and incoming rules, retaining local-only children.
                     if let Some(old) = model.routing.rule_groups.iter().find(|v| v.id == g.id) {
                         let ids: BTreeSet<_> = group.rules.iter().map(|r| r.id.clone()).collect();
@@ -576,7 +718,6 @@ impl Bundle {
                 }
                 Item::Rule(r) => {
                     let mut r = r.clone();
-                    resolves(&mut r)?;
                     r.preset_managed = Some(false);
                     if let Some(old) = model.routing.rules.iter_mut().find(|v| v.id == r.id) {
                         *old = r
@@ -602,9 +743,14 @@ impl Bundle {
             }
             crate::route::transfer::export(model, &crate::route::transfer::ExportScope::All)?;
         }
+        let mut new_nodes = Vec::new();
+        let mut group_chains = Vec::new();
+        let mut changed = BTreeSet::new();
         for mut n in adds {
             if let Some(id) = &n.subscription_id
-                && !subs.iter().any(|s| &s.id == id)
+                && !subs
+                    .iter()
+                    .any(|s| &s.id == id && sub_urls.get(id).is_none_or(|url| &s.url == *url))
             {
                 n.subscription_id = sub_urls
                     .get(id)
@@ -614,22 +760,80 @@ impl Bundle {
                     n.source = NodeSource::Import;
                 }
             }
-            let index = model.nodes.iter().position(|v| v.id == n.id).or_else(|| {
-                model
-                    .nodes
-                    .iter()
-                    .position(|v| v.fingerprint() == n.fingerprint())
-            });
-            if let Some(index) = index {
-                let old = &mut model.nodes[index];
+            remap_node(&mut n, targets);
+            changed.insert(n.id.clone());
+            if let Some(old) = model.node_mut(&n.id) {
                 n.sort = old.sort;
-                n.id = old.id.clone();
                 *old = n;
+            } else if matches!(n.chain_hops.first(), Some(ChainHop::Group(_))) {
+                // Never automatically attach a chain to a group it can reach.
+                group_chains.push(n);
             } else {
-                model.add_nodes([n]);
+                new_nodes.push(n);
             }
         }
+        if changed.is_empty() {
+            return Ok(());
+        }
+        let count = new_nodes.len();
+        if model.add_nodes(new_nodes) != count {
+            return Err(Error::config("共享节点与本机节点重复，请重新核对"));
+        }
+        for mut chain in group_chains {
+            chain.sort = model.nodes.len() as i64;
+            model.nodes.push(chain);
+        }
+        // The wire has already checked hop structure. Validate the mapped graph
+        // once as a batch instead of cloning the whole model for every draft.
+        model.validate_chain_graph()?;
+        for n in model.nodes.iter().filter(|n| n.is_chain()) {
+            if !changed.contains(&n.id)
+                && !n
+                    .chain_hops
+                    .iter()
+                    .any(|hop| matches!(hop, ChainHop::Node(id) if changed.contains(id)))
+            {
+                continue;
+            }
+            if let Some(ChainHop::Group(id)) = n.chain_hops.first()
+                && !model.group(id).is_some_and(|g| {
+                    g.enabled
+                        && g.members.iter().any(|member| {
+                            model.node(member).is_some_and(|m| m.enabled)
+                                && model.chain_entry_allows(&n.chain_hops, member)
+                        })
+                })
+            {
+                return Err(Error::config(
+                    "代理链首跳出站组没有可用成员，请先调整本机出站组",
+                ));
+            }
+            model
+                .validate_chain_transports(&n.chain_hops)
+                .map_err(|_| Error::config("代理链跳点的传输方式不兼容，请检查 UDP 转发设置"))?;
+        }
         Ok(())
+    }
+}
+
+fn same_set(a: &RuleSet, b: &RuleSet) -> bool {
+    a.tag == b.tag
+        && a.url == b.url
+        && a.format == b.format
+        && a.download_detour == b.download_detour
+        && a.update_interval_hours == b.update_interval_hours
+}
+
+fn remap_node(node: &mut Node, targets: &BTreeMap<String, &Node>) {
+    if let Some(target) = targets.get(&node.id) {
+        node.id = target.id.clone();
+    }
+    for hop in &mut node.chain_hops {
+        if let ChainHop::Node(id) = hop
+            && let Some(target) = targets.get(id)
+        {
+            *id = target.id.clone();
+        }
     }
 }
 fn upsert<T>(list: &mut Vec<T>, value: T, matches: impl Fn(&T) -> bool) {
@@ -773,7 +977,7 @@ mod tests {
             panic!("expected a network")
         };
         assert_eq!(shared.tailscale.advertise_tags, vec!["tag:server"]);
-        assert_eq!(shared.tailscale.ssh_server, source.tailscale.ssh_server);
+        assert_eq!(shared.tailscale.ssh_server, Default::default());
         assert!(shared.tailscale.auth_key.0.is_empty());
         assert!(shared.tailscale.control_proxy.0.is_empty());
         assert!(!shared.tailscale.allow_inbound);
@@ -793,7 +997,7 @@ mod tests {
             .unwrap();
         let merged = &local_list[0].tailscale;
         assert_eq!(merged.advertise_tags, vec!["tag:server"]);
-        assert_eq!(merged.ssh_server, source.tailscale.ssh_server);
+        assert_eq!(merged.ssh_server, Default::default());
         assert_eq!(merged.auth_key.0, "tskey-auth-fixture-local");
         assert_eq!(merged.control_proxy.0, "socks5://127.0.0.1:1080");
         assert_eq!(merged.taildrop_directory, local_taildrop);

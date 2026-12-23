@@ -125,7 +125,10 @@ pub(super) enum Command {
     DeleteService(String, ServiceForward),
     LoginMesh(String),
     LogoutMesh(String),
+    MeshPermissions(String),
     ShareMesh(String),
+    PairMeshPeer(String, String),
+    RequestMeshConfig(String, String),
     ShowVpnPortalConfig(String),
     ReceiveFromPeer(String, String),
     ProbePeer(String, String),
@@ -139,6 +142,138 @@ pub(super) enum Command {
     DeleteMesh(String),
     DeleteVersion(xrose_core::model::CoreKind, String),
     DeleteMcpGrant(String),
+}
+
+impl Command {
+    /// Returns whether executing this command must wait for an in-flight core
+    /// start, stop, or reload to finish. Pure UI actions, mesh actions, and
+    /// model edits that persist via `mark_dirty()` stay available so rapid
+    /// edits coalesce into the next hot reload instead of stalling menus.
+    pub(super) fn requires_core_idle(&self) -> bool {
+        match self {
+            Self::SelectNode(_, _)
+            | Self::SelectWorkMode(_)
+            | Self::SelectMeshExit(_, _)
+            | Self::SetDefaultOutbound(_)
+            | Self::SetGroupSwitchMode(_, _)
+            | Self::DeleteOutboundGroup(_)
+            | Self::ValidateConfig
+            | Self::SetRuleSetSource(_)
+            | Self::EditRuleSetSource
+            | Self::CloseConnections
+            | Self::UninstallHelper
+            | Self::DeleteVersion(_, _)
+            | Self::TestNode(_)
+            | Self::DownloadNode(_)
+            | Self::TestExit(_)
+            | Self::DownloadExit(_)
+            | Self::TestReachability(_)
+            | Self::BatchHttp(_)
+            | Self::BatchDownload(_)
+            | Self::BatchReachability(_)
+            | Self::CheckGroupReachability => true,
+
+            Self::ShareLogs(_, _)
+            | Self::ImportConfig
+            | Self::ImportRoute
+            | Self::ExportRoute(_)
+            | Self::SelectRuleOutbound(_)
+            | Self::SelectDiagnosticOutbound(_)
+            | Self::SelectFailedBatchOutbound(_)
+            | Self::EditOutboundGroup(_)
+            | Self::OpenGroupSwitchSettings(_)
+            | Self::NodeOutboundGroups(_)
+            | Self::BuildChainFromNode(_)
+            | Self::PickChainHop(_, _)
+            | Self::EditNode(_)
+            | Self::HealthDetails(_, _)
+            | Self::SetNodeEnabled(_, _)
+            | Self::ExitDetails(_)
+            | Self::CopyLink(_)
+            | Self::ShowQr(_)
+            | Self::DeleteNode(_)
+            | Self::DeleteNodes(_)
+            | Self::BatchNodes
+            | Self::CleanNodes
+            | Self::EditRule(_, _)
+            | Self::MoveRule(_, _, _)
+            | Self::AssignRule(_, _)
+            | Self::DeleteRule(_)
+            | Self::RenameGroup(_)
+            | Self::EnableGroup(_)
+            | Self::MoveGroup(_, _)
+            | Self::DeleteGroup(_)
+            | Self::EditSubscription(_)
+            | Self::DeleteSubscription(_)
+            | Self::SubscriptionIntervalSettings
+            | Self::CleanExpiredSubscriptions
+            | Self::SetDefaultDns(_)
+            | Self::DeleteDns(_)
+            | Self::DeleteHost(_)
+            | Self::BlockConnection(_, _)
+            | Self::AddFailedSuffixRule(_, _)
+            | Self::AddFailedKindRule(_, _, _)
+            | Self::CopyFailedHost(_)
+            | Self::TestFailedTarget(_)
+            | Self::DismissFailedConnection(_)
+            | Self::OpenRecordingDir
+            | Self::ClearRecording
+            | Self::ClearTrafficStatistics
+            | Self::ClearLogs
+            | Self::EditMesh(_)
+            | Self::EditForward(_, _)
+            | Self::DeleteForward(_, _)
+            | Self::EditService(_, _)
+            | Self::DeleteService(_, _)
+            | Self::LoginMesh(_)
+            | Self::LogoutMesh(_)
+            | Self::MeshPermissions(_)
+            | Self::ShareMesh(_)
+            | Self::PairMeshPeer(_, _)
+            | Self::RequestMeshConfig(_, _)
+            | Self::ShowVpnPortalConfig(_)
+            | Self::ReceiveFromPeer(_, _)
+            | Self::ProbePeer(_, _)
+            | Self::AddPeerForward(_, _)
+            | Self::MeshSshConnect(_, _)
+            | Self::MeshSshSettings(_, _)
+            | Self::MeshSendFiles(_, _)
+            | Self::MeshOpenRemoteDesktop(_, _)
+            | Self::MeshRemoteDesktopSettings(_, _)
+            | Self::MeshWakePeer(_, _)
+            | Self::DeleteMesh(_)
+            | Self::DeleteMcpGrant(_) => false,
+        }
+    }
+}
+
+fn core_busy_menu_hint(
+    phase: xrose_core::core::ProcessPhase,
+    lang: xrose_core::settings::Language,
+) -> SharedString {
+    use xrose_core::core::ProcessPhase;
+    match phase {
+        ProcessPhase::Starting => tr(
+            lang,
+            "内核启动中，部分操作暂不可用",
+            "Starting Core; some actions are unavailable",
+        ),
+        ProcessPhase::Stopping => tr(
+            lang,
+            "内核停止中，部分操作暂不可用",
+            "Stopping Core; some actions are unavailable",
+        ),
+        ProcessPhase::Running => tr(
+            lang,
+            "正在重载内核，部分操作暂不可用",
+            "Reloading Core; some actions are unavailable",
+        ),
+        ProcessPhase::Stopped | ProcessPhase::Failed => tr(
+            lang,
+            "内核处理中，部分操作暂不可用",
+            "Core is busy; some actions are unavailable",
+        ),
+    }
 }
 
 pub(super) fn builder(
@@ -226,23 +361,14 @@ impl AppView {
         let view = cx.entity().downgrade();
         let lang = self.lang();
         let busy = |key: &str| self.snapshot.busy.iter().any(|s| s == key);
+        let core_busy = busy("core");
+        let blocked_by_core = std::cell::Cell::new(false);
         let add = |zh, en, enabled, command: Command| {
-            let available = !busy("core")
-                || matches!(
-                    &command,
-                    Command::CopyLink(_)
-                        | Command::ShowQr(_)
-                        | Command::BatchNodes
-                        | Command::ClearLogs
-                        | Command::ShareLogs(..)
-                        | Command::OpenRecordingDir
-                        | Command::ClearRecording
-                        | Command::ClearTrafficStatistics
-                        | Command::CopyFailedHost(_)
-                        | Command::DismissFailedConnection(_)
-                        | Command::SelectFailedBatchOutbound(_)
-                );
-            item(&view, tr(lang, zh, en), enabled && available, command)
+            let core_blocked = core_busy && command.requires_core_idle();
+            if enabled && core_blocked {
+                blocked_by_core.set(true);
+            }
+            item(&view, tr(lang, zh, en), enabled && !core_blocked, command)
         };
         let share_items = |menu: PopupMenu, target: ShareTarget| {
             menu.separator()
@@ -323,10 +449,33 @@ impl AppView {
                         Command::LoginMesh(id.clone()),
                     ));
                 }
+                let pairing_seconds = self
+                    .snapshot
+                    .mesh_trust
+                    .windows
+                    .get(&id)
+                    .copied()
+                    .unwrap_or_default();
+                let permissions_label = if pairing_seconds > 0 {
+                    format!(
+                        "{} · {}",
+                        tr(lang, "设备权限…", "Device permissions…"),
+                        super::mesh_trust::remaining(lang, pairing_seconds)
+                    )
+                    .into()
+                } else {
+                    tr(lang, "设备权限…", "Device permissions…")
+                };
                 menu = menu
                     .item(item(
                         &view,
-                        tr(lang, "共享配置…", "Share configuration…"),
+                        permissions_label,
+                        true,
+                        Command::MeshPermissions(id.clone()),
+                    ))
+                    .item(item(
+                        &view,
+                        tr(lang, "临时共享码…", "Temporary sharing code…"),
                         state.is_some_and(|s| s.phase == MeshPhase::Connected),
                         Command::ShareMesh(id.clone()),
                     ))
@@ -424,11 +573,15 @@ impl AppView {
                     true,
                     Command::MeshSshSettings(profile_id.clone(), peer_id.clone()),
                 ));
-                if provider == xrose_core::mesh::MeshProvider::Tailscale && active && peer.online {
+                if provider == xrose_core::mesh::MeshProvider::Tailscale
+                    && active
+                    && peer.online
+                    && peer.can_receive_files
+                {
                     menu = menu.item(item(
                         &view,
                         tr(lang, "发送文件 (Taildrop)…", "Send files (Taildrop)…"),
-                        true,
+                        !busy("mesh-file-send"),
                         Command::MeshSendFiles(profile_id.clone(), peer_id.clone()),
                     ));
                 }
@@ -462,9 +615,24 @@ impl AppView {
                     ));
                 }
                 if peer.online && peer.xrose.is_some() {
+                    if peer.xrose.as_ref().is_some_and(|h| h.trust_version > 0) {
+                        menu = menu
+                            .item(item(
+                                &view,
+                                tr(lang, "配对设备…", "Pair device…"),
+                                self.can_start_mesh_trust(&profile_id, &peer_id, true),
+                                Command::PairMeshPeer(profile_id.clone(), peer_id.clone()),
+                            ))
+                            .item(item(
+                                &view,
+                                tr(lang, "请求配置…", "Request configuration…"),
+                                self.can_start_mesh_trust(&profile_id, &peer_id, false),
+                                Command::RequestMeshConfig(profile_id.clone(), peer_id.clone()),
+                            ));
+                    }
                     menu = menu.item(item(
                         &view,
-                        tr(lang, "接收配置", "Receive config"),
+                        tr(lang, "接收临时共享…", "Receive temporary share…"),
                         true,
                         Command::ReceiveFromPeer(profile_id.clone(), peer_id.clone()),
                     ));
@@ -535,13 +703,8 @@ impl AppView {
                 ];
                 for (mode, zh, en) in modes {
                     menu = menu.item(
-                        add(
-                            zh,
-                            en,
-                            !busy("core"),
-                            Command::SetGroupSwitchMode(id.clone(), mode),
-                        )
-                        .checked(current == mode),
+                        add(zh, en, true, Command::SetGroupSwitchMode(id.clone(), mode))
+                            .checked(current == mode),
                     );
                 }
                 menu = menu.separator().item(add(
@@ -725,7 +888,6 @@ impl AppView {
                     || busy("download")
                     || busy("reachability")
                     || busy("auto-probe")
-                    || busy("core")
                     || busy("mesh");
                 let exit_key = target.key();
                 let is_expanded = self.expanded_node.as_deref() == Some(exit_key.as_str());
@@ -737,7 +899,7 @@ impl AppView {
                                 add(
                                     "切换为本机直连",
                                     "Switch to Direct",
-                                    !selected && !busy("core"),
+                                    !selected,
                                     Command::SelectWorkMode(WorkMode::Direct),
                                 )
                                 .checked(selected),
@@ -764,7 +926,6 @@ impl AppView {
                             .is_some_and(|p| p.online);
                         let can_activate = !selected
                             && (online || target_matches)
-                            && !busy("core")
                             && !busy("mesh")
                             && !busy("mesh-exit");
                         menu = menu
@@ -829,7 +990,7 @@ impl AppView {
                     menu = menu.item(add(
                         "恢复代理模式",
                         "Resume proxy mode",
-                        !busy("core"),
+                        true,
                         Command::SelectWorkMode(WorkMode::Proxy),
                     ));
                 }
@@ -845,8 +1006,7 @@ impl AppView {
                 let testing = busy("latency")
                     || busy("download")
                     || busy("reachability")
-                    || busy("auto-probe")
-                    || busy("core");
+                    || busy("auto-probe");
                 let usable = self
                     .snapshot
                     .model
@@ -869,8 +1029,7 @@ impl AppView {
                             && node.enabled
                             && usable
                             && !offline_exit
-                            && group.is_some_and(|g| g.enabled && g.manually_selectable())
-                            && !busy("core");
+                            && group.is_some_and(|g| g.enabled && g.manually_selectable());
                         (
                             "设为本组选用节点",
                             "Use in this group",
@@ -885,8 +1044,7 @@ impl AppView {
                                 .snapshot
                                 .selected_node(active_group.as_deref())
                                 .is_some_and(|n| n.id == id);
-                        let can_activate =
-                            !selected && node.enabled && !offline_exit && !busy("core");
+                        let can_activate = !selected && node.enabled && !offline_exit;
                         (
                             "激活此出口",
                             "Activate exit",
@@ -910,8 +1068,7 @@ impl AppView {
                                 g.enabled
                                     && g.manually_selectable()
                                     && g.members.iter().any(|m| m == &id)
-                            })
-                            && !busy("core");
+                            });
                         (
                             "激活此节点",
                             "Activate node",
@@ -931,23 +1088,18 @@ impl AppView {
                         .checked(selected),
                     )
                     .separator()
-                    .item(add(
-                        "编辑",
-                        "Edit",
-                        !busy("core"),
-                        Command::EditNode(id.clone()),
-                    ))
+                    .item(add("编辑", "Edit", true, Command::EditNode(id.clone())))
                     .item(add(
                         "所属出站组…",
                         "Outbound group membership…",
-                        !busy("core"),
+                        true,
                         Command::NodeOutboundGroups(id.clone()),
                     ));
                 if !is_chain {
                     menu = menu.item(add(
                         "以此构建代理链…",
                         "Build proxy chain…",
-                        !busy("core"),
+                        true,
                         Command::BuildChainFromNode(id.clone()),
                     ));
                 }
@@ -997,7 +1149,7 @@ impl AppView {
                     } else {
                         "Enable node"
                     },
-                    !busy("core") && !running,
+                    !running,
                     Command::SetNodeEnabled(id.clone(), !node.enabled),
                 ));
                 if !is_chain {
@@ -1014,7 +1166,7 @@ impl AppView {
                     } else {
                         "Delete node"
                     },
-                    !busy("core") && chain_refs.is_empty(),
+                    chain_refs.is_empty(),
                     Command::DeleteNode(id),
                 ));
                 if !chain_refs.is_empty() {
@@ -1030,7 +1182,6 @@ impl AppView {
                     || busy("download")
                     || busy("reachability")
                     || busy("auto-probe")
-                    || busy("core")
                     || busy("mesh");
                 menu = menu
                     .item(add(
@@ -1116,8 +1267,8 @@ impl AppView {
                 }
             }
             MenuTarget::RoutingRules => {
-                let file_ready = !busy("route-file") && !busy("core");
-                let validate_ready = !busy("validate") && !busy("core");
+                let file_ready = !busy("route-file");
+                let validate_ready = !busy("validate");
                 menu = menu
                     .item(add(
                         "导入规则文件…",
@@ -1164,12 +1315,11 @@ impl AppView {
                 let Some(index) = rules.iter().position(|r| r.id == id) else {
                     return menu;
                 };
-                let can_edit = !busy("core");
                 menu = menu
                     .item(add(
                         "编辑规则",
                         "Edit rule",
-                        can_edit,
+                        true,
                         Command::EditRule(id.clone(), group.clone()),
                     ))
                     .separator()
@@ -1193,14 +1343,14 @@ impl AppView {
                         sub = sub.item(item(
                             &sub_view,
                             g.name.clone().into(),
-                            can_edit && group.as_deref() != Some(&g.id),
+                            group.as_deref() != Some(&g.id),
                             Command::AssignRule(sub_id.clone(), Some(g.id.clone())),
                         ));
                     }
                     sub.separator().item(item(
                         &sub_view,
                         tr(lang, "未分组 / 预设", "Ungrouped / preset"),
-                        can_edit && group.is_some(),
+                        group.is_some(),
                         Command::AssignRule(sub_id.clone(), None),
                     ))
                 });
@@ -1372,7 +1522,7 @@ impl AppView {
                 }
             }
             MenuTarget::FailedConnectionRow(record) => {
-                let can_rule = !busy("failed-rule") && !busy("core");
+                let can_rule = !busy("failed-rule");
                 let id = record.id;
                 let proxy_action = RouteAction {
                     kind: xrose_core::model::RouteActionKind::Proxy,
@@ -1593,6 +1743,11 @@ impl AppView {
                 ));
             }
         }
+        if blocked_by_core.get() {
+            menu = menu
+                .separator()
+                .label(core_busy_menu_hint(self.snapshot.process.phase, lang));
+        }
         menu
     }
 
@@ -1636,7 +1791,6 @@ impl AppView {
                     && !busy("download")
                     && !busy("reachability")
                     && !busy("auto-probe")
-                    && !busy("core")
                     && !busy("mesh")
             }
             Command::TestReachability(target) => {
@@ -1651,7 +1805,6 @@ impl AppView {
                     && !busy("download")
                     && !busy("reachability")
                     && !busy("auto-probe")
-                    && !busy("core")
             }
             Command::SelectNode(group_id, node_id) => {
                 self.snapshot.model.node(node_id).is_some_and(|n| {
@@ -1701,9 +1854,7 @@ impl AppView {
             | Command::DownloadNode(id)
             | Command::DeleteNode(id) => self.snapshot.model.node(id).is_some(),
             Command::PickChainHop(index, _) => *index < self.chain_form.hops.len(),
-            Command::SetGroupSwitchMode(id, _) => {
-                !busy("core") && self.snapshot.model.group(id).is_some()
-            }
+            Command::SetGroupSwitchMode(id, _) => self.snapshot.model.group(id).is_some(),
             Command::OpenGroupSwitchSettings(id) => self.snapshot.model.group(id).is_some(),
             Command::EditRule(id, _)
             | Command::DeleteRule(id)
@@ -1758,46 +1909,11 @@ impl AppView {
         if !exists {
             return;
         }
-        if !matches!(
-            &command,
-            Command::CopyLink(_)
-                | Command::ShowQr(_)
-                | Command::BatchNodes
-                | Command::ClearLogs
-                | Command::ShareLogs(..)
-                | Command::OpenRecordingDir
-                | Command::ClearRecording
-                | Command::ClearTrafficStatistics
-                | Command::EditForward(_, _)
-                | Command::DeleteForward(_, _)
-                | Command::EditService(_, _)
-                | Command::DeleteService(_, _)
-                | Command::ReceiveFromPeer(_, _)
-                | Command::ProbePeer(_, _)
-                | Command::AddPeerForward(_, _)
-                | Command::MeshSshConnect(_, _)
-                | Command::MeshSshSettings(_, _)
-                | Command::MeshSendFiles(_, _)
-                | Command::MeshOpenRemoteDesktop(_, _)
-                | Command::MeshRemoteDesktopSettings(_, _)
-                | Command::MeshWakePeer(_, _)
-        ) && busy("core")
-        {
+        if command.requires_core_idle() && busy("core") {
             return;
         }
         if matches!(&command, Command::DeleteNodes(_))
             && (busy("latency") || busy("download") || busy("auto-probe"))
-        {
-            return;
-        }
-        if matches!(
-            &command,
-            Command::EditNode(_)
-                | Command::DeleteNode(_)
-                | Command::TestNode(_)
-                | Command::SetNodeEnabled(_, _)
-                | Command::DownloadNode(_)
-        ) && busy("core")
         {
             return;
         }
@@ -2018,7 +2134,7 @@ impl AppView {
                 self.prompt_send_taildrop_files(profile_id, peer_id, window, cx);
             }
             Command::MeshOpenRemoteDesktop(profile_id, peer_id) => {
-                self.service.mesh_open_remote_desktop(&profile_id, &peer_id);
+                self.trigger_peer_desktop(profile_id, peer_id, window, cx);
             }
             Command::MeshRemoteDesktopSettings(profile_id, peer_id) => {
                 self.open_remote_desktop_dialog(profile_id, peer_id, window, cx);
@@ -2036,8 +2152,17 @@ impl AppView {
                     self.service.toast(ToastLevel::Error, e.to_string());
                 }
             }
+            Command::MeshPermissions(id) => {
+                self.open_mesh_permissions(id, window, cx);
+            }
             Command::ShareMesh(id) => {
                 self.open_mesh_share_dialog(id, window, cx);
+            }
+            Command::PairMeshPeer(profile, peer) => {
+                self.start_mesh_trust(profile, peer, true, window, cx);
+            }
+            Command::RequestMeshConfig(profile, peer) => {
+                self.start_mesh_trust(profile, peer, false, window, cx);
             }
             Command::ShowVpnPortalConfig(id) => {
                 self.open_vpn_portal_dialog(&id, window, cx);
