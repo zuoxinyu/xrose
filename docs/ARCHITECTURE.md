@@ -110,8 +110,10 @@
 - **自动重连与出口选择**：重连监控（`service/mesh_reconnect.rs`）在提权助手恢复后按网络类型串行恢复会话并重新校验共存路由。`service/mesh_mode.rs` 使用临时组网配置选择系统出口，在组网与 TUN 启动成功后提交工作模式与目标；失败恢复原会话，退出组网模式时恢复已保存的分流出口与代理设置。系统出口选择不修改出站组成员或选择。
 - **远端出口分流与遥测**：`service/mesh_gateway.rs` 为 `ExitRoutingMode::Rules` 启动独立内核进程，将活动配置按代理模式编译，使用随机认证的回环 SOCKS 入站，隔离 TUN、系统代理、PAC 与 API 端口。EasyTier 通过用户态 IPv4/IPv6 双栈 `tokio-smoltcp` 网关转发（`easytier_exit` 与 `easytier_gateway`），Tailscale 通过端点路由接入；远端主机处于直连或组网模式时，出口服务仍按自己的策略运行。工作进程同时汇总双后端对端遥测（P2P/中继路径、隧道协议、端点、中继区域、延迟、丢包率、NAT 类型与收发字节）。
 - **运行边界**：EasyTier 策略出口分流支持 IPv4 与 IPv6 TCP/UDP，不支持 ICMP，单包上限 8192 字节，IPv6 策略入口严格丢弃扩展头并拒收 RFC 8200 零校验和 UDPv6 报文；Rules 模式在网关就绪前注入 `xrose-exit-startup` 临时 ACL 并在运行期保持关闭入站 KCP/QUIC 加速。同一网络配置只有一个出口网关，远端策略正在引用该网关时，不能让系统出口与分流出口指向不同设备。Xray 出口策略进程暂不支持与本机 TUN/组网模式同时运行，服务明确拒绝该组合；sing-box 可并行运行。
-- **设备发现、远程协同与配置共享**：使用版本化 TCP 协议仅向已连接网络的成员发送握手，并在主机本地运行 TailRemote 时附带广播端口（`tailremote_port`）；共享码模式使用挑战应答，无认证模式通过 Noise NN 临时密钥协商传输本次共享数据密钥。预览在内存中完成，确认时以单次 SQLite 事务写入加密配置，协议本身、共享码与预览不落库；本地隐私或基础设施字段（如静态地址、监听、门户、私钥与 Auth Key）不参与跨端覆写。
-- **终端 SSH、Taildrop 进度与可选 TailRemote**：`system/terminal.rs` 验证主机与用户名后唤起 OS 默认终端连接 EasyTier / Tailscale 设备，单设备 SSH 偏好与自定义远程桌面 URL 经 ChaCha20-Poly1305 加密保存于 `mesh_peer_prefs`；Tailscale worker 通过双向 gRPC 流式调用 `SendTaildropFiles`、`SubscribeTaildropInbox`、`CancelTaildropReceiving` 与 `MarkTaildropInboxRead` 汇报字节进度并支持取消与默认下载目录 `Downloads/Taildrop`；`tailremote.rs` 按需下载校验 GitHub Release 中的官方可执行文件，以 CLI 子命令与浏览器 URL 驱动主机状态与唤醒；HTTP 直连远程桌面由 `TailRemoteBridgeManager` 在本地 `127.0.0.1` 自动拉起带 `Host`/`Origin` 重写与按对端 Cookie 隔离的临时桥接监听。
+- **设备发现与配对**：[发现服务](../crates/xrose-core/src/service/mesh_discovery.rs) 对 EasyTier 使用同族 IPv4 / IPv6 源地址，Tailscale 回环中继使用每工作进程独立凭据，区分网络实例、会话代次和配对 ID。`Hello` 仅作能力提示。[受保护通道](../crates/xrose-core/src/mesh/trust/mod.rs) 将显式限时配对（Noise XX、双方核对）与持有固定公钥的重连（Noise XK）分离。连接认证、确认等待与业务请求独立限额；网络或助手换代使旧连接失效。
+- **授权与共享**：[AppService](../crates/xrose-core/src/service/mesh_trust.rs) 管理单次确认、按方向授权、拒绝和撤销。设备记录与定向发布引用保存在[独立认证密文库](../crates/xrose-core/src/storage/mesh_trust.rs)中，绑定数据目录实例和用途，不允许兼容明文回退，不参加配置备份、共享或 MCP。按来源配置档读取并复核选择及依赖摘要；接收端复用本地预览与事务合并。共享码仅作十分钟可重试的兼容方式，旧端公开接收须显式选择。
+- **终端和桌面**：SSH 与 TailRemote 使用本机确认的目标，操作前重新检查设备、端口和连接代次。偏好只预填参数，无凭据地址才可持久化。HTTP 直连的浏览器回环桥接保留站点改写和 Cookie 隔离；不代替 TailRemote 登录，不自动打开直连服务。
+- **Taildrop**：原生收发仍由 Tailscale 的 gRPC 流完成。受控路径在[收件模块](../crates/xrose-core/src/mesh/inbox.rs)按平台、固定组件及提权助手修订执行 P0 准入检查，未验证时不开放。该路径由普通进程审批与最终无覆盖提交，特权工作进程管理隔离暂存区；双方使用不透明项 ID 和有界 IPC 交接，传输前批准清单，按实际字节流校验摘要。详见[实施计划与验证门槛](PLAN.MESH-TRUST.md)。
 
 完整权限、路由隔离与构建细节见 [异地组网文档](MESH.md)。
 

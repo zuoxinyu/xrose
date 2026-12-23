@@ -39,7 +39,7 @@
 
 ## Highlights
 
-- **Mesh Networking Alongside Proxy**: Built-in EasyTier and Tailscale run together with the proxy, with route and DNS conflicts between them resolved automatically. Supports both inbound access and outbound exits, with port forwarding, file transfer, config sharing between devices, and optional remote desktop.
+- **Mesh Networking Alongside Proxy**: Built-in EasyTier and Tailscale run together with the proxy, with route and DNS conflicts between them resolved automatically. Supports both inbound access and outbound exits, with port forwarding, file transfer, device pairing and per-device configuration sharing, and optional remote desktop.
 - **Native Desktop Experience**: A native Rust app with low resource usage, translucent window effects on each platform, and a tray flyout for quick actions.
 - **Useful Without Any Node**: Ships with a bundled core and rule sets. Out of the box you can view live connections and per-app traffic, block ads, use encrypted DNS, and track traffic history.
 - **Broad Protocol Support**: Works with both the sing-box and Xray cores and supports mainstream proxy and VPN protocols. Changes take effect automatically. See [Protocol Support](docs/PROTOCOLS.md) for the full list.
