@@ -276,6 +276,23 @@ fn core_busy_menu_hint(
     }
 }
 
+/// Extracts a tracked action menu only when it differs from `keep_menu`.
+///
+/// `PopupMenu` builders and item click callbacks execute while the active
+/// `PopupMenu` entity is leased by GPUI. Keeping `keep_menu` avoids dismissing
+/// a menu currently being rebuilt, while clearing `action_menu` before running
+/// an item command prevents re-entrant updates on a self-dismissing menu.
+fn take_superseded_menu<T>(
+    slot: &mut Option<T>,
+    keep_menu: Option<EntityId>,
+    id_of: impl FnOnce(&T) -> EntityId,
+) -> Option<T> {
+    let should_keep = slot
+        .as_ref()
+        .is_some_and(|menu| Some(id_of(menu)) == keep_menu);
+    if should_keep { None } else { slot.take() }
+}
+
 pub(super) fn builder(
     view: WeakEntity<AppView>,
     target: MenuTarget,
@@ -286,14 +303,7 @@ pub(super) fn builder(
         };
         let handle = cx.entity().downgrade();
         view.update(cx, |this, cx| {
-            if this.node_selector.is_some()
-                || this
-                    .action_menu
-                    .as_ref()
-                    .is_some_and(|old| old.entity_id() != handle.entity_id())
-            {
-                this.dismiss_action_menu(cx);
-            }
+            this.dismiss_popovers_except_menu(Some(handle.entity_id()), cx);
             this.action_menu = Some(handle);
             this.build_menu(target.clone(), menu, window, cx)
         })
@@ -311,6 +321,11 @@ fn item(
         .disabled(!enabled)
         .on_click(move |_, window, cx| {
             let _ = view.update(cx, |this, cx| {
+                // `PopupMenu::activate` runs this handler while the menu entity
+                // is leased and dismisses the menu chain upon return. Clear the
+                // tracked handle first so commands that open dialogs or navigate
+                // do not re-enter the leased `PopupMenu`.
+                this.action_menu = None;
                 this.run_command(command.clone(), false, window, cx)
             });
         })
@@ -333,6 +348,14 @@ impl AppView {
     }
 
     pub(super) fn dismiss_action_menu(&mut self, cx: &mut Context<Self>) {
+        self.dismiss_popovers_except_menu(None, cx);
+    }
+
+    fn dismiss_popovers_except_menu(
+        &mut self,
+        keep_menu: Option<EntityId>,
+        cx: &mut Context<Self>,
+    ) {
         if self.node_selector.take().is_some() {
             cx.notify();
         }
@@ -345,8 +368,14 @@ impl AppView {
         if std::mem::take(&mut self.nodes_policy_popover_open) {
             cx.notify();
         }
-        if let Some(menu) = self.action_menu.take() {
-            let _ = menu.update(cx, |_, cx| cx.emit(DismissEvent));
+        if let Some(menu) =
+            take_superseded_menu(&mut self.action_menu, keep_menu, |menu| menu.entity_id())
+        {
+            // Defer `DismissEvent` until the current GPUI update finishes so it
+            // never collides with an active `PopupMenu` lease on the call stack.
+            cx.defer(move |cx| {
+                let _ = menu.update(cx, |_, cx| cx.emit(DismissEvent));
+            });
         }
     }
 
@@ -2455,5 +2484,41 @@ impl AppView {
             }
         }
         self.sync(cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Command, take_superseded_menu};
+    use gpui_kit::EntityId;
+
+    #[test]
+    fn take_superseded_menu_preserves_rebuilding_menu_and_takes_replaced_or_cleared_ones() {
+        let first = EntityId::from(1);
+        let second = EntityId::from(2);
+
+        let mut slot = Some(first);
+        assert_eq!(take_superseded_menu(&mut slot, Some(first), |id| *id), None);
+        assert_eq!(slot, Some(first));
+
+        assert_eq!(
+            take_superseded_menu(&mut slot, Some(second), |id| *id),
+            Some(first)
+        );
+        assert_eq!(slot, None);
+
+        slot = Some(second);
+        assert_eq!(
+            take_superseded_menu(&mut slot, None, |id| *id),
+            Some(second)
+        );
+        assert_eq!(slot, None);
+    }
+
+    #[test]
+    fn mesh_trust_commands_remain_available_while_core_is_reloading() {
+        assert!(!Command::PairMeshPeer("net".into(), "peer".into()).requires_core_idle());
+        assert!(!Command::RequestMeshConfig("net".into(), "peer".into()).requires_core_idle());
+        assert!(!Command::MeshPermissions("net".into()).requires_core_idle());
     }
 }

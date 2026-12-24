@@ -243,6 +243,8 @@ impl AppView {
     pub(crate) fn open_mesh_requests(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.refresh_snapshot();
         if let [row] = self.mesh_inbox().as_slice() {
+            self.tasks_popover_open = false;
+            self.dismiss_action_menu(cx);
             self.open_mesh_item(row.target.clone(), window, cx);
         } else {
             self.open_mesh_queue(window, cx);
@@ -251,6 +253,7 @@ impl AppView {
 
     // Keep this list live while the asynchronous handshake or catalog lookup completes.
     pub(super) fn open_mesh_queue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.tasks_popover_open = false;
         self.dismiss_action_menu(cx);
         let view = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, window, cx| {
