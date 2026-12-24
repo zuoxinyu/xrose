@@ -130,7 +130,6 @@ pub(super) fn target(
                 || drag.group != group
                 || (!groups && !this.allows_rule_drop(group.as_deref(), cx))
                 || !bounds.contains(&pointer)
-                || this.snapshot.busy.iter().any(|key| key == "core")
             {
                 return;
             }

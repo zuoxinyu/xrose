@@ -65,11 +65,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> Div {
         let p = theme::palette(cx);
-        let busy = self
-            .snapshot
-            .busy
-            .iter()
-            .any(|b| b == "route-file" || b == "core");
+        let busy = self.snapshot.busy.iter().any(|b| b == "route-file");
         let cancel_id = id.clone();
         div()
             .flex()
@@ -158,7 +154,7 @@ impl AppView {
                             .compact()
                             .primary()
                             .label(self.tr("确认导入", "Import"))
-                            .disabled(busy)
+                            .loading(busy)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.service.confirm_route_file(id.clone());
                                 this.sync(cx);

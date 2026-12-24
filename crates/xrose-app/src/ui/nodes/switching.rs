@@ -143,7 +143,7 @@ impl AppView {
                         Button::new("save-node-switch")
                             .primary()
                             .label(this.tr("保存", "Save"))
-                            .disabled(busy)
+                            .loading(busy)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 let result = if this.snapshot.active_profile != profile {
                                     Err(xrose_core::error::Error::config(
@@ -250,7 +250,6 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> Div {
         let p = palette(cx);
-        let disabled = this_busy(&self.snapshot.busy, "core");
         let policy = group.switch_policy;
         let interval = group.interval_secs.max(30);
         let mode = match (group.switch_mode(), group.kind) {
@@ -270,7 +269,6 @@ impl AppView {
             MODES.iter().position(|m| *m == mode),
         )
         .small()
-        .disabled(disabled)
         .on_change(cx.listener(move |this, i: &usize, _, cx| {
             mode_handler(
                 this,
@@ -297,7 +295,6 @@ impl AppView {
             profiles.iter().position(|p| *p == policy.health_profile),
         )
         .small()
-        .disabled(disabled)
         .on_change(cx.listener(move |this, i: &usize, _, cx| {
             let next_profile = profiles[*i];
             profile_handler(
@@ -321,7 +318,6 @@ impl AppView {
             policy.sticky_session,
         )
         .small()
-        .disabled(disabled)
         .on_change(cx.listener(move |this, checked: &bool, _, cx| {
             sticky_handler(
                 this,
@@ -346,7 +342,6 @@ impl AppView {
             budgets.iter().position(|b| *b == current_budget),
         )
         .small()
-        .disabled(disabled)
         .on_change(cx.listener(move |this, i: &usize, _, cx| {
             if let Err(err) = this.service.set_daily_probe_budget_mb(budgets[*i]) {
                 let _ = err;
@@ -369,7 +364,6 @@ impl AppView {
             scopes.iter().position(|s| *s == policy.fallback),
         )
         .small()
-        .disabled(disabled)
         .on_change(cx.listener(move |this, i: &usize, _, cx| {
             scope_handler(
                 this,
@@ -393,7 +387,6 @@ impl AppView {
             counts.iter().position(|n| *n == count),
         )
         .small()
-        .disabled(disabled)
         .on_change(cx.listener(move |this, i: &usize, _, cx| {
             count_handler(
                 this,
@@ -417,7 +410,6 @@ impl AppView {
             intervals.iter().position(|s| *s == interval),
         )
         .small()
-        .disabled(disabled)
         .on_change(cx.listener(move |this, i: &usize, _, cx| {
             on_change(this, policy, intervals[*i], cx);
         }));

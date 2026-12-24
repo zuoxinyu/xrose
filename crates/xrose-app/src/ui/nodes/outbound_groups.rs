@@ -131,7 +131,7 @@ impl AppView {
                                 Button::new("save-outbound-group")
                                     .primary()
                                     .label(this.tr("保存", "Save"))
-                                    .disabled(this_busy(&this.snapshot.busy, "core"))
+                                    .loading(this_busy(&this.snapshot.busy, "core"))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         let state = save_editor.read(cx);
                                         let mut draft = state.draft.clone();
@@ -172,7 +172,6 @@ impl AppView {
         let state = editor.read(cx);
         let draft = state.draft.clone();
         let query = state.search.read(cx).value().trim().to_lowercase();
-        let busy = this_busy(&self.snapshot.busy, "core");
         let mut body = div()
             .flex()
             .flex_col()
@@ -279,7 +278,6 @@ impl AppView {
                                                 .flex_1()
                                                 .min_w(px(0.))
                                                 .checked(selected)
-                                                .disabled(busy)
                                                 .on_change(move |checked, _, cx| {
                                                     editor.update(cx, |state, _| {
                                                         if *checked {
@@ -310,7 +308,7 @@ impl AppView {
                                                     preferred_label, name
                                                 ))
                                                 .checked(preferred.as_ref() == Some(&preferred_id))
-                                                .disabled(busy || !selected || !usable)
+                                                .disabled(!selected || !usable)
                                                 .on_change(move |_, _, cx| {
                                                     preferred_editor.update(cx, |state, _| {
                                                         state.draft.selected =
@@ -451,7 +449,6 @@ impl AppView {
                                         ))
                                         .label(this.outbound_group_label(group))
                                         .checked(selected.contains(&id))
-                                        .disabled(busy)
                                         .on_change(cx.listener(move |_, checked: &bool, _, cx| {
                                             editor.update(cx, |state, _| {
                                                 if *checked {
@@ -497,7 +494,7 @@ impl AppView {
                                 Button::new("save-node-memberships")
                                     .primary()
                                     .label(this.tr("保存", "Save"))
-                                    .disabled(busy)
+                                    .loading(busy)
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         let state = editor.read(cx);
                                         let result = if this.snapshot.active_profile == profile {

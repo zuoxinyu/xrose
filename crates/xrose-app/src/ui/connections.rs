@@ -857,11 +857,12 @@ impl AppView {
                 "当前仅捕获系统代理流量；开启 TUN 模式可监控本机全部进程连接",
                 "Only local proxy traffic is visible. Enable TUN to monitor connections from all processes.",
             );
+            let core_busy = self.snapshot.busy.iter().any(|b| b == "core");
             let enable = Button::new("connections-enable-tun")
                 .compact()
                 .ghost()
                 .label(self.tr("开启 TUN", "Enable TUN"))
-                .disabled(self.snapshot.busy.iter().any(|b| b == "core"))
+                .loading(core_busy)
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.service.set_tun_enabled(true);
                     this.sync(cx);
@@ -1533,11 +1534,7 @@ impl AppView {
                             .disabled(
                                 name.is_empty()
                                     || is_protected_process(name)
-                                    || self
-                                        .snapshot
-                                        .busy
-                                        .iter()
-                                        .any(|k| k == "firewall-rule" || k == "core"),
+                                    || self.snapshot.busy.iter().any(|k| k == "firewall-rule"),
                             )
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.run_command(
@@ -1579,11 +1576,7 @@ impl AppView {
                 .iter()
                 .all(|id| self.failed_selected.contains(id));
         let all_visible: Vec<u64> = visible_ids.to_vec();
-        let busy = self
-            .snapshot
-            .busy
-            .iter()
-            .any(|k| k == "failed-rule" || k == "core");
+        let busy = self.snapshot.busy.iter().any(|k| k == "failed-rule");
         let outbound_label = self
             .failed_batch_group
             .as_deref()
@@ -1846,11 +1839,7 @@ impl AppView {
             (Some(expr), Language::En) => format!("Add {expr} → {quick_label}").into(),
             (None, _) => quick_label.clone(),
         };
-        let busy = self
-            .snapshot
-            .busy
-            .iter()
-            .any(|k| k == "failed-rule" || k == "core");
+        let busy = self.snapshot.busy.iter().any(|k| k == "failed-rule");
         let test_target = record.test_target();
         let test_tip = if test_target
             .as_deref()

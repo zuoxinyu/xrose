@@ -658,17 +658,27 @@ impl AppView {
                             .child(div().text_xs().text_color(p.muted_fg).child(tun_sub)),
                     )
                     .child(
-                        Switch::new("header-tun-switch")
-                            .checked(state.tun_enabled)
-                            .disabled(!state.tun_supported || state.core_busy || state.mesh)
-                            .accessibility_label("TUN")
-                            .on_change(move |checked, _, cx| {
-                                let checked = *checked;
-                                let _ = view_tun.update(cx, |this, cx| {
-                                    this.service.set_tun_enabled(checked);
-                                    this.sync(cx);
-                                });
-                            }),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .flex_shrink_0()
+                            .when(state.core_busy && !state.mesh, |d| {
+                                d.child(Spinner::new().small().color(p.muted_fg))
+                            })
+                            .child(
+                                Switch::new("header-tun-switch")
+                                    .checked(state.tun_enabled)
+                                    .disabled(!state.tun_supported || state.core_busy || state.mesh)
+                                    .accessibility_label("TUN")
+                                    .on_change(move |checked, _, cx| {
+                                        let checked = *checked;
+                                        let _ = view_tun.update(cx, |this, cx| {
+                                            this.service.set_tun_enabled(checked);
+                                            this.sync(cx);
+                                        });
+                                    }),
+                            ),
                     ),
             )
             .child(divider(&p))

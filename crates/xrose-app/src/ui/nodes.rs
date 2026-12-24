@@ -1697,7 +1697,6 @@ impl AppView {
                                                     .compact()
                                                     .ghost()
                                                     .label(self.tr("编辑", "Edit"))
-                                                    .disabled(core_busy)
                                                     .on_click(cx.listener(
                                                         move |this, _, window, cx| {
                                                             this.open_outbound_group_editor(
@@ -1748,7 +1747,6 @@ impl AppView {
                                         .h(px(28.))
                                         .icon(IconName::Plus)
                                         .label(self.tr("新建出站组", "New group"))
-                                        .disabled(core_busy)
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.open_outbound_group_editor(None, window, cx);
                                         })),

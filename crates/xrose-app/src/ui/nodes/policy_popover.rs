@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::ui::theme::{CONTROL_HEIGHT, Palette, SEMANTIC_ALPHA, palette};
-use crate::ui::{NodeView, tr};
+use crate::ui::{NodeView, core_busy_label, tr};
 use gpui_kit::component::button::ButtonCustomVariant;
 use gpui_kit::component::popover::Popover;
 use xrose_core::model::{GroupKind, HealthProfile, OutboundGroup, SwitchMode};
@@ -204,6 +204,7 @@ impl AppView {
             })
             .collect();
         let node_view = self.node_view;
+        let core_phase = self.snapshot.process.phase;
         let active_group = default_group.clone();
         let active_group_label = self.outbound_group_label(&default_group);
 
@@ -229,6 +230,7 @@ impl AppView {
                         &groups_snapshot,
                         node_view,
                         core_busy,
+                        core_phase,
                         lang,
                         view.clone(),
                         cx,
@@ -244,6 +246,7 @@ impl AppView {
         groups: &[(String, SharedString, bool, bool)],
         node_view: NodeView,
         core_busy: bool,
+        core_phase: xrose_core::core::ProcessPhase,
         lang: Language,
         view: gpui_kit::WeakEntity<Self>,
         cx: &App,
@@ -441,7 +444,6 @@ impl AppView {
                 .h(px(28.))
                 .icon(IconName::Plus)
                 .label(tr(lang, "新建出站组", "New group"))
-                .disabled(core_busy)
                 .on_click(move |_, window, cx| {
                     let _ = view.update(cx, |this, cx| {
                         this.nodes_policy_popover_open = false;
@@ -463,15 +465,29 @@ impl AppView {
                 });
             });
 
-        content.child(divider(&p)).child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child(left_action)
-                .child(detail_button),
-        )
+        content
+            .when(core_busy, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .text_xs()
+                        .text_color(p.muted_fg)
+                        .child(Spinner::new().small().color(p.muted_fg))
+                        .child(core_busy_label(core_phase, lang)),
+                )
+            })
+            .child(divider(&p))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(left_action)
+                    .child(detail_button),
+            )
     }
 }
 

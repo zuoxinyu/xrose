@@ -279,12 +279,8 @@ impl AppView {
     ) -> Dialog {
         let p = palette(cx);
         let lang = self.lang();
-        let busy = self
-            .snapshot
-            .busy
-            .iter()
-            .any(|k| k == "config-import" || k == "core");
         let import_busy = self.snapshot.busy.iter().any(|k| k == "config-import");
+        let busy = import_busy;
         let review = self.snapshot.config_import.clone();
         if let Some(view) = &review {
             self.config_import_ui.sync_from_view(view);

@@ -2489,7 +2489,7 @@ impl AppView {
 
 #[cfg(test)]
 mod tests {
-    use super::{Command, take_superseded_menu};
+    use super::{Command, core_busy_menu_hint, take_superseded_menu};
     use gpui_kit::EntityId;
 
     #[test]
@@ -2520,5 +2520,89 @@ mod tests {
         assert!(!Command::PairMeshPeer("net".into(), "peer".into()).requires_core_idle());
         assert!(!Command::RequestMeshConfig("net".into(), "peer".into()).requires_core_idle());
         assert!(!Command::MeshPermissions("net".into()).requires_core_idle());
+    }
+
+    #[test]
+    fn model_edit_commands_do_not_require_core_idle() {
+        use xrose_core::diagnostics::{DiagnosticRuleKind, DiagnosticTarget};
+        use xrose_core::model::RouteAction;
+        use xrose_core::route::transfer::ExportScope;
+
+        for cmd in [
+            Command::EditRule("r1".into(), None),
+            Command::MoveRule("r1".into(), None, -1),
+            Command::AssignRule("r1".into(), Some("g1".into())),
+            Command::DeleteRule("r1".into()),
+            Command::RenameGroup("g1".into()),
+            Command::EnableGroup("g1".into()),
+            Command::MoveGroup("g1".into(), 1),
+            Command::DeleteGroup("g1".into()),
+            Command::ImportRoute,
+            Command::ExportRoute(ExportScope::Rule("r1".into())),
+            Command::EditNode("n1".into()),
+            Command::SetNodeEnabled("n1".into(), false),
+            Command::DeleteNode("n1".into()),
+            Command::DeleteNodes(vec!["n1".into()]),
+            Command::EditOutboundGroup("g1".into()),
+            Command::NodeOutboundGroups("n1".into()),
+            Command::BuildChainFromNode("n1".into()),
+            Command::OpenGroupSwitchSettings("g1".into()),
+            Command::SetDefaultDns("local".into()),
+            Command::DeleteDns("custom".into()),
+            Command::DeleteHost("example.com".into()),
+            Command::EditSubscription("s1".into()),
+            Command::DeleteSubscription("s1".into()),
+            Command::CleanExpiredSubscriptions,
+            Command::AddFailedSuffixRule(1, RouteAction::direct()),
+            Command::AddFailedKindRule(1, DiagnosticRuleKind::Domain, RouteAction::proxy()),
+            Command::BlockConnection(DiagnosticTarget::default(), DiagnosticRuleKind::Process),
+            Command::ImportConfig,
+            Command::DeleteMcpGrant("grant-1".into()),
+        ] {
+            assert!(!cmd.requires_core_idle());
+        }
+    }
+
+    #[test]
+    fn core_operation_commands_still_require_core_idle() {
+        use xrose_core::model::{CoreKind, RuleSetSource, SwitchMode, WorkMode};
+        use xrose_core::service::HttpTestTarget;
+
+        for cmd in [
+            Command::SelectNode("proxy".into(), "n1".into()),
+            Command::SelectWorkMode(WorkMode::Direct),
+            Command::SelectMeshExit("p1".into(), "peer1".into()),
+            Command::SetDefaultOutbound("g1".into()),
+            Command::SetGroupSwitchMode("g1".into(), SwitchMode::Latency),
+            Command::DeleteOutboundGroup("g1".into()),
+            Command::ValidateConfig,
+            Command::SetRuleSetSource(RuleSetSource::Upstream),
+            Command::EditRuleSetSource,
+            Command::CloseConnections,
+            Command::UninstallHelper,
+            Command::DeleteVersion(CoreKind::SingBox, "1.12.0".into()),
+            Command::TestNode("n1".into()),
+            Command::DownloadNode("n1".into()),
+            Command::TestExit(HttpTestTarget::Direct),
+            Command::DownloadExit(HttpTestTarget::Direct),
+            Command::TestReachability(HttpTestTarget::Direct),
+            Command::BatchHttp(vec!["n1".into()]),
+            Command::BatchDownload(vec!["n1".into()]),
+            Command::BatchReachability(vec!["n1".into()]),
+            Command::CheckGroupReachability,
+        ] {
+            assert!(cmd.requires_core_idle());
+        }
+    }
+
+    #[test]
+    fn core_busy_menu_hint_reflects_process_phase() {
+        use xrose_core::core::ProcessPhase;
+        use xrose_core::settings::Language;
+
+        assert!(core_busy_menu_hint(ProcessPhase::Running, Language::Zh).contains("重载"));
+        assert!(core_busy_menu_hint(ProcessPhase::Starting, Language::Zh).contains("启动"));
+        assert!(core_busy_menu_hint(ProcessPhase::Stopping, Language::Zh).contains("停止"));
+        assert!(core_busy_menu_hint(ProcessPhase::Running, Language::En).contains("Reloading"));
     }
 }

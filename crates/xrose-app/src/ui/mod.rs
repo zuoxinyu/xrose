@@ -443,6 +443,19 @@ fn tr(lang: Language, zh: &'static str, en: &'static str) -> SharedString {
     crate::i18n::tr(lang, zh, en)
 }
 
+pub(super) fn core_busy_label(
+    phase: xrose_core::core::ProcessPhase,
+    lang: Language,
+) -> SharedString {
+    use xrose_core::core::ProcessPhase;
+    match phase {
+        ProcessPhase::Starting => tr(lang, "正在启动内核…", "Starting Core…"),
+        ProcessPhase::Stopping => tr(lang, "正在停止内核…", "Stopping Core…"),
+        ProcessPhase::Running => tr(lang, "正在重载内核…", "Reloading Core…"),
+        ProcessPhase::Stopped | ProcessPhase::Failed => tr(lang, "内核处理中…", "Core busy…"),
+    }
+}
+
 pub(crate) fn traffic_label(icon: IconName, label: SharedString) -> Div {
     let slot = px(12.);
     // In the 24-unit SVGs, the arrows span 16 units including the stroke, and sigma spans 18.
@@ -1697,12 +1710,14 @@ impl AppView {
                     .to_string()
                 })
         };
-        let state_label = match self.snapshot.process.phase {
-            xrose_core::core::ProcessPhase::Stopped => self.tr("已停止", "Stopped"),
-            xrose_core::core::ProcessPhase::Starting => self.tr("启动中", "Starting"),
-            xrose_core::core::ProcessPhase::Running => self.tr("运行中", "Running"),
-            xrose_core::core::ProcessPhase::Stopping => self.tr("停止中", "Stopping"),
-            xrose_core::core::ProcessPhase::Failed => self.tr("启动失败", "Failed"),
+        let state_label = match (self.snapshot.process.phase, core_busy) {
+            (xrose_core::core::ProcessPhase::Starting, _) => self.tr("启动中", "Starting"),
+            (xrose_core::core::ProcessPhase::Stopping, _) => self.tr("停止中", "Stopping"),
+            (xrose_core::core::ProcessPhase::Running, true) => self.tr("重载中", "Reloading"),
+            (xrose_core::core::ProcessPhase::Running, false) => self.tr("运行中", "Running"),
+            (_, true) => self.tr("处理中", "Busy"),
+            (xrose_core::core::ProcessPhase::Stopped, false) => self.tr("已停止", "Stopped"),
+            (xrose_core::core::ProcessPhase::Failed, false) => self.tr("启动失败", "Failed"),
         };
         let mut node_tip = format!("{node_name} · {state_label}");
         let latency_key = if mesh {
@@ -1900,7 +1915,11 @@ impl AppView {
                             .flex_shrink_0()
                             .custom(core_toggle_style)
                             .icon(action_icon)
-                            .tooltip(action_label.clone())
+                            .tooltip(if core_busy {
+                                core_busy_label(self.snapshot.process.phase, self.lang())
+                            } else {
+                                action_label.clone()
+                            })
                             .accessibility_label(action_label)
                             .disabled(core_busy)
                             .on_click(cx.listener(|this, _, _, _| this.service.toggle_core())),

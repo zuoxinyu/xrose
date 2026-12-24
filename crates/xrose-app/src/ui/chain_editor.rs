@@ -521,7 +521,7 @@ impl AppView {
                 .child(
                     Button::new("save-chain-editor")
                         .primary()
-                        .disabled(core_busy)
+                        .loading(core_busy)
                         .label(if editing {
                             self.tr("保存代理链", "Save chain")
                         } else {
