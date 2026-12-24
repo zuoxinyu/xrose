@@ -1169,6 +1169,25 @@ impl AppView {
                         }
                     })),
                 ))
+                .when(cfg!(target_os = "macos"), |d| {
+                    d.child(setting_row(
+                        &p,
+                        self.tr("Dock 图标", "Dock icon"),
+                        self.tr(
+                            "仅保留菜单栏图标常驻，可随时从菜单栏重新打开主窗口",
+                            "Keep only the menu bar icon; reopen the main window from the menu bar anytime",
+                        ),
+                        toggle(
+                            "hide-dock-icon",
+                            self.tr("隐藏 Dock 图标", "Hide Dock icon"),
+                            settings.hide_dock_icon,
+                        )
+                        .on_change(cx.listener(|this, checked, _, cx| {
+                            this.modify_settings(cx, |s| s.hide_dock_icon = *checked);
+                            crate::tray::set_dock_icon_hidden(*checked, cx);
+                        })),
+                    ))
+                })
                 .child(setting_row(
                     &p,
                     self.tr("网速显示", "Traffic speed"),

@@ -145,6 +145,20 @@ pub fn setup_platform_window() {
     backend::setup_window();
 }
 
+/// Records the startup Dock icon policy configured before `Application::run`.
+#[cfg(target_os = "macos")]
+pub fn init_dock_icon_hidden(hidden: bool) {
+    macos::init_dock_icon_hidden(hidden);
+}
+
+/// macOS-only Dock visibility toggle; a no-op elsewhere.
+pub fn set_dock_icon_hidden(hidden: bool, cx: &mut App) {
+    #[cfg(target_os = "macos")]
+    macos::set_dock_icon_hidden(hidden, cx);
+    #[cfg(not(target_os = "macos"))]
+    let _ = (hidden, cx);
+}
+
 /// Signals an already-running instance for `paths` to restore and focus its
 /// main window. Returns `true` when the wakeup was delivered.
 pub fn wake_existing(paths: &xrose_core::paths::AppPaths) -> bool {

@@ -208,6 +208,8 @@ pub struct Settings {
     pub start_minimized: bool,
     /// Closing the window hides it into the tray instead of quitting.
     pub close_to_tray: bool,
+    /// macOS only: hide the Dock icon and keep only the menu bar status item.
+    pub hide_dock_icon: bool,
     pub single_instance: bool,
     pub log_level: LogLevel,
     pub log_max_bytes: u64,
@@ -292,6 +294,7 @@ impl Default for Settings {
             system_notifications: false,
             start_minimized: false,
             close_to_tray: true,
+            hide_dock_icon: false,
             single_instance: true,
             log_level: LogLevel::Info,
             log_max_bytes: 10 * 1024 * 1024,
@@ -649,6 +652,7 @@ mod tests {
         new.show_tray_speed = !old.show_tray_speed;
         new.show_tray_indicator = !old.show_tray_indicator;
         new.close_to_tray = !old.close_to_tray;
+        new.hide_dock_icon = !old.hide_dock_icon;
         new.autostart = !old.autostart;
         new.start_minimized = !old.start_minimized;
         new.single_instance = !old.single_instance;
@@ -838,6 +842,23 @@ mod tests {
         let mut new = old.clone();
         new.traffic_statistics_enabled = true;
         assert!(!new.requires_core_restart(&old, &crate::model::AppModel::default()));
+    }
+
+    #[test]
+    fn hide_dock_icon_defaults_off_and_persists_without_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, r#"{"close_to_tray":true}"#).unwrap();
+        let mut settings = Settings::load(&path).unwrap();
+        assert!(!settings.hide_dock_icon);
+
+        let old = settings.clone();
+        settings.hide_dock_icon = true;
+        assert!(!settings.requires_core_restart(&old, &crate::model::AppModel::default()));
+        settings.save(&path).unwrap();
+
+        let reloaded = Settings::load(&path).unwrap();
+        assert!(reloaded.hide_dock_icon);
     }
 
     #[test]

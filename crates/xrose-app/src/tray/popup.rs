@@ -116,14 +116,6 @@ impl PopupManager {
             }
             return;
         }
-        if existing_view
-            .as_ref()
-            .is_some_and(|view| view.read(cx).visible)
-        {
-            self.dismiss(cx);
-            return;
-        }
-        let dashboard = dashboard::build(service);
         let display = anchor
             .and_then(|a| {
                 cx.displays()
@@ -138,6 +130,14 @@ impl PopupManager {
                 point(px(0.), px(0.)),
                 size(px(1280.), px(800.)),
             ));
+        if existing_view.as_ref().is_some_and(|view| {
+            let view = view.read(cx);
+            view.visible && view.work_area == work_area
+        }) {
+            self.dismiss(cx);
+            return;
+        }
+        let dashboard = dashboard::build(service);
         let desired_height = popup_desired_height(&dashboard, false);
         let bounds = popup_bounds(
             anchor.map(|a| a.position),
@@ -283,7 +283,7 @@ fn tray_display_areas(display: &dyn PlatformDisplay) -> (Bounds<Pixels>, Bounds<
 }
 
 /// Clamp both axes to the monitor work area, including negative monitor origins.
-fn popup_bounds(
+pub(super) fn popup_bounds(
     anchor: Option<Point<Pixels>>,
     work: Bounds<Pixels>,
     desired: Size<Pixels>,

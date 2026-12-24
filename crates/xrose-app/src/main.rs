@@ -122,121 +122,149 @@ fn main() {
     window_effects::set_follow_system(matches!(theme_mode, ThemeMode::System));
     let start_minimized =
         service.settings().start_minimized || args.iter().any(|arg| arg == "--minimized");
+    #[cfg(target_os = "macos")]
+    let initial_hide_dock_icon = service.settings().hide_dock_icon;
     let app_service = service.clone();
 
     app_icon::preinstall_executable_icon();
-    application()
-        .with_assets(brand_assets::BrandAssets)
-        .run(move |cx| {
-            init(cx);
-            ui::expand_motion::apply_motion_mode(app_service.settings().motion, cx);
-            app_menu::install(&app_service, cx);
-            #[cfg(target_os = "linux")]
-            wayland::init(cx);
-            window_effects::configure(app_service.settings().backdrop);
-            // Native termination can bypass the tray command loop.
-            let quit_service = app_service.clone();
-            cx.on_app_quit(move |_| {
-                quit_service.shutdown();
-                std::future::ready(())
-            })
-            .detach();
-            app_icon::install();
-            match theme_mode {
-                ThemeMode::Light => Theme::change(ComponentThemeMode::Light, None, cx),
-                ThemeMode::Dark => Theme::change(ComponentThemeMode::Dark, None, cx),
-                ThemeMode::System => {}
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+    let mut app = application().with_assets(brand_assets::BrandAssets);
+    #[cfg(target_os = "macos")]
+    {
+        if initial_hide_dock_icon {
+            app = app.with_windowing(WindowingRequest::Headless);
+            tray::init_dock_icon_hidden(true);
+        }
+        app.on_reopen(|_| tray::queue_command(tray::TrayCommand::ShowWindow));
+    }
+    app.run(move |cx| {
+        init(cx);
+        ui::expand_motion::apply_motion_mode(app_service.settings().motion, cx);
+        app_menu::install(&app_service, cx);
+        #[cfg(target_os = "linux")]
+        wayland::init(cx);
+        window_effects::configure(app_service.settings().backdrop);
+        // Native termination can bypass the tray command loop.
+        let quit_service = app_service.clone();
+        cx.on_app_quit(move |_| {
+            quit_service.shutdown();
+            std::future::ready(())
+        })
+        .detach();
+        app_icon::install();
+        match theme_mode {
+            ThemeMode::Light => Theme::change(ComponentThemeMode::Light, None, cx),
+            ThemeMode::Dark => Theme::change(ComponentThemeMode::Dark, None, cx),
+            ThemeMode::System => {}
+        }
+        notifications::install(&app_service);
+        let mut tray = tray::TrayManager::new(&app_service);
+        tray::set_dock_icon_hidden(app_service.settings().hide_dock_icon, cx);
+        app_service.run_startup_actions();
+        // Development preview for visual regression checks with an isolated profile.
+        if cfg!(debug_assertions) && std::env::var_os("XROSE_TRAY_PREVIEW").is_some() {
+            tray::queue_command(tray::TrayCommand::TogglePopup);
+        }
+        window_effects::make_surface_translucent(cx);
+        let mut main = main_window::MainWindow::new(&app_service, cx);
+        let service_for_loop = app_service.clone();
+        cx.spawn(async move |cx| {
+            let start_hidden = cfg!(target_os = "macos")
+                && start_minimized
+                && service_for_loop.settings().hide_dock_icon
+                && tray::available();
+            let open_hidden = start_hidden || cfg!(target_os = "macos");
+            if let Err(err) = main.open_with_visibility(!open_hidden, cx).await {
+                eprintln!("无法打开窗口：{err}");
+                cx.update(|cx| cx.quit());
+                return;
             }
-            notifications::install(&app_service);
-            let mut tray = tray::TrayManager::new(&app_service);
-            app_service.run_startup_actions();
-            // Development preview for visual regression checks with an isolated profile.
-            if cfg!(debug_assertions) && std::env::var_os("XROSE_TRAY_PREVIEW").is_some() {
-                tray::queue_command(tray::TrayCommand::TogglePopup);
+            tray::setup_platform_window();
+            if !start_hidden {
+                if cfg!(target_os = "macos") {
+                    main.show(main_window::ShowTarget::Current, cx).await;
+                } else {
+                    cx.update(|cx| cx.activate(true));
+                }
             }
-            window_effects::make_surface_translucent(cx);
-            let mut main = main_window::MainWindow::new(&app_service, cx);
-            let service_for_loop = app_service.clone();
-            cx.spawn(async move |cx| {
-                if let Err(err) = main.open(cx).await {
-                    eprintln!("无法打开窗口：{err}");
-                    cx.update(|cx| cx.quit());
-                    return;
+            let mut macos_configured = false;
+            if start_minimized && !start_hidden {
+                cx.update(|cx| main.minimize(cx));
+            }
+            let mut backdrop = service_for_loop.settings().backdrop;
+            let mut motion = service_for_loop.settings().motion;
+            let mut hide_dock_icon = service_for_loop.settings().hide_dock_icon;
+            loop {
+                tokio::select! {
+                    _ = tray::wait_for_command() => {}
+                    _ = cx.background_executor().timer(std::time::Duration::from_millis(200)) => {}
                 }
-                tray::setup_platform_window();
-                cx.update(|cx| cx.activate(true));
-                let mut macos_configured = false;
-                if start_minimized {
-                    cx.update(|cx| main.minimize(cx));
+                if !macos_configured {
+                    tray::setup_platform_window();
+                    macos_configured = true;
                 }
-                let mut backdrop = service_for_loop.settings().backdrop;
-                let mut motion = service_for_loop.settings().motion;
-                loop {
-                    tokio::select! {
-                        _ = tray::wait_for_command() => {}
-                        _ = cx.background_executor().timer(std::time::Duration::from_millis(200)) => {}
-                    }
-                    if !macos_configured {
-                        tray::setup_platform_window();
-                        macos_configured = true;
-                    }
-                    let new_backdrop = service_for_loop.settings().backdrop;
-                    if backdrop != new_backdrop {
-                        backdrop = new_backdrop;
-                        cx.update(|cx| window_effects::refresh_all(backdrop, cx));
-                    }
-                    let new_motion = service_for_loop.settings().motion;
-                    if motion != new_motion {
-                        motion = new_motion;
-                        cx.update(|cx| ui::expand_motion::apply_motion_mode(motion, cx));
-                    }
-                    let language = service_for_loop.settings().language;
-                    cx.update(|cx| app_menu::sync(language, cx));
-                    let command = cx.update(|cx| tray.tick(&service_for_loop, cx));
-                    if let Some(command) = command {
-                        if let Some(target) = show_target(command) {
-                            main.show(target, cx).await;
+                let new_backdrop = service_for_loop.settings().backdrop;
+                if backdrop != new_backdrop {
+                    backdrop = new_backdrop;
+                    cx.update(|cx| window_effects::refresh_all(backdrop, cx));
+                }
+                let new_motion = service_for_loop.settings().motion;
+                if motion != new_motion {
+                    motion = new_motion;
+                    cx.update(|cx| ui::expand_motion::apply_motion_mode(motion, cx));
+                }
+                let new_hide_dock_icon = service_for_loop.settings().hide_dock_icon;
+                if hide_dock_icon != new_hide_dock_icon {
+                    hide_dock_icon = new_hide_dock_icon;
+                    cx.update(|cx| tray::set_dock_icon_hidden(hide_dock_icon, cx));
+                }
+                let language = service_for_loop.settings().language;
+                cx.update(|cx| app_menu::sync(language, cx));
+                let command = cx.update(|cx| tray.tick(&service_for_loop, cx));
+                if let Some(command) = command {
+                    if let Some(target) = show_target(command) {
+                        main.show(target, cx).await;
+                        #[cfg(target_os = "linux")]
+                        cx.update(|cx| tray.dismiss_popup(cx));
+                    } else {
+                        match command {
                             #[cfg(target_os = "linux")]
-                            cx.update(|cx| tray.dismiss_popup(cx));
-                        } else {
-                            match command {
+                            tray::TrayCommand::CloseMainWindow => {
+                                cx.update(|cx| main.close(cx));
+                            }
+                            #[cfg(target_os = "linux")]
+                            tray::TrayCommand::TrayUnavailable => {
+                                main.restore_if_hidden(cx).await;
+                            }
+                            tray::TrayCommand::ShowWindow
+                            | tray::TrayCommand::ShowFailedConnections
+                            | tray::TrayCommand::ShowMeshRequests
+                            | tray::TrayCommand::TogglePopup => {}
+                            #[cfg(target_os = "macos")]
+                            tray::TrayCommand::ShowAbout | tray::TrayCommand::ShowUpdates => {}
+                            tray::TrayCommand::Quit => {
+                                // Keep the event loop alive to finish quitting after cleanup.
                                 #[cfg(target_os = "linux")]
-                                tray::TrayCommand::CloseMainWindow => {
-                                    cx.update(|cx| main.close(cx));
-                                }
-                                #[cfg(target_os = "linux")]
-                                tray::TrayCommand::TrayUnavailable => {
-                                    main.restore_if_hidden(cx).await;
-                                }
-                                tray::TrayCommand::ShowWindow
-                                | tray::TrayCommand::ShowFailedConnections
-                                | tray::TrayCommand::ShowMeshRequests
-                                | tray::TrayCommand::TogglePopup => {}
-                                #[cfg(target_os = "macos")]
-                                tray::TrayCommand::ShowAbout | tray::TrayCommand::ShowUpdates => {}
-                                tray::TrayCommand::Quit => {
-                                    // Keep the event loop alive to finish quitting after cleanup.
-                                    #[cfg(target_os = "linux")]
-                                    cx.update(|cx| main.minimize(cx));
-                                    tray::hide_main_window();
-                                    cx.update(|cx| tray.prepare_quit(cx));
-                                    cx.background_executor()
-                                        .spawn(async move { service_for_loop.shutdown() })
-                                        .await;
-                                    tray::request_quit();
-                                    cx.update(|cx| cx.quit());
-                                    break;
-                                }
+                                cx.update(|cx| main.minimize(cx));
+                                tray::hide_main_window();
+                                cx.update(|cx| tray.prepare_quit(cx));
+                                cx.background_executor()
+                                    .spawn(async move { service_for_loop.shutdown() })
+                                    .await;
+                                tray::request_quit();
+                                cx.update(|cx| cx.quit());
+                                break;
                             }
                         }
                     }
-                    if !cx.update(|cx| main.tick(cx)) {
-                        break;
-                    }
                 }
-            })
-            .detach();
-        });
+                if !cx.update(|cx| main.tick(cx)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    });
 
     service.shutdown();
 }

@@ -49,6 +49,10 @@ impl MainWindow {
     }
 
     pub async fn open(&mut self, cx: &mut AsyncApp) -> Result<()> {
+        self.open_with_visibility(true, cx).await
+    }
+
+    pub async fn open_with_visibility(&mut self, show: bool, cx: &mut AsyncApp) -> Result<()> {
         let service = self.service.clone();
         let bounds = self.bounds;
         let display = self.display;
@@ -70,6 +74,8 @@ impl MainWindow {
                 window_background: window_effects::window_background(),
                 #[cfg(target_os = "linux")]
                 window_decorations: Some(WindowDecorations::Client),
+                focus: show,
+                show,
                 app_owns_titlebar_drag: true,
                 ..Default::default()
             };

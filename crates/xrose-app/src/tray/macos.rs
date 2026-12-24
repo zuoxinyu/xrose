@@ -19,6 +19,100 @@ use xrose_core::service::TrayStatus;
 
 static POPUP_TARGET: AtomicUsize = AtomicUsize::new(0);
 static POPUP_OPS: parking_lot::Mutex<Vec<PopupOp>> = parking_lot::Mutex::new(Vec::new());
+static PENDING_ANCHOR: parking_lot::Mutex<Option<super::PopupAnchor>> =
+    parking_lot::Mutex::new(None);
+static LAST_ICON_RECT: parking_lot::Mutex<Option<AppKitRect>> = parking_lot::Mutex::new(None);
+static DOCK_ICON_HIDDEN: AtomicBool = AtomicBool::new(false);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct AppKitPoint {
+    x: f64,
+    y: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct AppKitRect {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+impl AppKitRect {
+    fn from_ns(rect: NSRect) -> Self {
+        Self {
+            x: rect.origin.x,
+            y: rect.origin.y,
+            width: rect.size.width,
+            height: rect.size.height,
+        }
+    }
+
+    fn min_x(self) -> f64 {
+        self.x
+    }
+
+    fn max_x(self) -> f64 {
+        self.x + self.width
+    }
+
+    fn min_y(self) -> f64 {
+        self.y
+    }
+
+    fn max_y(self) -> f64 {
+        self.y + self.height
+    }
+
+    fn center(self) -> AppKitPoint {
+        AppKitPoint {
+            x: self.x + self.width / 2.0,
+            y: self.y + self.height / 2.0,
+        }
+    }
+
+    fn is_non_empty(self) -> bool {
+        self.width > 0.0 && self.height > 0.0
+    }
+
+    fn contains_half_open(self, p: AppKitPoint) -> bool {
+        p.x >= self.min_x() && p.x < self.max_x() && p.y >= self.min_y() && p.y < self.max_y()
+    }
+
+    fn contains_closed(self, p: AppKitPoint) -> bool {
+        p.x >= self.min_x() && p.x <= self.max_x() && p.y >= self.min_y() && p.y <= self.max_y()
+    }
+
+    fn squared_distance_to(self, p: AppKitPoint) -> f64 {
+        let dx = if p.x < self.min_x() {
+            self.min_x() - p.x
+        } else if p.x > self.max_x() {
+            p.x - self.max_x()
+        } else {
+            0.0
+        };
+        let dy = if p.y < self.min_y() {
+            self.min_y() - p.y
+        } else if p.y > self.max_y() {
+            p.y - self.max_y()
+        } else {
+            0.0
+        };
+        dx * dx + dy * dy
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ScreenGeometry {
+    frame: AppKitRect,
+    visible_frame: AppKitRect,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ResolvedAnchor {
+    anchor: super::PopupAnchor,
+    hit_rect: AppKitRect,
+}
 
 enum PopupOp {
     Hide(usize),
@@ -28,6 +122,229 @@ enum PopupOp {
         gpui_kit::Bounds<gpui_kit::Pixels>,
         tokio::sync::oneshot::Sender<()>,
     ),
+    FocusMainWindow(usize),
+}
+
+fn screen_index_for_point(screens: &[ScreenGeometry], p: AppKitPoint) -> Option<usize> {
+    if screens.is_empty() {
+        return None;
+    }
+    screens
+        .iter()
+        .position(|screen| screen.frame.contains_half_open(p))
+        .or_else(|| {
+            screens
+                .iter()
+                .position(|screen| screen.frame.contains_closed(p))
+        })
+        .or_else(|| {
+            screens
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| {
+                    a.frame
+                        .squared_distance_to(p)
+                        .total_cmp(&b.frame.squared_distance_to(p))
+                })
+                .map(|(index, _)| index)
+        })
+}
+
+fn appkit_rect_to_top_left(
+    rect: AppKitRect,
+    primary_height: f64,
+) -> gpui_kit::Bounds<gpui_kit::Pixels> {
+    gpui_kit::Bounds::new(
+        point(
+            px(rect.x as f32),
+            px((primary_height - rect.max_y()) as f32),
+        ),
+        gpui_kit::size(px(rect.width as f32), px(rect.height as f32)),
+    )
+}
+
+fn top_left_bounds_to_appkit_content_rect(
+    bounds: gpui_kit::Bounds<gpui_kit::Pixels>,
+    primary_height: f64,
+) -> NSRect {
+    NSRect::new(
+        NSPoint::new(
+            f32::from(bounds.origin.x) as f64,
+            primary_height - f32::from(bounds.bottom()) as f64,
+        ),
+        NSSize::new(
+            f32::from(bounds.size.width) as f64,
+            f32::from(bounds.size.height) as f64,
+        ),
+    )
+}
+
+fn resolve_popup_anchor(
+    screens: &[ScreenGeometry],
+    button_rect: Option<AppKitRect>,
+    event_window_rect: Option<AppKitRect>,
+    mouse: Option<AppKitPoint>,
+) -> Option<ResolvedAnchor> {
+    let primary_height = screens.first()?.frame.height;
+    let button_rect = button_rect.filter(|rect| rect.is_non_empty());
+    let event_window_rect = event_window_rect.filter(|rect| rect.is_non_empty());
+    let mouse_screen = mouse.and_then(|p| screen_index_for_point(screens, p));
+    let button_screen = button_rect.and_then(|rect| screen_index_for_point(screens, rect.center()));
+    let event_screen =
+        event_window_rect.and_then(|rect| screen_index_for_point(screens, rect.center()));
+
+    let (target_idx, anchor_x, anchor_bottom_y, hit_rect) = if let Some(p) = mouse {
+        let target_idx = mouse_screen.or(button_screen).unwrap_or(0);
+        let screen = screens[target_idx];
+        if let Some(rect) = button_rect
+            && button_screen == Some(target_idx)
+        {
+            (target_idx, rect.center().x, rect.min_y(), rect)
+        } else if let Some(rect) = event_window_rect
+            && event_screen == Some(target_idx)
+            && rect.width < screen.frame.width * 0.5
+        {
+            (target_idx, rect.center().x, rect.min_y(), rect)
+        } else {
+            // AppKit may keep NSStatusBarWindow on another display while the
+            // click occurred on a secondary display's menu bar.
+            let menu_bottom = if screen.visible_frame.max_y() < screen.frame.max_y() {
+                screen.visible_frame.max_y()
+            } else {
+                let bar_height = button_rect
+                    .map(|rect| rect.height)
+                    .filter(|h| *h > 0.0)
+                    .unwrap_or(24.0);
+                (screen.frame.max_y() - bar_height).min(p.y)
+            };
+            let hit_width = button_rect
+                .map(|rect| rect.width)
+                .filter(|w| *w > 0.0)
+                .unwrap_or(28.0);
+            let hit_height = (screen.frame.max_y() - menu_bottom).max(24.0);
+            let hit_rect = AppKitRect {
+                x: p.x - hit_width / 2.0,
+                y: screen.frame.max_y() - hit_height,
+                width: hit_width,
+                height: hit_height,
+            };
+            (target_idx, p.x, menu_bottom, hit_rect)
+        }
+    } else if let Some(rect) = button_rect {
+        let target_idx = button_screen.unwrap_or(0);
+        (target_idx, rect.center().x, rect.min_y(), rect)
+    } else {
+        // Fallback when opened programmatically before AppKit finishes placing
+        // the status item: anchor beneath the top-right of the primary menu bar.
+        let screen = screens[0];
+        let menu_bottom = screen.visible_frame.max_y();
+        let anchor_x = (screen.visible_frame.max_x() - 208.0).max(screen.visible_frame.min_x());
+        let hit_rect = AppKitRect {
+            x: anchor_x - 14.0,
+            y: menu_bottom,
+            width: 28.0,
+            height: (screen.frame.max_y() - menu_bottom).max(24.0),
+        };
+        (0, anchor_x, menu_bottom, hit_rect)
+    };
+
+    let target_screen = screens[target_idx];
+    let work_area = appkit_rect_to_top_left(target_screen.visible_frame, primary_height);
+    let position = point(
+        px(anchor_x as f32),
+        px((primary_height - anchor_bottom_y) as f32),
+    );
+    Some(ResolvedAnchor {
+        anchor: super::PopupAnchor {
+            position,
+            work_area: Some(work_area),
+        },
+        hit_rect,
+    })
+}
+
+fn reposition_window_to_screen(
+    screens: &[ScreenGeometry],
+    current_frame: AppKitRect,
+    mouse: AppKitPoint,
+    is_fullscreen: bool,
+) -> Option<AppKitRect> {
+    if is_fullscreen || !current_frame.is_non_empty() {
+        return None;
+    }
+    let target_idx = screen_index_for_point(screens, mouse)?;
+    let window_idx = screen_index_for_point(screens, current_frame.center());
+    if window_idx == Some(target_idx) {
+        return None;
+    }
+    let visible = screens[target_idx].visible_frame;
+    if !visible.is_non_empty() {
+        return None;
+    }
+    let width = current_frame.width.min(visible.width).max(1.0);
+    let height = current_frame.height.min(visible.height).max(1.0);
+    let x = visible.min_x() + ((visible.width - width) / 2.0).max(0.0);
+    let y = visible.min_y() + ((visible.height - height) / 2.0).max(0.0);
+    Some(AppKitRect {
+        x: x.round(),
+        y: y.round(),
+        width: width.round(),
+        height: height.round(),
+    })
+}
+
+unsafe fn all_screens() -> Vec<ScreenGeometry> {
+    unsafe {
+        let screens: id = msg_send![class!(NSScreen), screens];
+        if screens == nil {
+            return Vec::new();
+        }
+        let count: usize = msg_send![screens, count];
+        let mut out = Vec::with_capacity(count);
+        for index in 0..count {
+            let screen: id = msg_send![screens, objectAtIndex: index];
+            if screen == nil {
+                continue;
+            }
+            let frame: NSRect = msg_send![screen, frame];
+            let visible_frame: NSRect = msg_send![screen, visibleFrame];
+            out.push(ScreenGeometry {
+                frame: AppKitRect::from_ns(frame),
+                visible_frame: AppKitRect::from_ns(visible_frame),
+            });
+        }
+        out
+    }
+}
+
+unsafe fn primary_screen_height() -> Option<f64> {
+    unsafe {
+        let screens: id = msg_send![class!(NSScreen), screens];
+        if screens == nil {
+            return None;
+        }
+        let count: usize = msg_send![screens, count];
+        if count == 0 {
+            return None;
+        }
+        let primary: id = msg_send![screens, objectAtIndex: 0usize];
+        if primary == nil {
+            return None;
+        }
+        let frame: NSRect = msg_send![primary, frame];
+        Some(frame.size.height)
+    }
+}
+
+unsafe fn apply_popup_frame(native: id, bounds: gpui_kit::Bounds<gpui_kit::Pixels>) {
+    unsafe {
+        let Some(primary_height) = primary_screen_height() else {
+            return;
+        };
+        let content_rect = top_left_bounds_to_appkit_content_rect(bounds, primary_height);
+        let frame_rect: NSRect = msg_send![native, frameRectForContentRect: content_rect];
+        let _: () = msg_send![native, setFrame: frame_rect display: YES];
+    }
 }
 
 unsafe fn string(value: &str) -> id {
@@ -57,36 +374,11 @@ extern "C" fn flush_popup(_this: &Object, _sel: Sel, _sender: id) {
                     let _: () = msg_send![native as id, orderOut: nil];
                 }
                 PopupOp::Resize(native, bounds) => {
-                    let native = native as id;
-                    let screens: id = msg_send![class!(NSScreen), screens];
-                    let primary: id = msg_send![screens, objectAtIndex: 0usize];
-                    let screen: NSRect = msg_send![primary, frame];
-                    let content_size = NSSize::new(
-                        f32::from(bounds.size.width) as f64,
-                        f32::from(bounds.size.height) as f64,
-                    );
-                    let _: () = msg_send![native, setContentSize: content_size];
-                    let origin = NSPoint::new(
-                        f32::from(bounds.origin.x) as f64,
-                        screen.size.height - f32::from(bounds.bottom()) as f64,
-                    );
-                    let _: () = msg_send![native, setFrameOrigin: origin];
+                    apply_popup_frame(native as id, bounds);
                 }
                 PopupOp::Show(native, bounds, shown) => {
                     let native = native as id;
-                    let screens: id = msg_send![class!(NSScreen), screens];
-                    let primary: id = msg_send![screens, objectAtIndex: 0usize];
-                    let screen: NSRect = msg_send![primary, frame];
-                    let content_size = NSSize::new(
-                        f32::from(bounds.size.width) as f64,
-                        f32::from(bounds.size.height) as f64,
-                    );
-                    let _: () = msg_send![native, setContentSize: content_size];
-                    let origin = NSPoint::new(
-                        f32::from(bounds.origin.x) as f64,
-                        screen.size.height - f32::from(bounds.bottom()) as f64,
-                    );
-                    let _: () = msg_send![native, setFrameOrigin: origin];
+                    apply_popup_frame(native, bounds);
                     let app = NSApplication::sharedApplication(nil);
                     let _: () = msg_send![app, activateIgnoringOtherApps: YES];
                     let shown = std::cell::Cell::new(Some(shown));
@@ -102,6 +394,15 @@ extern "C" fn flush_popup(_this: &Object, _sel: Sel, _sender: id) {
                     let _: () = msg_send![native, makeKeyAndOrderFront: nil];
                     let _: () = msg_send![class!(NSAnimationContext), endGrouping];
                 }
+                PopupOp::FocusMainWindow(native) => {
+                    let win = native as id;
+                    let visible: BOOL = msg_send![win, isVisible];
+                    if visible == YES {
+                        let app = NSApplication::sharedApplication(nil);
+                        let _: () = msg_send![app, activateIgnoringOtherApps: YES];
+                        let _: () = msg_send![win, makeKeyAndOrderFront: nil];
+                    }
+                }
             }
         }
         let _: () = msg_send![pool, drain];
@@ -112,7 +413,47 @@ static MAIN_WINDOW: AtomicUsize = AtomicUsize::new(0);
 static STATUS_ITEM: AtomicUsize = AtomicUsize::new(0);
 static READY: AtomicBool = AtomicBool::new(false);
 
-extern "C" fn toggle_popup(_this: &Object, _sel: Sel, _sender: id) {
+extern "C" fn toggle_popup(_this: &Object, _sel: Sel, sender: id) {
+    unsafe {
+        let screens = all_screens();
+        let mouse: NSPoint = msg_send![class!(NSEvent), mouseLocation];
+        let button = if sender != nil {
+            sender
+        } else {
+            let item = STATUS_ITEM.load(Ordering::Relaxed) as id;
+            if item != nil {
+                msg_send![item, button]
+            } else {
+                nil
+            }
+        };
+        let button_rect = button_screen_rect(button);
+        let app = NSApplication::sharedApplication(nil);
+        let event: id = msg_send![app, currentEvent];
+        let event_window_rect = if event != nil {
+            let event_window: id = msg_send![event, window];
+            if event_window != nil {
+                let frame: NSRect = msg_send![event_window, frame];
+                Some(AppKitRect::from_ns(frame))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(resolved) = resolve_popup_anchor(
+            &screens,
+            button_rect,
+            event_window_rect,
+            Some(AppKitPoint {
+                x: mouse.x,
+                y: mouse.y,
+            }),
+        ) {
+            *PENDING_ANCHOR.lock() = Some(resolved.anchor);
+            *LAST_ICON_RECT.lock() = Some(resolved.hit_rect);
+        }
+    }
     super::queue_command(super::TrayCommand::TogglePopup);
 }
 
@@ -350,6 +691,8 @@ impl Drop for Backend {
         READY.store(false, Ordering::Relaxed);
         STATUS_ITEM.store(0, Ordering::Relaxed);
         POPUP_TARGET.store(0, Ordering::Relaxed);
+        *PENDING_ANCHOR.lock() = None;
+        *LAST_ICON_RECT.lock() = None;
         unsafe {
             let bar = NSStatusBar::systemStatusBar(nil);
             let _: () = msg_send![bar, removeStatusItem: self.item];
@@ -364,6 +707,35 @@ impl Drop for Backend {
 
 pub fn available() -> bool {
     READY.load(Ordering::Relaxed)
+}
+
+pub fn init_dock_icon_hidden(hidden: bool) {
+    DOCK_ICON_HIDDEN.store(hidden, Ordering::Relaxed);
+}
+
+pub fn set_dock_icon_hidden(hidden: bool, cx: &mut gpui_kit::App) {
+    let effective = hidden && available();
+    if DOCK_ICON_HIDDEN.swap(effective, Ordering::Relaxed) == effective {
+        return;
+    }
+    let policy = if effective {
+        gpui_kit::ActivationPolicy::Accessory
+    } else {
+        gpui_kit::ActivationPolicy::Regular
+    };
+    cx.set_activation_policy(policy);
+    if !effective {
+        crate::app_icon::install();
+    }
+    let main_window = MAIN_WINDOW.load(Ordering::Relaxed);
+    if main_window != 0 {
+        unsafe {
+            let visible: BOOL = msg_send![main_window as id, isVisible];
+            if visible == YES {
+                post_popup(PopupOp::FocusMainWindow(main_window));
+            }
+        }
+    }
 }
 
 pub fn register_main_window(window: &Window) {
@@ -388,57 +760,115 @@ pub fn hide_main_window() {
     }
 }
 
+unsafe fn move_main_window_to_current_screen(window: id) {
+    unsafe {
+        let screens = all_screens();
+        if screens.is_empty() {
+            return;
+        }
+        let style_mask: usize = msg_send![window, styleMask];
+        let is_fullscreen = (style_mask & (1 << 14)) != 0; // NSWindowStyleMaskFullScreen
+        let current_frame = AppKitRect::from_ns(msg_send![window, frame]);
+        let raw_mouse: NSPoint = msg_send![class!(NSEvent), mouseLocation];
+        let mouse = AppKitPoint {
+            x: raw_mouse.x,
+            y: raw_mouse.y,
+        };
+        if let Some(target) =
+            reposition_window_to_screen(&screens, current_frame, mouse, is_fullscreen)
+        {
+            let frame = NSRect::new(
+                NSPoint::new(target.x, target.y),
+                NSSize::new(target.width, target.height),
+            );
+            let _: () = msg_send![window, setFrame: frame display: YES];
+        }
+    }
+}
+
 pub fn show_main_window() {
     let window = MAIN_WINDOW.load(Ordering::Relaxed) as id;
     if window != nil {
         unsafe {
+            let minimized: BOOL = msg_send![window, isMiniaturized];
+            if minimized == YES {
+                let _: () = msg_send![window, deminiaturize: nil];
+            }
+            move_main_window_to_current_screen(window);
             let app = NSApplication::sharedApplication(nil);
             let _: () = msg_send![app, activateIgnoringOtherApps: YES];
-            let _: () = msg_send![window, deminiaturize: nil];
             let _: () = msg_send![window, makeKeyAndOrderFront: nil];
         }
     }
 }
 
-unsafe fn icon_frame() -> Option<NSRect> {
+unsafe fn button_screen_rect(button: id) -> Option<AppKitRect> {
+    if button == nil {
+        return None;
+    }
+    unsafe {
+        let window: id = msg_send![button, window];
+        if window == nil {
+            return None;
+        }
+        // Before AppKit finishes laying out a newly created status item, its
+        // NSStatusBarWindow reports zero height at the origin; ignore that
+        // unplaced geometry instead of anchoring to y < 0.
+        let window_frame = AppKitRect::from_ns(msg_send![window, frame]);
+        if !window_frame.is_non_empty() {
+            return None;
+        }
+        let bounds: NSRect = msg_send![button, bounds];
+        let in_window: NSRect = msg_send![button, convertRect: bounds toView: nil];
+        let on_screen: NSRect = msg_send![window, convertRectToScreen: in_window];
+        let rect = AppKitRect::from_ns(on_screen);
+        if rect.is_non_empty() {
+            Some(rect)
+        } else {
+            Some(window_frame)
+        }
+    }
+}
+
+unsafe fn icon_frame() -> Option<AppKitRect> {
     let item = STATUS_ITEM.load(Ordering::Relaxed) as id;
     if item == nil {
         return None;
     }
-    let button: id = msg_send![item, button];
-    let window: id = msg_send![button, window];
-    if window == nil {
-        return None;
+    unsafe {
+        let button: id = msg_send![item, button];
+        button_screen_rect(button)
     }
-    Some(msg_send![window, frame])
 }
 
 pub fn popup_anchor() -> Option<super::PopupAnchor> {
+    if let Some(anchor) = PENDING_ANCHOR.lock().take() {
+        return Some(anchor);
+    }
     unsafe {
-        let frame = icon_frame()?;
-        let screens: id = msg_send![class!(NSScreen), screens];
-        let primary: id = msg_send![screens, objectAtIndex: 0usize];
-        let screen: NSRect = msg_send![primary, frame];
-        Some(super::PopupAnchor {
-            position: point(
-                px((frame.origin.x + frame.size.width / 2.) as f32),
-                px((screen.size.height - frame.origin.y - frame.size.height / 2.) as f32),
-            ),
-            work_area: None,
-        })
+        let screens = all_screens();
+        let rect = icon_frame();
+        let resolved = resolve_popup_anchor(&screens, rect, None, None)?;
+        *LAST_ICON_RECT.lock() = Some(resolved.hit_rect);
+        Some(resolved.anchor)
     }
 }
 
 pub fn pointer_on_icon() -> bool {
     unsafe {
-        let Some(rect) = icon_frame() else {
-            return false;
-        };
-        let p: NSPoint = msg_send![class!(NSEvent), mouseLocation];
-        p.x >= rect.origin.x
-            && p.x < rect.origin.x + rect.size.width
-            && p.y >= rect.origin.y
-            && p.y < rect.origin.y + rect.size.height
+        let raw: NSPoint = msg_send![class!(NSEvent), mouseLocation];
+        let p = AppKitPoint { x: raw.x, y: raw.y };
+        if let Some(rect) = icon_frame()
+            && rect.contains_closed(p)
+        {
+            return true;
+        }
+        if let Some(rect) = *LAST_ICON_RECT.lock()
+            && rect.contains_closed(p)
+        {
+            return true;
+        }
+        false
     }
 }
 
@@ -564,6 +994,7 @@ fn native_window(window: &Window) -> Option<id> {
 }
 
 pub fn hide_popup(window: &mut Window) {
+    *LAST_ICON_RECT.lock() = None;
     if let Some(native) = native_window(window) {
         post_popup(PopupOp::Hide(native as usize));
     }
@@ -595,7 +1026,35 @@ pub fn wake_existing(paths: &xrose_core::paths::AppPaths) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::format_fixed_speed;
+    use super::{
+        AppKitPoint, AppKitRect, ScreenGeometry, format_fixed_speed, reposition_window_to_screen,
+        resolve_popup_anchor, top_left_bounds_to_appkit_content_rect,
+    };
+    use gpui_kit::{Bounds, point, px, size};
+
+    fn screen(
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        menu_bar: f64,
+        dock_bottom: f64,
+    ) -> ScreenGeometry {
+        ScreenGeometry {
+            frame: AppKitRect {
+                x,
+                y,
+                width,
+                height,
+            },
+            visible_frame: AppKitRect {
+                x,
+                y: y + dock_bottom,
+                width,
+                height: height - menu_bar - dock_bottom,
+            },
+        }
+    }
 
     #[test]
     fn fixed_speed_always_returns_eight_ascii_chars() {
@@ -628,5 +1087,246 @@ mod tests {
             assert!(formatted.is_ascii());
             assert!(formatted.starts_with(' '));
         }
+    }
+
+    #[test]
+    fn popup_anchor_follows_secondary_screen_across_all_arrangements() {
+        let primary = screen(0.0, 0.0, 1728.0, 1117.0, 37.0, 70.0);
+        let arrangements = [
+            // Secondary monitor to the right and taller than primary.
+            screen(1728.0, 0.0, 2560.0, 1440.0, 25.0, 0.0),
+            // Secondary monitor to the left with a negative vertical offset.
+            screen(-1920.0, -200.0, 1920.0, 1080.0, 25.0, 0.0),
+            // Secondary monitor stacked above primary.
+            screen(0.0, 1117.0, 2560.0, 1440.0, 25.0, 0.0),
+            // Secondary monitor stacked below primary.
+            screen(0.0, -1080.0, 1920.0, 1080.0, 25.0, 0.0),
+        ];
+
+        for secondary in arrangements {
+            let screens = [primary, secondary];
+            let icon = AppKitRect {
+                x: secondary.frame.max_x() - 120.0,
+                y: secondary.visible_frame.max_y(),
+                width: 30.0,
+                height: 25.0,
+            };
+            let click = AppKitPoint {
+                x: icon.center().x,
+                y: secondary.frame.max_y(), // Exact top edge pixel of the secondary screen.
+            };
+            let resolved = resolve_popup_anchor(&screens, Some(icon), None, Some(click))
+                .expect("secondary anchor");
+            let work = resolved.anchor.work_area.expect("work area");
+            let popup = crate::tray::popup::popup_bounds(
+                Some(resolved.anchor.position),
+                work,
+                size(px(400.), px(520.)),
+            );
+            let appkit = top_left_bounds_to_appkit_content_rect(popup, primary.frame.height);
+            assert!(appkit.origin.x >= secondary.visible_frame.min_x() + 7.9);
+            assert!(appkit.origin.x + appkit.size.width <= secondary.visible_frame.max_x() - 7.9);
+            assert!(appkit.origin.y >= secondary.visible_frame.min_y() + 7.9);
+            assert!(
+                (appkit.origin.y + appkit.size.height - (secondary.visible_frame.max_y() - 8.0))
+                    .abs()
+                    < 0.5
+            );
+        }
+    }
+
+    #[test]
+    fn popup_anchor_prefers_clicked_monitor_when_status_window_stays_on_primary() {
+        let primary = screen(0.0, 0.0, 1728.0, 1117.0, 37.0, 70.0);
+        let secondary = screen(1728.0, 0.0, 2560.0, 1440.0, 25.0, 0.0);
+        let screens = [primary, secondary];
+        let primary_button = AppKitRect {
+            x: 1500.0,
+            y: 1080.0,
+            width: 30.0,
+            height: 37.0,
+        };
+        let click_on_secondary = AppKitPoint {
+            x: 3800.0,
+            y: 1428.0,
+        };
+
+        let resolved = resolve_popup_anchor(
+            &screens,
+            Some(primary_button),
+            None,
+            Some(click_on_secondary),
+        )
+        .expect("fallback secondary anchor");
+        let work = resolved.anchor.work_area.expect("work area");
+        assert_eq!(
+            work,
+            Bounds::new(
+                point(px(1728.0), px(1117.0 - 1415.0)),
+                size(px(2560.0), px(1415.0)),
+            )
+        );
+        assert_eq!(f32::from(resolved.anchor.position.x), 3800.0);
+        assert!(resolved.hit_rect.contains_closed(click_on_secondary));
+    }
+
+    #[test]
+    fn popup_anchor_uses_cloned_event_window_when_it_is_on_clicked_screen() {
+        let primary = screen(0.0, 0.0, 1728.0, 1117.0, 37.0, 70.0);
+        let secondary = screen(-1920.0, 0.0, 1920.0, 1080.0, 25.0, 0.0);
+        let screens = [primary, secondary];
+        let primary_button = AppKitRect {
+            x: 1500.0,
+            y: 1080.0,
+            width: 30.0,
+            height: 37.0,
+        };
+        let cloned_event_win = AppKitRect {
+            x: -320.0,
+            y: 1055.0,
+            width: 82.0,
+            height: 25.0,
+        };
+        let click = AppKitPoint {
+            x: -290.0,
+            y: 1068.0,
+        };
+
+        let resolved = resolve_popup_anchor(
+            &screens,
+            Some(primary_button),
+            Some(cloned_event_win),
+            Some(click),
+        )
+        .expect("cloned event window anchor");
+        assert_eq!(f32::from(resolved.anchor.position.x), -279.0);
+        assert_eq!(resolved.hit_rect, cloned_event_win);
+    }
+
+    #[test]
+    fn popup_anchor_handles_autohidden_menu_bar_without_overlapping_icon() {
+        let primary = screen(0.0, 0.0, 1512.0, 982.0, 0.0, 0.0);
+        let icon = AppKitRect {
+            x: 1200.0,
+            y: 957.0,
+            width: 28.0,
+            height: 25.0,
+        };
+        let resolved = resolve_popup_anchor(
+            &[primary],
+            Some(icon),
+            None,
+            Some(AppKitPoint {
+                x: 1214.0,
+                y: 969.0,
+            }),
+        )
+        .expect("autohidden anchor");
+        let work = resolved.anchor.work_area.expect("work area");
+        let popup = crate::tray::popup::popup_bounds(
+            Some(resolved.anchor.position),
+            work,
+            size(px(400.), px(500.)),
+        );
+        let appkit = top_left_bounds_to_appkit_content_rect(popup, primary.frame.height);
+        assert!((appkit.origin.y + appkit.size.height - (957.0 - 8.0)).abs() < 0.5);
+    }
+
+    #[test]
+    fn popup_anchor_falls_back_below_primary_menu_bar_when_icon_is_unplaced() {
+        let primary = screen(0.0, 0.0, 1920.0, 1080.0, 30.0, 60.0);
+        let resolved = resolve_popup_anchor(&[primary], None, None, None)
+            .expect("unplaced icon fallback anchor");
+        let work = resolved.anchor.work_area.expect("work area");
+        let popup = crate::tray::popup::popup_bounds(
+            Some(resolved.anchor.position),
+            work,
+            size(px(400.), px(484.)),
+        );
+        let appkit = top_left_bounds_to_appkit_content_rect(popup, primary.frame.height);
+        // Should sit 8pt below the 30pt menu bar at the top-right, never flipped to bottom.
+        assert!((appkit.origin.y + appkit.size.height - (1050.0 - 8.0)).abs() < 0.5);
+        assert!((appkit.origin.x - (1920.0 - 400.0 - 8.0)).abs() < 0.5);
+    }
+
+    #[test]
+    fn main_window_moves_centered_to_pointer_screen_only_when_on_another_display() {
+        let primary = screen(0.0, 0.0, 2560.0, 1440.0, 30.0, 0.0);
+        let secondary = screen(-1560.0, 400.0, 1560.0, 1040.0, 30.0, 60.0);
+        let screens = [primary, secondary];
+        let on_primary = AppKitRect {
+            x: 680.0,
+            y: 305.0,
+            width: 1200.0,
+            height: 800.0,
+        };
+
+        // Already on the pointer's screen: keep user's exact position and size.
+        assert_eq!(
+            reposition_window_to_screen(
+                &screens,
+                on_primary,
+                AppKitPoint {
+                    x: 1000.0,
+                    y: 700.0
+                },
+                false,
+            ),
+            None
+        );
+
+        // Pointer is on secondary screen: center inside secondary visible frame.
+        let moved = reposition_window_to_screen(
+            &screens,
+            on_primary,
+            AppKitPoint {
+                x: -400.0,
+                y: 1200.0,
+            },
+            false,
+        )
+        .expect("window should move to secondary display");
+        assert_eq!(
+            moved,
+            AppKitRect {
+                x: -1380.0,
+                y: 535.0,
+                width: 1200.0,
+                height: 800.0,
+            }
+        );
+
+        // Oversized window clamps to the smaller target display's visible frame.
+        let oversized = AppKitRect {
+            x: 100.0,
+            y: 100.0,
+            width: 2200.0,
+            height: 1200.0,
+        };
+        let clamped = reposition_window_to_screen(
+            &screens,
+            oversized,
+            AppKitPoint {
+                x: -400.0,
+                y: 1200.0,
+            },
+            false,
+        )
+        .expect("oversized window should clamp to target visible frame");
+        assert_eq!(clamped, secondary.visible_frame);
+
+        // Native fullscreen windows are never moved across displays.
+        assert_eq!(
+            reposition_window_to_screen(
+                &screens,
+                on_primary,
+                AppKitPoint {
+                    x: -400.0,
+                    y: 1200.0,
+                },
+                true,
+            ),
+            None
+        );
     }
 }

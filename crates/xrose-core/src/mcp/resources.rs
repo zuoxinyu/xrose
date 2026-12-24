@@ -1123,6 +1123,7 @@ pub(crate) fn read_resource(
                 "show_tray_speed": settings.show_tray_speed,
                 "show_tray_indicator": settings.show_tray_indicator,
                 "close_to_tray": settings.close_to_tray,
+                "hide_dock_icon": settings.hide_dock_icon,
                 "start_minimized": settings.start_minimized,
             })
         }
