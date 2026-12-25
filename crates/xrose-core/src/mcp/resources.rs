@@ -1715,10 +1715,20 @@ fn project_rule(group_id: Option<&str>, rule: &RouteRule, visibility: DetailVisi
 }
 
 fn project_action(action: &RouteAction) -> Value {
-    json!({
+    let mut obj = json!({
         "kind": action.kind,
         "group": action.group,
-    })
+    });
+    if let Some(exit) = &action.mesh_exit {
+        obj["mesh_exit"] = json!({
+            "profile_id": exit.profile_id,
+            "peer_id": exit.peer_id,
+            "provider": exit.provider,
+            "name": exit.name,
+            "gateway_id": exit.gateway_id,
+        });
+    }
+    obj
 }
 
 fn decode_cursor(grant_id: &str, parsed: &ParsedUri, rev: u64, limit: usize) -> McpResult<usize> {

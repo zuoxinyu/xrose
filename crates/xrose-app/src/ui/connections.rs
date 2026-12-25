@@ -1600,9 +1600,14 @@ impl AppView {
         ];
         let action_options = [
             (RouteActionKind::Proxy, self.tr("代理", "Proxy")),
+            (RouteActionKind::Mesh, self.tr("组网", "Mesh")),
             (RouteActionKind::Direct, self.tr("直连", "Direct")),
             (RouteActionKind::Block, self.tr("阻止", "Block")),
         ];
+        let failed_mesh_exit_label =
+            self.mesh_exit_dropdown_label(self.failed_batch_mesh_exit.as_ref());
+        let failed_mesh_missing =
+            action_kind == RouteActionKind::Mesh && self.failed_batch_mesh_exit.is_none();
         let selected_text = match lang {
             Language::Zh => format!("已选 {selected_count} 项"),
             Language::En => format!("{selected_count} selected"),
@@ -1709,6 +1714,11 @@ impl AppView {
                             .on_change(cx.listener(
                                 move |this, index: &usize, _, cx| {
                                     this.failed_batch_action = action_options[*index].0;
+                                    if this.failed_batch_action == RouteActionKind::Mesh
+                                        && this.failed_batch_mesh_exit.is_none()
+                                    {
+                                        this.failed_batch_mesh_exit = this.default_mesh_exit();
+                                    }
                                     cx.notify();
                                 },
                             )),
@@ -1730,6 +1740,23 @@ impl AppView {
                                     )),
                             )
                         })
+                        .when(action_kind == RouteActionKind::Mesh, |d| {
+                            d.child(
+                                Button::new("failed-batch-mesh-exit")
+                                    .compact()
+                                    .h(px(super::theme::CONTROL_HEIGHT))
+                                    .tooltip(failed_mesh_exit_label.clone())
+                                    .child(prefixed_dropdown_content(
+                                        self.tr("组网出口", "Mesh exit"),
+                                        failed_mesh_exit_label,
+                                        p,
+                                    ))
+                                    .dropdown_menu(menus::builder(
+                                        cx.entity().downgrade(),
+                                        MenuTarget::FailedBatchMeshExit,
+                                    )),
+                            )
+                        })
                         .child(
                             Button::new("failed-batch-apply")
                                 .compact()
@@ -1737,7 +1764,7 @@ impl AppView {
                                 .primary()
                                 .label(apply_label)
                                 .loading(self.snapshot.busy.iter().any(|k| k == "failed-rule"))
-                                .disabled(unique_rules == 0 || busy)
+                                .disabled(unique_rules == 0 || busy || failed_mesh_missing)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     let drafts: Vec<FailedRuleDraft> = selected_ids
                                         .iter()
@@ -1752,6 +1779,13 @@ impl AppView {
                                         group: if this.failed_batch_action == RouteActionKind::Proxy
                                         {
                                             this.failed_batch_group.clone()
+                                        } else {
+                                            None
+                                        },
+                                        mesh_exit: if this.failed_batch_action
+                                            == RouteActionKind::Mesh
+                                        {
+                                            this.failed_batch_mesh_exit.clone()
                                         } else {
                                             None
                                         },
@@ -1822,6 +1856,7 @@ impl AppView {
         let quick_label = match (record.outbound_direction, suggested.kind) {
             (OutboundDirection::Reject, _) => self.tr("直连放行", "Allow"),
             (_, RouteActionKind::Proxy) => self.tr("走代理", "Proxy"),
+            (_, RouteActionKind::Mesh) => self.tr("走组网", "Mesh"),
             (_, RouteActionKind::Direct) => self.tr("走直连", "Direct"),
             (_, RouteActionKind::Block) => self.tr("阻止", "Block"),
         };
@@ -2378,9 +2413,14 @@ impl AppView {
         ];
         let actions = [
             (RouteActionKind::Proxy, self.tr("代理", "Proxy")),
+            (RouteActionKind::Mesh, self.tr("组网", "Mesh")),
             (RouteActionKind::Direct, self.tr("直连", "Direct")),
             (RouteActionKind::Block, self.tr("阻止", "Block")),
         ];
+        let diag_mesh_exit_label =
+            self.mesh_exit_dropdown_label(self.diagnostic_rule_mesh_exit.as_ref());
+        let diag_mesh_missing = self.diagnostic_rule_action == RouteActionKind::Mesh
+            && self.diagnostic_rule_mesh_exit.is_none();
         div()
             .flex()
             .flex_col()
@@ -2452,6 +2492,11 @@ impl AppView {
                         .small()
                         .on_change(cx.listener(move |this, index: &usize, _, cx| {
                             this.diagnostic_rule_action = actions[*index].0;
+                            if this.diagnostic_rule_action == RouteActionKind::Mesh
+                                && this.diagnostic_rule_mesh_exit.is_none()
+                            {
+                                this.diagnostic_rule_mesh_exit = this.default_mesh_exit();
+                            }
                             cx.notify();
                         })),
                     )
@@ -2461,6 +2506,13 @@ impl AppView {
                             .tooltip(outbound_label.clone())
                             .child(prefixed_dropdown_content(self.tr("出站目标", "Outbound"), outbound_label, &p))
                             .dropdown_menu(menus::builder(cx.entity().downgrade(), MenuTarget::DiagnosticOutbound)))
+                    })
+                    .when(self.diagnostic_rule_action == RouteActionKind::Mesh, |d| {
+                        d.child(Button::new(SharedString::from(format!("{prefix}-rule-mesh-exit")))
+                            .compact().h(px(super::theme::CONTROL_HEIGHT))
+                            .tooltip(diag_mesh_exit_label.clone())
+                            .child(prefixed_dropdown_content(self.tr("组网出口", "Mesh exit"), diag_mesh_exit_label, &p))
+                            .dropdown_menu(menus::builder(cx.entity().downgrade(), MenuTarget::DiagnosticMeshExit)))
                     }),
             )
             .child(
@@ -2474,12 +2526,15 @@ impl AppView {
                             .compact().h(px(crate::ui::theme::CONTROL_HEIGHT))
                             .primary()
                             .label(self.tr("置顶添加", "Add at top"))
-                            .disabled(value.is_empty() || blocked_protected)
+                            .disabled(value.is_empty() || blocked_protected || diag_mesh_missing)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let action = RouteAction {
                                     kind: this.diagnostic_rule_action,
                                     group: if this.diagnostic_rule_action == RouteActionKind::Proxy {
                                         this.diagnostic_rule_group.clone()
+                                    } else { None },
+                                    mesh_exit: if this.diagnostic_rule_action == RouteActionKind::Mesh {
+                                        this.diagnostic_rule_mesh_exit.clone()
                                     } else { None },
                                 };
                                 if let Err(err) = this.service.add_diagnostic_rule(

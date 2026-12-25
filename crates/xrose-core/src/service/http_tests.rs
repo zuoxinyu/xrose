@@ -616,7 +616,9 @@ fn connected_mesh_node(
             .as_ref()
             .filter(|target| target.profile_id == profile)
         {
-            if target.peer_id != peer || target.address != address.to_string() {
+            if !target.matches_exit(profile, saved.provider, peer, address)
+                || target.address != address.to_string()
+            {
                 return Err(Error::config(
                     "此组网当前使用其他出口，请先选择并连接此出口，再进行 HTTP 测速",
                 ));
@@ -712,6 +714,20 @@ mod tests {
             .unwrap(),
             current
         );
+        snapshot.networks[0].peers[1].id = "b-rotated".into();
+        assert_eq!(
+            connected_mesh_node(
+                &profile,
+                &snapshot,
+                &mesh_model,
+                Some(current.clone()),
+                &profile.id,
+                "b-rotated"
+            )
+            .unwrap(),
+            current
+        );
+        snapshot.networks[0].peers[1].id = "b".into();
         assert!(
             connected_mesh_node(&profile, &snapshot, &mesh_model, None, &profile.id, "b").is_err()
         );

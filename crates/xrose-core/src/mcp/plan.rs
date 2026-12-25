@@ -1256,6 +1256,14 @@ fn apply_single_op(
                     return Err(McpError::validation_failed("出站组已停用或不存在"));
                 }
                 sim.referenced_groups.insert(gid.clone());
+            } else if rule.action.kind == RouteActionKind::Mesh {
+                if rule.action.mesh_exit.is_none() {
+                    return Err(McpError::validation_failed("组网分流规则必须指定组网出口"));
+                }
+                rule.action.group = None;
+            } else {
+                rule.action.group = None;
+                rule.action.mesh_exit = None;
             }
             if rule.id.trim().is_empty() {
                 rule.id = AppModel::new_rule_id();
@@ -1358,6 +1366,8 @@ fn apply_single_op(
                     return Err(McpError::validation_failed("默认出站组已停用或不存在"));
                 }
                 sim.referenced_groups.insert(gid.clone());
+            } else if action.kind == RouteActionKind::Mesh && action.mesh_exit.is_none() {
+                return Err(McpError::validation_failed("默认组网动作必须指定组网出口"));
             }
             let before = model.routing.final_action.clone();
             model.routing.final_action = action.clone();

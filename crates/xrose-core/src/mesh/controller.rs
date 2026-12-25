@@ -836,6 +836,7 @@ impl MeshController {
             None
         };
         let provider = profile.provider;
+        let exit_node = profile.exit_node.clone();
         let exit_bridge = self.exit_bridges.read().get(&id).cloned();
         let credential = || MeshSecret(uuid::Uuid::new_v4().simple().to_string());
         self.send(MeshCommand::Start {
@@ -855,7 +856,7 @@ impl MeshController {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
         loop {
             self.poll_status().await?;
-            if startup_ready(&self.networks.read(), &id, expected_exit)? {
+            if startup_ready(&self.networks.read(), &id, expected_exit, &exit_node)? {
                 return Ok(());
             }
             if tokio::time::Instant::now() >= deadline {
@@ -1015,19 +1016,33 @@ fn upsert_outbound(model: &mut crate::model::AppModel, mut node: crate::model::N
     }
 }
 
+/// Install or update the gateway node without auto-joining proxy/auto outbound groups.
+pub(crate) fn upsert_outbound_without_groups(
+    model: &mut crate::model::AppModel,
+    node: crate::model::Node,
+) {
+    let groups = model.groups.clone();
+    upsert_outbound(model, node);
+    model.groups = groups;
+}
+
 fn startup_ready(
     states: &[MeshRuntimeView],
     id: &str,
     expected_exit: Option<&str>,
+    expected_address: &str,
 ) -> Result<bool> {
     use super::MeshPhase;
     match states.iter().find(|state| state.profile_id == id) {
         Some(state) => match state.phase {
-            MeshPhase::Connected => Ok(expected_exit.is_none_or(|id| {
-                state
-                    .peers
-                    .iter()
-                    .any(|p| p.id == id && p.online && p.exit_selected && p.offers_exit)
+            MeshPhase::Connected => Ok(expected_exit.is_none_or(|expected| {
+                state.peers.iter().any(|p| {
+                    let matched = p.id == expected
+                        || (state.provider == MeshProvider::EasyTier
+                            && !expected_address.is_empty()
+                            && p.addresses.iter().any(|addr| addr == expected_address));
+                    matched && p.online && p.exit_selected && p.offers_exit
+                })
             })),
             MeshPhase::NeedsLogin | MeshPhase::NeedsApproval | MeshPhase::AwaitingConfig
                 if expected_exit.is_some() =>
@@ -1205,20 +1220,20 @@ mod tests {
             phase: MeshPhase::Starting,
             ..Default::default()
         };
-        assert!(!startup_ready(&[state.clone()], "requested", None).unwrap());
+        assert!(!startup_ready(&[state.clone()], "requested", None, "").unwrap());
         state.phase = MeshPhase::NeedsLogin;
-        assert!(startup_ready(&[state.clone()], "requested", None).unwrap());
+        assert!(startup_ready(&[state.clone()], "requested", None, "").unwrap());
         state.phase = MeshPhase::Connected;
-        assert!(startup_ready(&[state.clone()], "requested", None).unwrap());
+        assert!(startup_ready(&[state.clone()], "requested", None, "").unwrap());
         state.phase = MeshPhase::Failed;
         state.error = Some("模拟组件提前退出".into());
         assert!(
-            startup_ready(&[state], "requested", None)
+            startup_ready(&[state], "requested", None, "")
                 .unwrap_err()
                 .to_string()
                 .contains("模拟组件提前退出")
         );
-        assert!(startup_ready(&[], "requested", None).is_err());
+        assert!(startup_ready(&[], "requested", None, "").is_err());
     }
 
     #[test]
@@ -1238,6 +1253,7 @@ mod tests {
         let old = controller.profile(&id).unwrap();
         let mut state = MeshRuntimeView {
             profile_id: id.clone(),
+            provider: MeshProvider::Tailscale,
             phase: MeshPhase::Connected,
             peers: vec![MeshPeer {
                 id: "chosen".into(),
@@ -1247,12 +1263,31 @@ mod tests {
             }],
             ..Default::default()
         };
-        assert!(!startup_ready(std::slice::from_ref(&state), &id, Some("chosen")).unwrap());
+        assert!(!startup_ready(std::slice::from_ref(&state), &id, Some("chosen"), "").unwrap());
         state.peers[0].exit_selected = true;
-        assert!(!startup_ready(std::slice::from_ref(&state), &id, Some("different")).unwrap());
-        assert!(startup_ready(std::slice::from_ref(&state), &id, Some("chosen")).unwrap());
+        assert!(!startup_ready(std::slice::from_ref(&state), &id, Some("different"), "").unwrap());
+        assert!(startup_ready(std::slice::from_ref(&state), &id, Some("chosen"), "").unwrap());
         state.peers[0].online = false;
-        assert!(!startup_ready(&[state], &id, Some("chosen")).unwrap());
+        assert!(!startup_ready(&[state], &id, Some("chosen"), "").unwrap());
+
+        let easytier_state = MeshRuntimeView {
+            profile_id: id.clone(),
+            provider: MeshProvider::EasyTier,
+            phase: MeshPhase::Connected,
+            peers: vec![MeshPeer {
+                id: "9009".into(),
+                addresses: vec!["192.0.2.8".into()],
+                online: true,
+                offers_exit: true,
+                exit_selected: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(
+            startup_ready(&[easytier_state], &id, Some("1001"), "192.0.2.8").unwrap(),
+            "EasyTier startup should accept a rotated peer_id matching the configured exit IP"
+        );
 
         let mut model = crate::model::AppModel::default();
         let ordinary = crate::model::Node::new(
@@ -1622,7 +1657,7 @@ mod tests {
             phase: MeshPhase::AwaitingConfig,
             ..Default::default()
         }];
-        assert_eq!(startup_ready(&waiting, &id, None).unwrap(), true);
-        assert!(startup_ready(&waiting, &id, Some("peer-1")).is_err());
+        assert!(startup_ready(&waiting, &id, None, "").unwrap());
+        assert!(startup_ready(&waiting, &id, Some("peer-1"), "").is_err());
     }
 }

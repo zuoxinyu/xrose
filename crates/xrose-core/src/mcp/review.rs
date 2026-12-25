@@ -218,6 +218,13 @@ pub(crate) async fn run_review(
                 "action": {
                     "kind": preview.action.kind,
                     "group": preview.action.group,
+                    "mesh_exit": preview.action.mesh_exit.as_ref().map(|e| json!({
+                        "profile_id": e.profile_id,
+                        "peer_id": e.peer_id,
+                        "provider": e.provider,
+                        "name": e.name,
+                        "gateway_id": e.gateway_id,
+                    })),
                 },
                 "matched_rule": preview.rule.map(|r| json!({
                     "id": r.id,

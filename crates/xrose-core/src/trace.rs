@@ -703,6 +703,11 @@ async fn run_inner(service: &AppService, session: &mut TraceSession) -> Result<(
             .target
             .as_ref()
             .map(|target| target.name.clone());
+    } else if effective_action.kind == RouteActionKind::Mesh {
+        session.node_name = effective_action
+            .mesh_exit
+            .as_ref()
+            .map(|target| target.name.clone());
     }
     session.activate(TraceStepKind::Route, "正在匹配路由规则…");
     publish(service, session)?;
@@ -781,6 +786,12 @@ async fn run_inner(service: &AppService, session: &mut TraceSession) -> Result<(
             .unwrap_or_default()
     } else if let Some(route) = mesh {
         format!("组网接口 {} · {}", route.interface, route.cidr)
+    } else if effective_action.kind == RouteActionKind::Mesh {
+        effective_action
+            .mesh_exit
+            .as_ref()
+            .map(|target| format!("{} · {} 组网出口", target.name, target.provider.label()))
+            .unwrap_or_else(|| "组网出口".into())
     } else if direct {
         "本机直连".to_string()
     } else {

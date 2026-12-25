@@ -114,7 +114,9 @@ impl AppService {
                     network.profile_id == target.profile_id
                         && network.phase == MeshPhase::Connected
                         && network.peers.iter().any(|peer| {
-                            peer.id == target.peer_id && peer.online && peer.exit_selected
+                            target.matches_peer(&network.profile_id, network.provider, peer)
+                                && peer.online
+                                && peer.exit_selected
                         })
                 })
             })

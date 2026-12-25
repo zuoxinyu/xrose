@@ -136,6 +136,10 @@ pub fn action_label(model: &AppModel, action: &RouteAction) -> String {
     match action.kind {
         RouteActionKind::Direct => "直连".into(),
         RouteActionKind::Block => "阻止".into(),
+        RouteActionKind::Mesh => match action.mesh_exit.as_ref().filter(|t| !t.name.is_empty()) {
+            Some(target) => format!("组网 → {}", target.name),
+            None => "组网".into(),
+        },
         RouteActionKind::Proxy => {
             let name = action
                 .group

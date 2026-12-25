@@ -759,7 +759,10 @@ impl CoreAdapter for SingBoxAdapter {
                         // IP firewall rules need real destination addresses even on Mixed.
                         rules.push(json!({"action": "resolve"}));
                         resolve_direct = false;
-                    } else if rule.action.kind != crate::model::RouteActionKind::Block {
+                    } else if !matches!(
+                        rule.action.kind,
+                        crate::model::RouteActionKind::Block | crate::model::RouteActionKind::Mesh
+                    ) {
                         // Resolve only a flow about to be forwarded. Later process/domain
                         // blocks can still reject other flows before any resolver sees them.
                         let mut resolve = value.clone();
@@ -2360,6 +2363,28 @@ fn singbox_rule(
     }
     if object.is_empty() {
         return None;
+    }
+    if rule.action.kind == crate::model::RouteActionKind::Mesh {
+        return match action_tag(CoreKind::SingBox, model, &rule.action) {
+            Some(tag) if compiled_outbounds.contains(&tag) => {
+                object.insert("outbound".into(), json!(tag));
+                Some(Value::Object(object))
+            }
+            _ => {
+                let exit_name = rule
+                    .action
+                    .mesh_exit
+                    .as_ref()
+                    .map(|t| t.name.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("未配置");
+                warnings.push(format!(
+                    "规则“{}”引用的组网出口“{exit_name}”不可用，已跳过",
+                    rule.name
+                ));
+                None
+            }
+        };
     }
     let mut target = action_tag(CoreKind::SingBox, model, &rule.action)?;
     if target != "direct" && target != "block" && !compiled_outbounds.contains(&target) {

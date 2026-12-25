@@ -92,6 +92,7 @@ pub(super) fn choices(
 ) -> Vec<Choice> {
     let suffixes = mesh.magic_dns_suffixes();
     let mut choices = Vec::new();
+    let mut target_listed = false;
     for (profile, peer, address) in mesh.exits() {
         let gateway = format!("mesh-exit-{}", profile.id);
         let name = if peer.name.is_empty() {
@@ -105,7 +106,8 @@ pub(super) fn choices(
             .mesh_mode
             .target
             .as_ref()
-            .is_some_and(|target| target.profile_id == profile.id && target.peer_id == peer.id);
+            .is_some_and(|target| target.matches_peer(&profile.id, profile.provider, peer));
+        target_listed |= target;
         choices.push(Choice {
             profile: profile.id.clone(),
             peer: peer.id.clone(),
@@ -119,11 +121,7 @@ pub(super) fn choices(
             gateway,
         });
     }
-    if let Some(target) = model.mesh_mode.target.as_ref().filter(|target| {
-        !choices
-            .iter()
-            .any(|choice| choice.profile == target.profile_id && choice.peer == target.peer_id)
-    }) {
+    if !target_listed && let Some(target) = model.mesh_mode.target.as_ref() {
         if let (Some(profile), Ok(address)) = (
             mesh.profiles
                 .iter()
@@ -274,5 +272,50 @@ mod tests {
         assert!(options[0].selected);
         assert!(options[0].resumable);
         assert!(!options[0].online);
+    }
+
+    #[test]
+    fn easytier_rotated_peer_id_does_not_duplicate_saved_target_as_offline() {
+        let profile = MeshProfile {
+            name: "HomeNet".into(),
+            provider: xrose_core::mesh::MeshProvider::EasyTier,
+            ..Default::default()
+        }
+        .summary();
+        let peer = MeshPeer {
+            id: "9009".into(),
+            name: "office-exit".into(),
+            offers_exit: true,
+            online: true,
+            addresses: vec!["192.0.2.8".into()],
+            ..Default::default()
+        };
+        let mesh = MeshSnapshot {
+            profiles: vec![profile.clone()],
+            networks: vec![MeshRuntimeView {
+                profile_id: profile.id.clone(),
+                provider: profile.provider,
+                phase: MeshPhase::Connected,
+                peers: vec![peer],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut model = AppModel::default();
+        model.work_mode = xrose_core::model::WorkMode::Mesh;
+        model.mesh_mode.target = Some(xrose_core::model::MeshExitTarget {
+            profile_id: profile.id.clone(),
+            peer_id: "1001".into(),
+            provider: profile.provider,
+            name: "office-exit".into(),
+            address: "192.0.2.8".into(),
+            gateway_id: format!("mesh-exit-{}", profile.id),
+        });
+        let options = choices(&mesh, &model, false, Language::En);
+        assert_eq!(options.len(), 1);
+        assert_eq!(options[0].peer, "9009");
+        assert!(options[0].online);
+        assert!(options[0].selected);
+        assert!(options[0].resumable);
     }
 }

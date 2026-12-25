@@ -24,8 +24,11 @@ pub(super) enum MenuTarget {
     RoutingRules,
     RuleSetSources,
     RuleOutbound,
+    RuleMeshExit,
     DiagnosticOutbound,
+    DiagnosticMeshExit,
     FailedBatchOutbound,
+    FailedBatchMeshExit,
     OutboundGroup(String),
     GroupSwitchPolicy(String),
     ChainHop(usize),
@@ -65,8 +68,12 @@ pub(super) enum Command {
     SelectMeshExit(String, String),
     SetDefaultOutbound(String),
     SelectRuleOutbound(Option<String>),
+    SelectRuleMeshExit(xrose_core::model::MeshExitTarget),
     SelectDiagnosticOutbound(Option<String>),
+    SelectDiagnosticMeshExit(xrose_core::model::MeshExitTarget),
     SelectFailedBatchOutbound(Option<String>),
+    SelectFailedBatchMeshExit(xrose_core::model::MeshExitTarget),
+    AddRuleViaMeshExit(xrose_core::model::MeshExitTarget),
     EditOutboundGroup(String),
     DeleteOutboundGroup(String),
     SetGroupSwitchMode(String, SwitchMode),
@@ -178,8 +185,12 @@ impl Command {
             | Self::ImportRoute
             | Self::ExportRoute(_)
             | Self::SelectRuleOutbound(_)
+            | Self::SelectRuleMeshExit(_)
             | Self::SelectDiagnosticOutbound(_)
+            | Self::SelectDiagnosticMeshExit(_)
             | Self::SelectFailedBatchOutbound(_)
+            | Self::SelectFailedBatchMeshExit(_)
+            | Self::AddRuleViaMeshExit(_)
             | Self::EditOutboundGroup(_)
             | Self::OpenGroupSwitchSettings(_)
             | Self::NodeOutboundGroups(_)
@@ -675,12 +686,84 @@ impl AppView {
                     !peer.addresses.is_empty() && !busy("mesh"),
                     Command::ProbePeer(profile_id.clone(), peer_id.clone()),
                 ));
+                if peer.offers_exit
+                    && let Some(profile) = self
+                        .snapshot
+                        .mesh
+                        .profiles
+                        .iter()
+                        .find(|p| p.id == profile_id && !p.advertise_exit_node)
+                    && let Some(address) = peer.exit_address(provider)
+                {
+                    let target = xrose_core::model::MeshExitTarget {
+                        profile_id: profile.id.clone(),
+                        peer_id: peer.id.clone(),
+                        provider,
+                        name: if peer.name.is_empty() {
+                            profile.name.clone()
+                        } else {
+                            peer.name.clone()
+                        },
+                        address: address.to_string(),
+                        gateway_id: format!("mesh-exit-{}", profile.id),
+                    };
+                    menu = menu.item(item(
+                        &view,
+                        tr(
+                            lang,
+                            "添加走此出口的分流规则…",
+                            "Add routing rule via this exit…",
+                        ),
+                        true,
+                        Command::AddRuleViaMeshExit(target),
+                    ));
+                }
                 menu = menu.item(item(
                     &view,
                     tr(lang, "添加端口转发", "Add port forward"),
                     !busy("mesh") && !busy("mesh-forward") && peer.dial_address(provider).is_some(),
                     Command::AddPeerForward(profile_id, peer_id),
                 ));
+            }
+            MenuTarget::RuleMeshExit
+            | MenuTarget::DiagnosticMeshExit
+            | MenuTarget::FailedBatchMeshExit => {
+                let selected = match target {
+                    MenuTarget::DiagnosticMeshExit => &self.diagnostic_rule_mesh_exit,
+                    MenuTarget::FailedBatchMeshExit => &self.failed_batch_mesh_exit,
+                    _ => &self.rule_mesh_exit,
+                };
+                let select = |exit| match target {
+                    MenuTarget::DiagnosticMeshExit => Command::SelectDiagnosticMeshExit(exit),
+                    MenuTarget::FailedBatchMeshExit => Command::SelectFailedBatchMeshExit(exit),
+                    _ => Command::SelectRuleMeshExit(exit),
+                };
+                let options = self.mesh_exit_options();
+                if options.is_empty() {
+                    menu = menu.item(
+                        PopupMenuItem::new(tr(
+                            lang,
+                            "暂无可用组网出口（请先连接含出口设备的组网）",
+                            "No mesh exits available (connect a mesh with an exit node)",
+                        ))
+                        .disabled(true),
+                    );
+                } else {
+                    for (exit, label, online) in options {
+                        let is_selected = selected.as_ref().is_some_and(|cur| {
+                            cur.profile_id == exit.profile_id
+                                && (cur.address == exit.address
+                                    || (!cur.peer_id.is_empty() && cur.peer_id == exit.peer_id))
+                        });
+                        let item_label: SharedString = if online {
+                            label.into()
+                        } else {
+                            format!("{label}{}", tr(lang, "（离线）", " (offline)")).into()
+                        };
+                        menu = menu
+                            .item(item(&view, item_label, true, select(exit)).checked(is_selected));
+                    }
+                }
             }
             MenuTarget::RuleOutbound
             | MenuTarget::DiagnosticOutbound
@@ -939,23 +1022,33 @@ impl AppView {
                             .separator();
                     }
                     HttpTestTarget::MeshExit { profile, peer } => {
+                        let live_peer = self
+                            .snapshot
+                            .mesh
+                            .networks
+                            .iter()
+                            .find(|net| net.profile_id == *profile)
+                            .and_then(|net| {
+                                net.peers
+                                    .iter()
+                                    .find(|p| p.id == *peer)
+                                    .map(|p| (net.provider, p))
+                            });
                         let target_matches = self
                             .snapshot
                             .model
                             .mesh_mode
                             .target
                             .as_ref()
-                            .is_some_and(|t| t.profile_id == *profile && t.peer_id == *peer);
+                            .is_some_and(|t| {
+                                (t.profile_id == *profile && t.peer_id == *peer)
+                                    || live_peer.is_some_and(|(provider, p)| {
+                                        t.matches_peer(profile, provider, p)
+                                    })
+                            });
                         let selected =
                             self.snapshot.model.work_mode == WorkMode::Mesh && target_matches;
-                        let online = self
-                            .snapshot
-                            .mesh
-                            .networks
-                            .iter()
-                            .find(|net| net.profile_id == *profile)
-                            .and_then(|net| net.peers.iter().find(|p| p.id == *peer))
-                            .is_some_and(|p| p.online);
+                        let online = live_peer.is_some_and(|(_, p)| p.online);
                         let can_activate = !selected
                             && (online || target_matches)
                             && !busy("mesh")
@@ -1559,6 +1652,7 @@ impl AppView {
                 let proxy_action = RouteAction {
                     kind: xrose_core::model::RouteActionKind::Proxy,
                     group: self.failed_batch_group.clone(),
+                    mesh_exit: None,
                 };
                 if let Some(root) = &record.root_domain {
                     let expr = if self.hide_ips {
@@ -2093,6 +2187,9 @@ impl AppView {
                     self.rule_outbound_group = id;
                 }
             }
+            Command::SelectRuleMeshExit(target) => {
+                self.rule_mesh_exit = Some(target);
+            }
             Command::SelectDiagnosticOutbound(id) => {
                 if id.as_ref().is_none_or(|id| {
                     self.snapshot
@@ -2103,6 +2200,9 @@ impl AppView {
                     self.diagnostic_rule_group = id;
                 }
             }
+            Command::SelectDiagnosticMeshExit(target) => {
+                self.diagnostic_rule_mesh_exit = Some(target);
+            }
             Command::SelectFailedBatchOutbound(id) => {
                 if id.as_ref().is_none_or(|id| {
                     self.snapshot
@@ -2112,6 +2212,16 @@ impl AppView {
                 }) {
                     self.failed_batch_group = id;
                 }
+            }
+            Command::SelectFailedBatchMeshExit(target) => {
+                self.failed_batch_mesh_exit = Some(target);
+            }
+            Command::AddRuleViaMeshExit(target) => {
+                self.reset_rule_composer(window, cx);
+                self.rule_action = xrose_core::model::RouteActionKind::Mesh;
+                self.rule_mesh_exit = Some(target);
+                self.show_rule_form = true;
+                self.navigate(super::Page::Routing, cx);
             }
             Command::SetDefaultOutbound(id) => {
                 if let Err(err) = self.service.set_default_outbound_group(&id) {

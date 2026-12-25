@@ -297,64 +297,15 @@ pub fn build(service: &AppService) -> Dashboard {
                 }
             }),
     );
-    let mut target_listed = false;
-    for (profile, peer, _) in snapshot.mesh.exits() {
-        let current = model
-            .mesh_mode
-            .target
-            .as_ref()
-            .is_some_and(|target| target.profile_id == profile.id && target.peer_id == peer.id);
-        target_listed |= current;
-        let name = if peer.name.is_empty() {
-            profile.name.clone()
-        } else if hide_ips {
-            xrose_core::privacy::mask_magic_dns_name(&peer.name, &suffixes)
-        } else {
-            peer.name.clone()
-        };
-        nodes.push(DashboardNode {
-            id: format!("mesh:{}:{}", profile.id, peer.id),
-            label: format!("{} · {name}", tr(language, "组网", "Mesh")),
-            delay_ms: snapshot
-                .latency
-                .get(
-                    &HttpTestTarget::MeshExit {
-                        profile: profile.id.clone(),
-                        peer: peer.id.clone(),
-                    }
-                    .key(),
-                )
-                .filter(|entry| entry.is_http())
-                .and_then(|entry| entry.delay_ms),
-            active: model.work_mode == WorkMode::Mesh
-                && model.mesh_mode.target.as_ref().is_some_and(|target| {
-                    target.profile_id == profile.id && target.peer_id == peer.id
-                }),
-            action: (peer.online || current).then(|| TrayAction::SelectMeshExit {
-                profile_id: profile.id.clone(),
-                peer_id: peer.id.clone(),
-            }),
-        });
-    }
-    if !target_listed && let Some(target) = &model.mesh_mode.target {
-        let name = if hide_ips {
-            xrose_core::privacy::mask_server_in_label(
-                &target.name,
-                &target.address,
-                "•••",
-                &suffixes,
-            )
-        } else {
-            target.name.clone()
-        };
-        nodes.push(DashboardNode {
-            id: format!("mesh:{}:{}", target.profile_id, target.peer_id),
-            label: format!("{} · {name}", tr(language, "组网", "Mesh")),
-            delay_ms: None,
-            active: model.work_mode == WorkMode::Mesh,
-            action: Some(TrayAction::SelectMode(WorkMode::Mesh)),
-        });
-    }
+    append_mesh_exit_nodes(
+        &mut nodes,
+        model,
+        &snapshot.mesh,
+        &snapshot.latency,
+        language,
+        hide_ips,
+        &suffixes,
+    );
     let easytier = mesh_status(&snapshot, xrose_core::mesh::MeshProvider::EasyTier);
     let tailscale = mesh_status(&snapshot, xrose_core::mesh::MeshProvider::Tailscale);
     let busy_core = snapshot
@@ -394,6 +345,7 @@ pub fn build(service: &AppService) -> Dashboard {
             let fix_label = match (record.outbound_direction, suggested.kind) {
                 (OutboundDirection::Reject, _) => tr(language, "放行", "Allow"),
                 (_, RouteActionKind::Proxy) => tr(language, "走代理", "Proxy"),
+                (_, RouteActionKind::Mesh) => tr(language, "走组网", "Mesh"),
                 (_, RouteActionKind::Direct) => tr(language, "走直连", "Direct"),
                 (_, RouteActionKind::Block) => tr(language, "阻止", "Block"),
             };
@@ -638,11 +590,78 @@ pub fn dispatch(action: TrayAction, service: &AppService) -> Option<TrayCommand>
     None
 }
 
+fn append_mesh_exit_nodes(
+    nodes: &mut Vec<DashboardNode>,
+    model: &xrose_core::model::AppModel,
+    mesh: &xrose_core::mesh::MeshSnapshot,
+    latency: &std::collections::BTreeMap<String, xrose_core::storage::LatencyEntry>,
+    language: Language,
+    hide_ips: bool,
+    suffixes: &[&str],
+) {
+    let mut target_listed = false;
+    for (profile, peer, _) in mesh.exits() {
+        let current = model
+            .mesh_mode
+            .target
+            .as_ref()
+            .is_some_and(|target| target.matches_peer(&profile.id, profile.provider, peer));
+        target_listed |= current;
+        let name = if peer.name.is_empty() {
+            profile.name.clone()
+        } else if hide_ips {
+            xrose_core::privacy::mask_magic_dns_name(&peer.name, suffixes)
+        } else {
+            peer.name.clone()
+        };
+        nodes.push(DashboardNode {
+            id: format!("mesh:{}:{}", profile.id, peer.id),
+            label: format!("{} · {name}", tr(language, "组网", "Mesh")),
+            delay_ms: latency
+                .get(
+                    &HttpTestTarget::MeshExit {
+                        profile: profile.id.clone(),
+                        peer: peer.id.clone(),
+                    }
+                    .key(),
+                )
+                .filter(|entry| entry.is_http())
+                .and_then(|entry| entry.delay_ms),
+            active: model.work_mode == WorkMode::Mesh && current,
+            action: (peer.online || current).then(|| TrayAction::SelectMeshExit {
+                profile_id: profile.id.clone(),
+                peer_id: peer.id.clone(),
+            }),
+        });
+    }
+    if !target_listed && let Some(target) = &model.mesh_mode.target {
+        let name = if hide_ips {
+            xrose_core::privacy::mask_server_in_label(
+                &target.name,
+                &target.address,
+                "•••",
+                suffixes,
+            )
+        } else {
+            target.name.clone()
+        };
+        nodes.push(DashboardNode {
+            id: format!("mesh:{}:{}", target.profile_id, target.peer_id),
+            label: format!("{} · {name}", tr(language, "组网", "Mesh")),
+            delay_ms: None,
+            active: model.work_mode == WorkMode::Mesh,
+            action: Some(TrayAction::SelectMode(WorkMode::Mesh)),
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Dashboard, DashboardMeshStatus};
-    use xrose_core::mesh::{MeshPhase, MeshProvider};
-    use xrose_core::model::RoutePreset;
+    use super::{Dashboard, DashboardMeshStatus, append_mesh_exit_nodes};
+    use xrose_core::mesh::{
+        MeshPeer, MeshPhase, MeshProfile, MeshProvider, MeshRuntimeView, MeshSnapshot,
+    };
+    use xrose_core::model::{AppModel, MeshExitTarget, RoutePreset, WorkMode};
     use xrose_core::settings::Language;
 
     fn mesh_stub(provider: MeshProvider) -> DashboardMeshStatus {
@@ -712,5 +731,57 @@ mod tests {
         d.tailscale.retrying = true;
         assert!(d.any_service_active());
         assert!(d.tailscale.is_stoppable());
+    }
+
+    #[test]
+    fn tray_mesh_exits_deduplicate_easytier_target_after_peer_id_rotation() {
+        let profile = MeshProfile {
+            name: "HomeNet".into(),
+            provider: MeshProvider::EasyTier,
+            ..Default::default()
+        }
+        .summary();
+        let mesh = MeshSnapshot {
+            profiles: vec![profile.clone()],
+            networks: vec![MeshRuntimeView {
+                profile_id: profile.id.clone(),
+                provider: profile.provider,
+                phase: MeshPhase::Connected,
+                peers: vec![MeshPeer {
+                    id: "9009".into(),
+                    name: "office-exit".into(),
+                    online: true,
+                    offers_exit: true,
+                    addresses: vec!["192.0.2.8".into()],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut model = AppModel::default();
+        model.work_mode = WorkMode::Mesh;
+        model.mesh_mode.target = Some(MeshExitTarget {
+            profile_id: profile.id.clone(),
+            peer_id: "1001".into(),
+            provider: profile.provider,
+            name: "office-exit".into(),
+            address: "192.0.2.8".into(),
+            gateway_id: format!("mesh-exit-{}", profile.id),
+        });
+        let latency = std::collections::BTreeMap::new();
+        let mut nodes = Vec::new();
+        append_mesh_exit_nodes(
+            &mut nodes,
+            &model,
+            &mesh,
+            &latency,
+            Language::En,
+            false,
+            &[],
+        );
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].id, format!("mesh:{}:9009", profile.id));
+        assert!(nodes[0].active);
     }
 }

@@ -217,7 +217,7 @@ impl AppService {
         &self,
         explicit_ids: &[u64],
         specs: Vec<(String, Matchers)>,
-        action: RouteAction,
+        mut action: RouteAction,
         immediate_reload: bool,
     ) -> Result<(BatchRuleApplyOutcome, String)> {
         for (_, matchers) in &specs {
@@ -227,13 +227,20 @@ impl AppService {
                 ));
             }
         }
-        let (work_mode, outbound_label, applied_entries, rules_saved) = {
+        let (work_mode, outbound_label, applied_entries, rules_saved, prepared_mesh) = {
             let _write_lock = crate::mcp::owner::DirectoryWriteLock::acquire(&self.inner.paths)?;
             let mut model = self.inner.model.write();
+            let mut next = model.clone();
+            let prepared_mesh = if action.kind == RouteActionKind::Mesh {
+                self.prepare_mesh_route_for_model(&mut next, None, &mut action)?
+            } else {
+                action.mesh_exit = None;
+                None
+            };
             let outbound_label = match action.kind {
                 RouteActionKind::Proxy => {
                     if let Some(group_id) = &action.group {
-                        let Some(group) = model.group(group_id).filter(|g| g.enabled) else {
+                        let Some(group) = next.group(group_id).filter(|g| g.enabled) else {
                             return Err(Error::config("所选出站组已不存在或已停用，请重新选择"));
                         };
                         group.name.clone()
@@ -241,10 +248,15 @@ impl AppService {
                         "默认出站组".to_owned()
                     }
                 }
+                RouteActionKind::Mesh => action
+                    .mesh_exit
+                    .as_ref()
+                    .map(|t| t.name.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "组网出口".to_owned()),
                 RouteActionKind::Direct => "直连".to_owned(),
                 RouteActionKind::Block => "阻止".to_owned(),
             };
-            let mut next = model.clone();
             let mut applied_entries = Vec::with_capacity(specs.len());
             let mut inserted_rules = Vec::with_capacity(specs.len());
             for (expr, matchers) in specs {
@@ -270,12 +282,18 @@ impl AppService {
             {
                 let mut rev = self.inner.revisions.write();
                 rev.profile_id = Some(profile.clone());
-                rev.bump(&[ConfigSubdomain::Routing]);
+                rev.bump(&[ConfigSubdomain::Routing, ConfigSubdomain::Nodes]);
             }
             *self.inner.active_profile.write() = Some(profile);
             let mode = next.work_mode;
             *model = next;
-            (mode, outbound_label, applied_entries, rules_saved)
+            (
+                mode,
+                outbound_label,
+                applied_entries,
+                rules_saved,
+                prepared_mesh,
+            )
         };
 
         let records_marked = {
@@ -284,6 +302,7 @@ impl AppService {
         };
         self.publish_failed_connections();
         self.mark_dirty();
+        self.apply_prepared_mesh_route(prepared_mesh, immediate_reload);
 
         let running = self.is_running();
         let hot_reload = self.settings().hot_reload;
@@ -294,6 +313,7 @@ impl AppService {
 
         let action_desc = match action.kind {
             RouteActionKind::Proxy => format!("代理（{outbound_label}）"),
+            RouteActionKind::Mesh => format!("组网（{outbound_label}）"),
             RouteActionKind::Direct => "直连".to_owned(),
             RouteActionKind::Block => "阻止".to_owned(),
         };

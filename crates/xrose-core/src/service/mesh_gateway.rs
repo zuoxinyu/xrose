@@ -34,6 +34,21 @@ fn references_gateway(model: &AppModel, node_id: &str) -> bool {
         .groups
         .iter()
         .any(|group| group.enabled && group.members.iter().any(|id| id == node_id))
+        || model.routing.effective_rules().any(|rule| {
+            rule.action.kind == crate::model::RouteActionKind::Mesh
+                && rule
+                    .action
+                    .mesh_exit
+                    .as_ref()
+                    .is_some_and(|target| target.gateway_id == node_id)
+        })
+        || (model.routing.final_action.kind == crate::model::RouteActionKind::Mesh
+            && model
+                .routing
+                .final_action
+                .mesh_exit
+                .as_ref()
+                .is_some_and(|target| target.gateway_id == node_id))
         || model.dns.servers.iter().any(|server| {
             server.detour.as_deref().is_some_and(|detour| {
                 detour == node_id

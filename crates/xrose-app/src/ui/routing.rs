@@ -1067,12 +1067,123 @@ impl AppView {
         });
     }
 
+    pub(super) fn mesh_exit_options(
+        &self,
+    ) -> Vec<(xrose_core::model::MeshExitTarget, String, bool)> {
+        let suffixes = self.snapshot.mesh.magic_dns_suffixes();
+        let mut options = Vec::new();
+        for (profile, peer, address) in self.snapshot.mesh.exits() {
+            let raw_name = if peer.name.is_empty() {
+                profile.name.clone()
+            } else {
+                peer.name.clone()
+            };
+            let visible_name = if self.hide_ips {
+                xrose_core::privacy::mask_magic_dns_name(&raw_name, &suffixes)
+            } else {
+                raw_name.clone()
+            };
+            let target = xrose_core::model::MeshExitTarget {
+                profile_id: profile.id.clone(),
+                peer_id: peer.id.clone(),
+                provider: profile.provider,
+                name: raw_name,
+                address: address.to_string(),
+                gateway_id: format!("mesh-exit-{}", profile.id),
+            };
+            let label = format!(
+                "{visible_name} · {} · {}",
+                profile.provider.label(),
+                profile.name
+            );
+            options.push((target, label, peer.online));
+        }
+        for profile in &self.snapshot.mesh.profiles {
+            if profile.advertise_exit_node || profile.exit_node.trim().is_empty() {
+                continue;
+            }
+            if options.iter().any(|(target, _, _)| {
+                target.profile_id == profile.id && target.address == profile.exit_node
+            }) {
+                continue;
+            }
+            let addr_label = if self.hide_ips {
+                profile
+                    .exit_node
+                    .parse::<std::net::IpAddr>()
+                    .map(xrose_core::privacy::mask_ip)
+                    .unwrap_or_else(|_| "•••".into())
+            } else {
+                profile.exit_node.clone()
+            };
+            let target = xrose_core::model::MeshExitTarget {
+                profile_id: profile.id.clone(),
+                peer_id: String::new(),
+                provider: profile.provider,
+                name: format!("{} · {}", profile.name, profile.exit_node),
+                address: profile.exit_node.clone(),
+                gateway_id: format!("mesh-exit-{}", profile.id),
+            };
+            let label = format!(
+                "{} · {} ({addr_label})",
+                profile.name,
+                profile.provider.label()
+            );
+            options.push((target, label, false));
+        }
+        options.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.1.cmp(&b.1)));
+        options
+    }
+
+    pub(super) fn default_mesh_exit(&self) -> Option<xrose_core::model::MeshExitTarget> {
+        self.mesh_exit_options()
+            .into_iter()
+            .next()
+            .map(|(target, _, _)| target)
+    }
+
+    pub(super) fn mesh_exit_dropdown_label(
+        &self,
+        selected: Option<&xrose_core::model::MeshExitTarget>,
+    ) -> SharedString {
+        let Some(target) = selected else {
+            return self.tr("选择组网出口", "Select mesh exit");
+        };
+        let suffixes = self.snapshot.mesh.magic_dns_suffixes();
+        let name = if self.hide_ips {
+            xrose_core::privacy::mask_server_in_label(
+                &target.name,
+                &target.address,
+                "•••",
+                &suffixes,
+            )
+        } else {
+            target.name.clone()
+        };
+        if let Some(profile) = self
+            .snapshot
+            .mesh
+            .profiles
+            .iter()
+            .find(|p| p.id == target.profile_id)
+        {
+            if name.starts_with(&profile.name) {
+                name.into()
+            } else {
+                format!("{name} · {}", profile.name).into()
+            }
+        } else {
+            name.into()
+        }
+    }
+
     pub(super) fn reset_rule_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.editing_rule = None;
         self.rule_draft_matchers = Matchers::default();
         self.matcher_kind = MatcherKind::Suffix;
         self.rule_action = RouteActionKind::Proxy;
         self.rule_outbound_group = None;
+        self.rule_mesh_exit = None;
         let placeholder = self.matcher_kind.placeholder(self.lang());
         self.rule_name
             .update(cx, |input, cx| input.set_value("", window, cx));
@@ -1116,6 +1227,7 @@ impl AppView {
         self.matcher_kind = primary;
         self.rule_action = rule.action.kind;
         self.rule_outbound_group = rule.action.group.clone();
+        self.rule_mesh_exit = rule.action.mesh_exit.clone();
         let placeholder = primary.placeholder(self.lang());
         let initial_value = if primary == MatcherKind::Network {
             String::new()
@@ -1155,6 +1267,7 @@ impl AppView {
             .collect();
         let action_kinds = [
             RouteActionKind::Proxy,
+            RouteActionKind::Mesh,
             RouteActionKind::Direct,
             RouteActionKind::Block,
         ];
@@ -1166,6 +1279,8 @@ impl AppView {
                 .unwrap_or_else(|| self.tr("请重新选择", "Select again")),
             None => self.tr("默认出站组", "Default outbound group"),
         };
+        let mesh_exit_label = self.mesh_exit_dropdown_label(self.rule_mesh_exit.as_ref());
+        let has_mesh_exits = !self.mesh_exit_options().is_empty();
         let field_label = |text: SharedString| inline_field_label(p, text);
 
         div()
@@ -1383,6 +1498,7 @@ impl AppView {
                                     "rule-action",
                                     vec![
                                         self.tr("代理", "Proxy"),
+                                        self.tr("组网", "Mesh"),
                                         self.tr("直连", "Direct"),
                                         self.tr("阻止", "Block"),
                                     ],
@@ -1394,6 +1510,11 @@ impl AppView {
                                 .on_change(cx.listener(
                                     move |this, index, _, cx| {
                                         this.rule_action = action_kinds[*index];
+                                        if this.rule_action == RouteActionKind::Mesh
+                                            && this.rule_mesh_exit.is_none()
+                                        {
+                                            this.rule_mesh_exit = this.default_mesh_exit();
+                                        }
                                         cx.notify();
                                     },
                                 )),
@@ -1415,21 +1536,52 @@ impl AppView {
                                         )),
                                 )
                             })
-                            .when(self.rule_action != RouteActionKind::Proxy, |d| {
-                                d.child(div().text_xs().text_color(p.muted_fg).child(
-                                    match self.rule_action {
-                                        RouteActionKind::Direct => self.tr(
-                                            "不经代理，直接由本地网络发出",
-                                            "Send directly without proxy",
-                                        ),
-                                        RouteActionKind::Block => self.tr(
-                                            "直接拒绝或丢弃匹配连接",
-                                            "Reject or drop matching connections",
-                                        ),
-                                        RouteActionKind::Proxy => unreachable!(),
-                                    },
-                                ))
-                            }),
+                            .when(self.rule_action == RouteActionKind::Mesh, |d| {
+                                d.child(
+                                    Button::new("rule-mesh-exit")
+                                        .compact()
+                                        .h(px(super::theme::CONTROL_HEIGHT))
+                                        .tooltip(mesh_exit_label.clone())
+                                        .child(prefixed_dropdown_content(
+                                            self.tr("组网出口", "Mesh exit"),
+                                            mesh_exit_label.clone(),
+                                            p,
+                                        ))
+                                        .dropdown_menu(menus::builder(
+                                            cx.entity().downgrade(),
+                                            MenuTarget::RuleMeshExit,
+                                        )),
+                                )
+                                .when(!has_mesh_exits, |d| {
+                                    d.child(div().text_xs().text_color(p.muted_fg).child(self.tr(
+                                        "请先在「组网」页连接含出口设备的网络",
+                                        "Connect a mesh with an exit node first",
+                                    )))
+                                })
+                            })
+                            .when(
+                                matches!(
+                                    self.rule_action,
+                                    RouteActionKind::Direct | RouteActionKind::Block
+                                ),
+                                |d| {
+                                    d.child(div().text_xs().text_color(p.muted_fg).child(
+                                        match self.rule_action {
+                                            RouteActionKind::Direct => self.tr(
+                                                "不经代理，直接由本地网络发出",
+                                                "Send directly without proxy",
+                                            ),
+                                            RouteActionKind::Block => self.tr(
+                                                "直接拒绝或丢弃匹配连接",
+                                                "Reject or drop matching connections",
+                                            ),
+                                            RouteActionKind::Proxy | RouteActionKind::Mesh => {
+                                                unreachable!()
+                                            }
+                                        },
+                                    ))
+                                },
+                            ),
                     )
                     .child(
                         div()
@@ -1484,6 +1636,16 @@ impl AppView {
                                                 return;
                                             }
                                         }
+                                        if this.rule_action == RouteActionKind::Mesh
+                                            && this.rule_mesh_exit.is_none()
+                                        {
+                                            this.service.toast(
+                                                xrose_core::service::ToastLevel::Warning,
+                                                this.tr("请选择组网出口", "Select a mesh exit")
+                                                    .to_string(),
+                                            );
+                                            return;
+                                        }
                                         let name = this.rule_name.read(cx).value().to_string();
                                         let mut rule = RouteRule::new(
                                             if name.trim().is_empty() {
@@ -1497,6 +1659,13 @@ impl AppView {
                                                 group: if this.rule_action == RouteActionKind::Proxy
                                                 {
                                                     this.rule_outbound_group.clone()
+                                                } else {
+                                                    None
+                                                },
+                                                mesh_exit: if this.rule_action
+                                                    == RouteActionKind::Mesh
+                                                {
+                                                    this.rule_mesh_exit.clone()
                                                 } else {
                                                     None
                                                 },
@@ -1559,16 +1728,29 @@ impl AppView {
         model: &xrose_core::model::AppModel,
         action: &RouteAction,
     ) -> Option<String> {
-        if action.kind != RouteActionKind::Proxy {
-            return None;
+        match action.kind {
+            RouteActionKind::Proxy => action
+                .group
+                .as_ref()
+                .and_then(|id| model.group(id))
+                .or_else(|| model.default_group_id().and_then(|id| model.group(&id)))
+                .filter(|group| group.name != "代理" && !group.name.eq_ignore_ascii_case("proxy"))
+                .map(|group| group.name.clone()),
+            RouteActionKind::Mesh => action.mesh_exit.as_ref().map(|target| {
+                let suffixes = self.snapshot.mesh.magic_dns_suffixes();
+                if self.hide_ips {
+                    xrose_core::privacy::mask_server_in_label(
+                        &target.name,
+                        &target.address,
+                        "•••",
+                        &suffixes,
+                    )
+                } else {
+                    target.name.clone()
+                }
+            }),
+            RouteActionKind::Direct | RouteActionKind::Block => None,
         }
-        action
-            .group
-            .as_ref()
-            .and_then(|id| model.group(id))
-            .or_else(|| model.default_group_id().and_then(|id| model.group(&id)))
-            .filter(|group| group.name != "代理" && !group.name.eq_ignore_ascii_case("proxy"))
-            .map(|group| group.name.clone())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1592,6 +1774,7 @@ impl AppView {
         let hover_bg = p.row_hover();
         let (fg, bg) = match rule.action.kind {
             RouteActionKind::Proxy => (p.primary, p.accent),
+            RouteActionKind::Mesh => (p.info, p.info.opacity(super::theme::SEMANTIC_ALPHA)),
             RouteActionKind::Direct => (p.muted_fg, p.panel_alt),
             RouteActionKind::Block => (
                 p.danger_text,
@@ -1601,6 +1784,13 @@ impl AppView {
         let action_label = match rule.action.kind {
             RouteActionKind::Direct => self.tr("直连", "Direct").to_string(),
             RouteActionKind::Block => self.tr("阻止", "Block").to_string(),
+            RouteActionKind::Mesh => {
+                let label = self.tr("组网", "Mesh");
+                self.rule_outbound_display(model, &rule.action)
+                    .filter(|name| !name.is_empty())
+                    .map(|name| format!("{label} → {name}"))
+                    .unwrap_or_else(|| label.to_string())
+            }
             RouteActionKind::Proxy => {
                 let label = self.tr("代理", "Proxy");
                 self.rule_outbound_display(model, &rule.action)
@@ -1895,6 +2085,7 @@ fn rule_matches_search(
     let summary = rule.matchers.summary().to_lowercase();
     let action_terms = match rule.action.kind {
         xrose_core::model::RouteActionKind::Proxy => "proxy 代理",
+        xrose_core::model::RouteActionKind::Mesh => "mesh 组网",
         xrose_core::model::RouteActionKind::Direct => "direct 直连",
         xrose_core::model::RouteActionKind::Block => "block 阻止",
     };
@@ -2122,6 +2313,39 @@ mod tests {
             "google",
             Some("自定义"),
             Some("美国代理")
+        ));
+
+        let mut mesh_matchers = Matchers::default();
+        mesh_matchers.domain_suffixes = vec!["git.example.com".into()];
+        let mesh_rule = RouteRule::new(
+            "公司 Git",
+            mesh_matchers,
+            RouteAction::mesh_via(xrose_core::model::MeshExitTarget {
+                profile_id: "11111111-1111-4111-8111-111111111111".into(),
+                peer_id: "peer-1".into(),
+                provider: xrose_core::mesh::MeshProvider::Tailscale,
+                name: "office-pc".into(),
+                address: "100.64.0.11".into(),
+                gateway_id: "mesh-exit-11111111-1111-4111-8111-111111111111".into(),
+            }),
+        );
+        assert!(rule_matches_search(
+            &mesh_rule,
+            "组网",
+            None,
+            Some("office-pc")
+        ));
+        assert!(rule_matches_search(
+            &mesh_rule,
+            "mesh",
+            None,
+            Some("office-pc")
+        ));
+        assert!(rule_matches_search(
+            &mesh_rule,
+            "office-pc",
+            None,
+            Some("office-pc")
         ));
     }
 }

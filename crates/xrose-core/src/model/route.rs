@@ -8,6 +8,7 @@ use crate::util::new_id;
 pub enum RouteActionKind {
     #[default]
     Proxy,
+    Mesh,
     Direct,
     Block,
 }
@@ -16,6 +17,7 @@ impl RouteActionKind {
     pub fn as_str(&self) -> &'static str {
         match self {
             RouteActionKind::Proxy => "proxy",
+            RouteActionKind::Mesh => "mesh",
             RouteActionKind::Direct => "direct",
             RouteActionKind::Block => "block",
         }
@@ -27,6 +29,8 @@ pub struct RouteAction {
     pub kind: RouteActionKind,
     #[serde(default)]
     pub group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh_exit: Option<super::MeshExitTarget>,
 }
 
 impl Default for RouteAction {
@@ -34,6 +38,7 @@ impl Default for RouteAction {
         Self {
             kind: RouteActionKind::Proxy,
             group: None,
+            mesh_exit: None,
         }
     }
 }
@@ -43,12 +48,14 @@ impl RouteAction {
         Self {
             kind: RouteActionKind::Direct,
             group: None,
+            mesh_exit: None,
         }
     }
     pub fn block() -> Self {
         Self {
             kind: RouteActionKind::Block,
             group: None,
+            mesh_exit: None,
         }
     }
     pub fn proxy() -> Self {
@@ -58,6 +65,14 @@ impl RouteAction {
         Self {
             kind: RouteActionKind::Proxy,
             group: Some(group.into()),
+            mesh_exit: None,
+        }
+    }
+    pub fn mesh_via(target: super::MeshExitTarget) -> Self {
+        Self {
+            kind: RouteActionKind::Mesh,
+            group: None,
+            mesh_exit: Some(target),
         }
     }
 }

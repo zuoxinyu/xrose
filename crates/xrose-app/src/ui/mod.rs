@@ -677,11 +677,13 @@ pub struct AppView {
     pub(crate) failed_granularity: xrose_core::failed_connections::DomainMatchGranularity,
     pub(crate) failed_batch_action: RouteActionKind,
     pub(crate) failed_batch_group: Option<String>,
+    pub(crate) failed_batch_mesh_exit: Option<xrose_core::model::MeshExitTarget>,
     pub(crate) connections_limit: usize,
     pub(crate) selected_connection: Option<xrose_core::runtime::ClashConnection>,
     pub(crate) diagnostic_rule_kind: DiagnosticRuleKind,
     pub(crate) diagnostic_rule_action: RouteActionKind,
     pub(crate) diagnostic_rule_group: Option<String>,
+    pub(crate) diagnostic_rule_mesh_exit: Option<xrose_core::model::MeshExitTarget>,
     diagnostic_rule_trace_id: Option<u64>,
     pub(crate) expanded_trace_step: Option<TraceStepKind>,
     pub(crate) auto_trace_started: bool,
@@ -698,6 +700,7 @@ pub struct AppView {
     pub(crate) matcher_kind: MatcherKind,
     pub(crate) rule_action: RouteActionKind,
     pub(crate) rule_outbound_group: Option<String>,
+    pub(crate) rule_mesh_exit: Option<xrose_core::model::MeshExitTarget>,
     pub(crate) about_note_hovered: bool,
     hovered_toast: Option<u64>,
 }
@@ -1046,11 +1049,13 @@ impl AppView {
                 xrose_core::failed_connections::DomainMatchGranularity::RootDomainSuffix,
             failed_batch_action: RouteActionKind::Proxy,
             failed_batch_group: None,
+            failed_batch_mesh_exit: None,
             connections_limit: 50,
             selected_connection: None,
             diagnostic_rule_kind: DiagnosticRuleKind::Domain,
             diagnostic_rule_action: RouteActionKind::Proxy,
             diagnostic_rule_group: None,
+            diagnostic_rule_mesh_exit: None,
             diagnostic_rule_trace_id: None,
             expanded_trace_step: None,
             auto_trace_started: false,
@@ -1066,6 +1071,7 @@ impl AppView {
             matcher_kind: initial_matcher_kind,
             rule_action: RouteActionKind::Proxy,
             rule_outbound_group: None,
+            rule_mesh_exit: None,
             hovered_toast: None,
         };
         view.init_import(window, cx);
@@ -1722,9 +1728,18 @@ impl AppView {
         let mut node_tip = format!("{node_name} · {state_label}");
         let latency_key = if mesh {
             self.snapshot.model.mesh_mode.target.as_ref().map(|target| {
+                let peer = self
+                    .snapshot
+                    .mesh
+                    .exits()
+                    .find(|(profile, peer, _)| {
+                        target.matches_peer(&profile.id, profile.provider, peer)
+                    })
+                    .map(|(_, peer, _)| peer.id.clone())
+                    .unwrap_or_else(|| target.peer_id.clone());
                 xrose_core::service::HttpTestTarget::MeshExit {
                     profile: target.profile_id.clone(),
-                    peer: target.peer_id.clone(),
+                    peer,
                 }
                 .key()
             })

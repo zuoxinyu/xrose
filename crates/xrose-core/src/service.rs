@@ -5451,44 +5451,61 @@ impl AppService {
                 "不能阻止 Xrose 或提权助手联网，否则会导致代理与组网异常",
             ));
         }
-        self.commit_model_change_domains(&[ConfigSubdomain::Routing], |model| {
-            if rule.action.kind == crate::model::RouteActionKind::Proxy {
-                if let Some(id) = &rule.action.group {
-                    if !model.group(id).is_some_and(|group| group.enabled) {
-                        return Err(Error::config("出站组已停用或不存在，请重新选择"));
+        let mut prepared_mesh = None;
+        self.commit_model_change_domains(
+            &[ConfigSubdomain::Routing, ConfigSubdomain::Nodes],
+            |model| {
+                if rule.action.kind == crate::model::RouteActionKind::Proxy {
+                    if let Some(id) = &rule.action.group {
+                        if !model.group(id).is_some_and(|group| group.enabled) {
+                            return Err(Error::config("出站组已停用或不存在，请重新选择"));
+                        }
+                    }
+                    rule.action.mesh_exit = None;
+                } else if rule.action.kind == crate::model::RouteActionKind::Mesh {
+                    if rule.enabled {
+                        prepared_mesh = self.prepare_mesh_route_for_model(
+                            model,
+                            Some(rule.id.as_str()),
+                            &mut rule.action,
+                        )?;
+                    } else {
+                        rule.action.group = None;
+                    }
+                } else {
+                    rule.action.group = None;
+                    rule.action.mesh_exit = None;
+                }
+                if let Some(id) = group_id {
+                    if !model.routing.rule_groups.iter().any(|g| g.id == id) {
+                        return Err(Error::config("规则分组不存在，请重新选择"));
                     }
                 }
-            } else {
-                rule.action.group = None;
-            }
-            if let Some(id) = group_id {
-                if !model.routing.rule_groups.iter().any(|g| g.id == id) {
-                    return Err(Error::config("规则分组不存在，请重新选择"));
+                rule.preset_managed = Some(false);
+                if let Some(existing) = model.routing.all_rules_mut().find(|r| r.id == rule.id) {
+                    *existing = rule;
+                } else if let Some(id) = group_id {
+                    model
+                        .routing
+                        .rule_groups
+                        .iter_mut()
+                        .find(|g| g.id == id)
+                        .unwrap()
+                        .rules
+                        .push(rule);
+                } else {
+                    let insert_at = model
+                        .routing
+                        .rules
+                        .iter()
+                        .position(RouteRule::is_preset_managed)
+                        .unwrap_or(model.routing.rules.len());
+                    model.routing.rules.insert(insert_at, rule);
                 }
-            }
-            rule.preset_managed = Some(false);
-            if let Some(existing) = model.routing.all_rules_mut().find(|r| r.id == rule.id) {
-                *existing = rule;
-            } else if let Some(id) = group_id {
-                model
-                    .routing
-                    .rule_groups
-                    .iter_mut()
-                    .find(|g| g.id == id)
-                    .unwrap()
-                    .rules
-                    .push(rule);
-            } else {
-                let insert_at = model
-                    .routing
-                    .rules
-                    .iter()
-                    .position(RouteRule::is_preset_managed)
-                    .unwrap_or(model.routing.rules.len());
-                model.routing.rules.insert(insert_at, rule);
-            }
-            Ok(true)
-        })?;
+                Ok(true)
+            },
+        )?;
+        self.apply_prepared_mesh_route(prepared_mesh, false);
         Ok(())
     }
 
@@ -5513,14 +5530,37 @@ impl AppService {
     }
 
     pub fn set_rule_enabled(&self, rule_id: &str, enabled: bool) {
-        {
-            let mut model = self.inner.model.write();
-            if let Some(rule) = model.routing.all_rules_mut().find(|r| r.id == rule_id) {
-                rule.enabled = enabled;
-            }
+        let mut prepared_mesh = None;
+        let result = self.commit_model_change_domains(
+            &[ConfigSubdomain::Routing, ConfigSubdomain::Nodes],
+            |model| {
+                let mut action_to_prepare = None;
+                if enabled
+                    && let Some(rule) = model.routing.all_rules_mut().find(|r| r.id == rule_id)
+                    && rule.action.kind == crate::model::RouteActionKind::Mesh
+                {
+                    action_to_prepare = Some(rule.action.clone());
+                }
+                if let Some(mut action) = action_to_prepare {
+                    prepared_mesh =
+                        self.prepare_mesh_route_for_model(model, Some(rule_id), &mut action)?;
+                    if let Some(rule) = model.routing.all_rules_mut().find(|r| r.id == rule_id) {
+                        rule.action = action;
+                        rule.enabled = true;
+                    }
+                    return Ok(true);
+                }
+                if let Some(rule) = model.routing.all_rules_mut().find(|r| r.id == rule_id) {
+                    rule.enabled = enabled;
+                    return Ok(true);
+                }
+                Ok(false)
+            },
+        );
+        match result {
+            Ok(_) => self.apply_prepared_mesh_route(prepared_mesh, false),
+            Err(error) => self.toast(ToastLevel::Error, error.to_string()),
         }
-        let _ = self.persist_model_domains(&[ConfigSubdomain::Routing]);
-        self.mark_dirty();
     }
 
     pub fn save_rule_group(&self, id: Option<&str>, name: &str) -> Result<String> {
@@ -5554,19 +5594,55 @@ impl AppService {
     }
 
     pub fn set_rule_group_enabled(&self, id: &str, enabled: bool) {
-        if let Some(group) = self
-            .inner
-            .model
-            .write()
-            .routing
-            .rule_groups
-            .iter_mut()
-            .find(|g| g.id == id)
-        {
-            group.enabled = enabled;
+        let mut prepared_list = Vec::new();
+        let result = self.commit_model_change_domains(
+            &[ConfigSubdomain::Routing, ConfigSubdomain::Nodes],
+            |model| {
+                let Some(group_idx) = model.routing.rule_groups.iter().position(|g| g.id == id)
+                else {
+                    return Ok(false);
+                };
+                if enabled {
+                    let group_rules: Vec<(String, crate::model::RouteAction)> =
+                        model.routing.rule_groups[group_idx]
+                            .rules
+                            .iter()
+                            .filter(|r| {
+                                r.enabled && r.action.kind == crate::model::RouteActionKind::Mesh
+                            })
+                            .map(|r| (r.id.clone(), r.action.clone()))
+                            .collect();
+                    model.routing.rule_groups[group_idx].enabled = true;
+                    for (rule_id, mut action) in group_rules {
+                        if let Some(prepared) = self.prepare_mesh_route_for_model(
+                            model,
+                            Some(rule_id.as_str()),
+                            &mut action,
+                        )? {
+                            prepared_list.push(prepared);
+                        }
+                        if let Some(r) = model.routing.rule_groups[group_idx]
+                            .rules
+                            .iter_mut()
+                            .find(|r| r.id == rule_id)
+                        {
+                            r.action = action;
+                        }
+                    }
+                } else {
+                    model.routing.rule_groups[group_idx].enabled = false;
+                }
+                Ok(true)
+            },
+        );
+        match result {
+            Ok(_) => {
+                for prepared in prepared_list {
+                    self.apply_prepared_mesh_route(Some(prepared), false);
+                }
+            }
+            Err(error) => self.toast(ToastLevel::Error, error.to_string()),
         }
-        let _ = self.persist_model_domains(&[ConfigSubdomain::Routing]);
-        self.mark_dirty();
     }
 
     pub fn move_rule_group(&self, id: &str, offset: isize) {
@@ -6858,7 +6934,7 @@ impl AppService {
         &self,
         target: &DiagnosticTarget,
         kind: DiagnosticRuleKind,
-        action: crate::model::RouteAction,
+        mut action: crate::model::RouteAction,
     ) -> Result<()> {
         let matchers = target.matchers(kind)?;
         if crate::flow::blocks_protected_process(&matchers, &action) {
@@ -6866,30 +6942,43 @@ impl AppService {
                 "不能阻止 Xrose 或提权助手联网，否则会导致代理与组网异常",
             ));
         }
-        let _write_lock = crate::mcp::owner::DirectoryWriteLock::acquire(&self.inner.paths)?;
-        let mut model = self.inner.model.write();
-        if let Some(group) = &action.group {
-            if !model.group(group).is_some_and(|group| group.enabled) {
-                return Err(Error::config("所选出站组已不存在或已停用，请重新选择"));
+        let prepared_mesh = {
+            let _write_lock = crate::mcp::owner::DirectoryWriteLock::acquire(&self.inner.paths)?;
+            let mut model = self.inner.model.write();
+            let mut next = model.clone();
+            let prepared = if action.kind == crate::model::RouteActionKind::Proxy {
+                if let Some(group) = &action.group {
+                    if !next.group(group).is_some_and(|group| group.enabled) {
+                        return Err(Error::config("所选出站组已不存在或已停用，请重新选择"));
+                    }
+                }
+                action.mesh_exit = None;
+                None
+            } else if action.kind == crate::model::RouteActionKind::Mesh {
+                self.prepare_mesh_route_for_model(&mut next, None, &mut action)?
+            } else {
+                action.group = None;
+                action.mesh_exit = None;
+                None
+            };
+            next.routing.upsert_diagnostic_rules(vec![RouteRule::new(
+                format!("诊断 · {}", target.value(kind)),
+                matchers,
+                action,
+            )]);
+            next.updated_at = now_unix();
+            let profile = self.inner.store.save_active_profile(&next)?;
+            {
+                let mut rev = self.inner.revisions.write();
+                rev.profile_id = Some(profile.clone());
+                rev.bump(&[ConfigSubdomain::Routing, ConfigSubdomain::Nodes]);
             }
-        }
-        let mut next = model.clone();
-        next.routing.upsert_diagnostic_rules(vec![RouteRule::new(
-            format!("诊断 · {}", target.value(kind)),
-            matchers,
-            action,
-        )]);
-        next.updated_at = now_unix();
-        let profile = self.inner.store.save_active_profile(&next)?;
-        {
-            let mut rev = self.inner.revisions.write();
-            rev.profile_id = Some(profile.clone());
-            rev.bump(&[ConfigSubdomain::Routing]);
-        }
-        *self.inner.active_profile.write() = Some(profile);
-        *model = next;
-        drop(model);
+            *self.inner.active_profile.write() = Some(profile);
+            *model = next;
+            prepared
+        };
         self.mark_dirty();
+        self.apply_prepared_mesh_route(prepared_mesh, true);
         Ok(())
     }
 

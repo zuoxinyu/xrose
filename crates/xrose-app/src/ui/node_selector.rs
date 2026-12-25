@@ -129,7 +129,7 @@ impl AppView {
         let mut target_listed = false;
         for (profile, peer, _) in snapshot.mesh.exits() {
             let current = target
-                .is_some_and(|target| target.profile_id == profile.id && target.peer_id == peer.id);
+                .is_some_and(|target| target.matches_peer(&profile.id, profile.provider, peer));
             target_listed |= current;
             let name = if peer.name.is_empty() {
                 profile.name.clone()

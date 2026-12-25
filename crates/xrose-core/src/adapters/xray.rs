@@ -2027,6 +2027,28 @@ fn xray_rule(model: &AppModel, rule: &RouteRule, warnings: &mut Vec<String>) -> 
     if object.len() == 1 {
         return None;
     }
+    if rule.action.kind == crate::model::RouteActionKind::Mesh {
+        return match action_tag(CoreKind::Xray, model, &rule.action) {
+            Some(target) => {
+                object.insert(target_field(&target).into(), json!(target));
+                Some(Value::Object(object))
+            }
+            None => {
+                let exit_name = rule
+                    .action
+                    .mesh_exit
+                    .as_ref()
+                    .map(|t| t.name.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("未配置");
+                warnings.push(format!(
+                    "规则“{}”引用的组网出口“{exit_name}”不可用，已跳过",
+                    rule.name
+                ));
+                None
+            }
+        };
+    }
     let target = action_tag(CoreKind::Xray, model, &rule.action)?;
     object.insert(target_field(&target).into(), json!(target));
     Some(Value::Object(object))

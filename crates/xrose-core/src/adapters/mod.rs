@@ -202,7 +202,17 @@ pub(crate) fn downloadable_rule_sets(model: &AppModel) -> Vec<RuleSet> {
 fn compilation_model(model: &AppModel, warnings: &mut Vec<String>) -> AppModel {
     let mut effective = model.clone();
     if effective.work_mode == WorkMode::Direct {
-        effective.nodes.clear();
+        let needed_mesh_gateways: std::collections::HashSet<String> = effective
+            .routing
+            .rules_for_mode(WorkMode::Direct)
+            .map(|rule| &rule.action)
+            .chain(std::iter::once(&effective.routing.final_action))
+            .filter(|action| action.kind == RouteActionKind::Mesh)
+            .filter_map(|action| action.mesh_exit.as_ref().map(|t| t.gateway_id.clone()))
+            .collect();
+        effective
+            .nodes
+            .retain(|node| node.is_mesh_gateway() && needed_mesh_gateways.contains(&node.id));
         effective.groups.clear();
         effective.default_group = None;
         if effective.dns.enabled {
@@ -576,6 +586,11 @@ pub fn action_tag(core: CoreKind, model: &AppModel, action: &RouteAction) -> Opt
     match action.kind {
         RouteActionKind::Direct => Some("direct".into()),
         RouteActionKind::Block => Some("block".into()),
+        RouteActionKind::Mesh => {
+            let target = action.mesh_exit.as_ref()?;
+            let node = model.node(&target.gateway_id)?;
+            (node.enabled && model.node_usable_with(node, core)).then(|| node.outbound_tag())
+        }
         RouteActionKind::Proxy if model.work_mode == WorkMode::Direct => Some("direct".into()),
         RouteActionKind::Proxy => {
             if core == CoreKind::Xray {

@@ -129,6 +129,18 @@ impl AppService {
         let (peer, address) = snapshot
             .exits()
             .find(|(p, peer, _)| p.id == profile_id && peer.id == peer_id && peer.online)
+            .or_else(|| {
+                old_model
+                    .mesh_mode
+                    .target
+                    .as_ref()
+                    .filter(|t| t.profile_id == profile_id && t.peer_id == peer_id)
+                    .and_then(|t| {
+                        snapshot.exits().find(|(p, peer, _)| {
+                            peer.online && t.matches_peer(&p.id, p.provider, peer)
+                        })
+                    })
+            })
             .map(|(_, peer, address)| (peer.clone(), address.to_string()))
             .or_else(|| {
                 old_model
@@ -160,9 +172,14 @@ impl AppService {
         if backing.exit_node.is_empty() {
             backing.exit_node = address.clone();
         }
+        let resolved_peer_id = if peer.id.is_empty() {
+            peer_id.to_owned()
+        } else {
+            peer.id.clone()
+        };
         let target = MeshExitTarget {
             profile_id: profile_id.into(),
-            peer_id: peer_id.into(),
+            peer_id: resolved_peer_id.clone(),
             provider: backing.provider,
             name: peer.name,
             address: address.clone(),
@@ -182,7 +199,7 @@ impl AppService {
                 .start_profile(
                     runtime_profile.clone(),
                     &self.resource_network(),
-                    Some(peer_id),
+                    Some(resolved_peer_id.as_str()),
                 )
                 .await?;
             let mut candidate = old_model.clone();
@@ -377,7 +394,11 @@ impl AppService {
             .parse::<std::net::IpAddr>()
             .is_ok_and(|ip| ip.is_ipv6())
             || active_net
-                .and_then(|net| net.peers.iter().find(|peer| peer.id == target.peer_id))
+                .and_then(|net| {
+                    net.peers
+                        .iter()
+                        .find(|peer| target.matches_peer(&net.profile_id, net.provider, peer))
+                })
                 .is_some_and(|peer| has_ipv6(&peer.addresses));
         Ok(MeshExitRuntime {
             node,
@@ -412,23 +433,35 @@ impl AppService {
             .ok_or_else(|| Error::config("请先选择组网出口"))?;
         let mut profile = self.inner.mesh.profile(&target.profile_id)?;
         profile.exit_node = target.address.clone();
-        let connected = self.inner.mesh.snapshot().networks.iter().any(|n| {
+        let snapshot = self.inner.mesh.snapshot();
+        let live_peer_id = snapshot
+            .networks
+            .iter()
+            .find(|n| n.profile_id == profile.id && n.phase == MeshPhase::Connected)
+            .and_then(|n| {
+                n.peers
+                    .iter()
+                    .find(|p| target.matches_peer(&n.profile_id, n.provider, p) && p.online)
+            })
+            .map(|p| p.id.clone());
+        let connected = snapshot.networks.iter().any(|n| {
             n.profile_id == profile.id
                 && n.phase == MeshPhase::Connected
-                && n.peers
-                    .iter()
-                    .any(|p| p.id == target.peer_id && p.exit_selected && p.online)
+                && n.peers.iter().any(|p| {
+                    target.matches_peer(&n.profile_id, n.provider, p) && p.exit_selected && p.online
+                })
         });
         if !connected {
             self.ensure_helper().await.map_err(Error::other)?;
             let _operation = self.inner.mesh.operation.lock().await;
             self.inner.mesh.disconnect(profile.provider).await?;
+            let expected_peer = live_peer_id.as_deref().unwrap_or(&target.peer_id);
             self.inner
                 .mesh
                 .start_profile(
                     profile.clone(),
                     &self.resource_network(),
-                    Some(&target.peer_id),
+                    Some(expected_peer),
                 )
                 .await?;
             self.reconcile_mesh().await?;
