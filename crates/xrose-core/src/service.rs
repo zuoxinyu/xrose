@@ -3474,6 +3474,15 @@ impl AppService {
                     .nodes
                     .iter()
                     .any(|n| n.enabled && current.needs_filtered_chain_entry(n, group));
+            let live_mismatch = settings.core == CoreKind::SingBox
+                && self.is_running()
+                && self
+                    .inner
+                    .proxies
+                    .read()
+                    .get(&group.tag())
+                    .and_then(|p| p.now.as_deref())
+                    .is_some_and(|now| now != node.outbound_tag());
             let selection = (
                 node.clone(),
                 group.tag(),
@@ -3481,28 +3490,35 @@ impl AppService {
                 filtered_entry_changed,
             );
             let mut next = current.clone();
-            if !next.select_node(group_id, node_id) && !mode_changed {
-                return;
-            }
-            next.work_mode = WorkMode::Proxy;
-            next.updated_at = now_unix();
-            match self.inner.store.save_active_profile(&next) {
-                Ok(profile) => {
-                    *current = next;
-                    {
-                        let mut rev = self.inner.revisions.write();
-                        rev.profile_id = Some(profile.clone());
-                        if mode_changed {
-                            rev.bump(&[ConfigSubdomain::NodeSelection, ConfigSubdomain::WorkMode]);
-                        } else {
-                            rev.bump(&[ConfigSubdomain::NodeSelection]);
-                        }
-                    }
-                    *self.inner.active_profile.write() = Some(profile);
-                }
-                Err(error) => {
-                    self.toast(ToastLevel::Error, format!("保存节点选择失败：{error}"));
+            let selection_changed = next.select_node(group_id, node_id);
+            if !selection_changed && !mode_changed {
+                if !live_mismatch {
                     return;
+                }
+            } else {
+                next.work_mode = WorkMode::Proxy;
+                next.updated_at = now_unix();
+                match self.inner.store.save_active_profile(&next) {
+                    Ok(profile) => {
+                        *current = next;
+                        {
+                            let mut rev = self.inner.revisions.write();
+                            rev.profile_id = Some(profile.clone());
+                            if mode_changed {
+                                rev.bump(&[
+                                    ConfigSubdomain::NodeSelection,
+                                    ConfigSubdomain::WorkMode,
+                                ]);
+                            } else {
+                                rev.bump(&[ConfigSubdomain::NodeSelection]);
+                            }
+                        }
+                        *self.inner.active_profile.write() = Some(profile);
+                    }
+                    Err(error) => {
+                        self.toast(ToastLevel::Error, format!("保存节点选择失败：{error}"));
+                        return;
+                    }
                 }
             }
             selection
@@ -3523,6 +3539,8 @@ impl AppService {
             // sing-box's selector supports instant switching through Clash API.
             let client = ClashClient::new(settings.api_port, "");
             let tag = node.outbound_tag();
+            let group_id = group_id.to_owned();
+            let node_id = node.id.clone();
             let epoch = CoreEpoch::from_state(&self.process_state());
             let service = self.clone();
             self.spawn(async move {
@@ -3531,6 +3549,10 @@ impl AppService {
                         if epoch.is_some()
                             && epoch == CoreEpoch::from_state(&service.process_state())
                         {
+                            service
+                                .inner
+                                .core
+                                .record_live_selection(&group_id, &group_tag, &node_id, &tag);
                             let mut proxies = service.inner.proxies.write();
                             Arc::make_mut(&mut proxies)
                                 .entry(group_tag)
@@ -3539,12 +3561,18 @@ impl AppService {
                         }
                     }
                     Err(err) => {
+                        if epoch.is_none()
+                            || epoch != CoreEpoch::from_state(&service.process_state())
+                        {
+                            return;
+                        }
                         // Fall back to a config reapply if the group is not live.
                         service.inner.core.logs().push(
                             LogStream::App,
                             LogLevel::Warn,
                             format!("实时切换失败，将重载内核：{err}"),
                         );
+                        service.mark_dirty();
                         service.apply_config_silent();
                     }
                 }

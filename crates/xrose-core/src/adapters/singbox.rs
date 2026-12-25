@@ -18,21 +18,25 @@ pub(crate) mod vpn;
 pub struct SingBoxAdapter;
 
 /// Use the adapter's resolved defaults, including any fallback for unsupported nodes.
-pub(crate) fn mesh_selector_defaults(
-    config: &CompiledConfig,
-) -> impl Iterator<Item = (&str, &str)> {
+///
+/// Any multi-choice selector can be silently overridden by sing-box's `cache.db`
+/// on start, reload, or restart; single-choice mesh exit selectors are also kept
+/// as readiness anchors.
+pub(crate) fn selector_defaults(config: &CompiledConfig) -> impl Iterator<Item = (&str, &str)> {
     config.json["outbounds"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|outbound| {
             let members = outbound["outbounds"].as_array()?;
-            if outbound["type"] != "selector"
-                || !members
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .any(|tag| tag.starts_with("node-mesh-exit-"))
-            {
+            if outbound["type"] != "selector" {
+                return None;
+            }
+            let has_mesh_exit = members
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|tag| tag.starts_with("node-mesh-exit-"));
+            if members.len() <= 1 && !has_mesh_exit {
                 return None;
             }
             Some((outbound["tag"].as_str()?, outbound["default"].as_str()?))
@@ -495,6 +499,7 @@ impl CoreAdapter for SingBoxAdapter {
             .collect();
         let filtered_entries = compile_singbox_chains(
             model,
+            &bare_shadowtls_ids,
             &mut outbounds,
             &mut endpoints,
             &mut valid_tags,
@@ -608,7 +613,8 @@ impl CoreAdapter for SingBoxAdapter {
                 warnings.push(format!("出站组“{}”没有可用成员，已跳过", group.name));
                 continue;
             }
-            let interval = format!("{}s", group.interval_secs.max(30));
+            let interval_secs = group.interval_secs.max(30);
+            let interval = format!("{interval_secs}s");
             let value = if group.managed() || group.manually_selectable() {
                 let selected = group
                     .active_node()
@@ -624,14 +630,25 @@ impl CoreAdapter for SingBoxAdapter {
                 json!({"type": "selector", "tag": tag, "outbounds": choices,
                            "default": selected, "interrupt_exist_connections": true})
             } else if group.kind == GroupKind::UrlTest {
-                json!({
+                let url = group
+                    .url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&ctx.urltest_url);
+                let mut urltest = json!({
                     "type": "urltest",
                     "tag": tag,
                     "outbounds": members,
-                    "url": group.url.clone().unwrap_or_else(|| ctx.urltest_url.clone()),
+                    "url": url,
                     "interval": interval,
                     "tolerance": group.tolerance_ms
-                })
+                });
+                // sing-box defaults idle_timeout to 30m and fails startup if interval > idle_timeout.
+                if interval_secs > 1800 {
+                    urltest["idle_timeout"] = json!(format!("{interval_secs}s"));
+                }
+                urltest
             } else {
                 warnings.push(format!(
                     "sing-box 没有 loadbalance 出站，“{}”已编译为 selector",
@@ -1061,6 +1078,7 @@ fn chain_entry_tag(chain: &Node) -> String {
 
 fn compile_singbox_chains(
     model: &AppModel,
+    bare_shadowtls_ids: &std::collections::HashSet<String>,
     outbounds: &mut Vec<Value>,
     endpoints: &mut Vec<Value>,
     valid_tags: &mut std::collections::HashSet<String>,
@@ -1114,7 +1132,8 @@ fn compile_singbox_chains(
                     .filter(|g| {
                         g.enabled
                             && g.members.iter().any(|mid| {
-                                model.chain_entry_allows(&chain.chain_hops, mid)
+                                !bare_shadowtls_ids.contains(mid)
+                                    && model.chain_entry_allows(&chain.chain_hops, mid)
                                     && model
                                         .node(mid)
                                         .is_some_and(|n| valid_tags.contains(&n.outbound_tag()))
@@ -4759,5 +4778,127 @@ mod tests {
         let chain_exit = outbounds.iter().find(|o| o["tag"] == chain_tag).unwrap();
         assert_eq!(chain_exit["type"], "hysteria2");
         assert_eq!(chain_exit["detour"], udp_tag);
+    }
+
+    #[test]
+    fn selector_defaults_covers_multi_choice_selectors_and_mesh_anchors() {
+        use crate::model::{OutboundGroup, SwitchMode};
+
+        let (mut model, settings, ctx) = sample();
+        let hk = model.nodes[0].clone();
+        let us = Node::new("US-SOCKS", Protocol::Socks, "203.0.113.40", 1080);
+        let mut auto = OutboundGroup::new("Auto", GroupKind::UrlTest);
+        auto.members = vec![hk.id.clone()];
+        auto.selected = Some(hk.id.clone());
+
+        let chain = Node::new_chain(
+            "Auto->US",
+            vec![
+                ChainHop::Group(auto.id.clone()),
+                ChainHop::Node(us.id.clone()),
+            ],
+        );
+        let mut single = OutboundGroup::new("Single", GroupKind::Selector);
+        single.members = vec![hk.id.clone()];
+        single.selected = Some(hk.id.clone());
+
+        let mut managed = OutboundGroup::new("Managed", GroupKind::Selector);
+        managed.switch_policy.mode = SwitchMode::Latency;
+        managed.members = vec![hk.id.clone(), us.id.clone()];
+        managed.selected = Some(hk.id.clone());
+
+        let mut custom = OutboundGroup::new("Custom", GroupKind::Selector);
+        custom.members = vec![hk.id.clone(), chain.id.clone()];
+        custom.selected = Some(chain.id.clone());
+
+        let mut mesh_gw = Node::new("Mesh-GW", Protocol::Socks, "127.0.0.1", 1088);
+        mesh_gw.id = "mesh-exit-fixture".into();
+        let mut mesh_only = OutboundGroup::new("MeshOnly", GroupKind::Selector);
+        mesh_only.members = vec![mesh_gw.id.clone()];
+        mesh_only.selected = Some(mesh_gw.id.clone());
+
+        model.add_nodes([us.clone(), chain.clone(), mesh_gw.clone()]);
+        model.groups.extend([
+            auto,
+            single.clone(),
+            managed.clone(),
+            custom.clone(),
+            mesh_only.clone(),
+        ]);
+        model.select_node("proxy", &chain.id);
+
+        let compiled = SingBoxAdapter.compile(&model, &settings, &ctx).unwrap();
+        let defaults: Vec<(&str, &str)> = super::selector_defaults(&compiled).collect();
+        assert!(defaults.contains(&("group-proxy", chain.outbound_tag().as_str())));
+        assert!(defaults.contains(&(custom.tag().as_str(), chain.outbound_tag().as_str())));
+        assert!(defaults.contains(&(mesh_only.tag().as_str(), mesh_gw.outbound_tag().as_str())));
+        assert!(!defaults.iter().any(|(tag, _)| *tag == single.tag()));
+        assert!(!defaults.iter().any(|(tag, _)| *tag == managed.tag()));
+    }
+
+    #[test]
+    fn urltest_emits_idle_timeout_over_30m_and_skips_bare_shadowtls_group_entries() {
+        use crate::model::{OutboundGroup, ShadowtlsOptions};
+
+        let (mut model, settings, ctx) = sample();
+        let hk = model.nodes[0].clone();
+        let us = Node::new("US-SOCKS", Protocol::Socks, "203.0.113.45", 1080);
+
+        let mut slow_auto = OutboundGroup::new("Slow-Auto", GroupKind::UrlTest);
+        slow_auto.members = vec![hk.id.clone()];
+        slow_auto.selected = Some(hk.id.clone());
+        slow_auto.interval_secs = 3600;
+        slow_auto.url = Some("   ".into());
+
+        let mut normal_auto = OutboundGroup::new("Normal-Auto", GroupKind::UrlTest);
+        normal_auto.members = vec![hk.id.clone()];
+        normal_auto.selected = Some(hk.id.clone());
+        normal_auto.interval_secs = 300;
+
+        let mut bare = Node::new("Bare-STLS", Protocol::Shadowtls, "stls.example.test", 443);
+        bare.credentials.password = Some("fixture-pw".into());
+        bare.credentials.shadowtls = Some(ShadowtlsOptions::default());
+
+        let mut bare_group = OutboundGroup::new("Bare-Only", GroupKind::UrlTest);
+        bare_group.members = vec![bare.id.clone()];
+        bare_group.selected = Some(bare.id.clone());
+
+        let bad_chain = Node::new_chain(
+            "BareGroup->US",
+            vec![
+                ChainHop::Group(bare_group.id.clone()),
+                ChainHop::Node(us.id.clone()),
+            ],
+        );
+
+        model.add_nodes([us, bare, bad_chain.clone()]);
+        model
+            .groups
+            .extend([slow_auto.clone(), normal_auto.clone(), bare_group.clone()]);
+
+        let compiled = SingBoxAdapter.compile(&model, &settings, &ctx).unwrap();
+        let outbounds = compiled.json["outbounds"].as_array().unwrap();
+
+        let slow = outbounds
+            .iter()
+            .find(|o| o["tag"] == slow_auto.tag())
+            .unwrap();
+        assert_eq!(slow["interval"], "3600s");
+        assert_eq!(slow["idle_timeout"], "3600s");
+        assert_eq!(slow["url"], ctx.urltest_url);
+
+        let normal = outbounds
+            .iter()
+            .find(|o| o["tag"] == normal_auto.tag())
+            .unwrap();
+        assert_eq!(normal["interval"], "300s");
+        assert!(normal.get("idle_timeout").is_none());
+
+        assert!(outbounds.iter().all(|o| o["tag"] != bare_group.tag()));
+        assert!(
+            outbounds
+                .iter()
+                .all(|o| o["tag"] != bad_chain.outbound_tag())
+        );
     }
 }

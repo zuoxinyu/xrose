@@ -589,7 +589,7 @@ impl CoreManager {
         let applied = self.applied.lock().clone();
         if let Some(applied) = applied
             && applied.core == CoreKind::SingBox
-            && adapters::singbox::mesh_selector_defaults(&applied.compiled)
+            && adapters::singbox::selector_defaults(&applied.compiled)
                 .next()
                 .is_some()
         {
@@ -597,6 +597,45 @@ impl CoreManager {
             return self.spawn_applied(&applied).await;
         }
         self.supervisor.restart().await
+    }
+
+    /// Keeps the last applied snapshot aligned after an instant Clash API switch
+    /// so later restarts, recovery, or managed-group switches never revert it.
+    pub(crate) fn record_live_selection(
+        &self,
+        group_id: &str,
+        group_tag: &str,
+        node_id: &str,
+        outbound_tag: &str,
+    ) {
+        let mut applied = self.applied.lock();
+        let Some(applied) = applied.as_mut() else {
+            return;
+        };
+        if applied.core != CoreKind::SingBox {
+            return;
+        }
+        applied.model.select_node(group_id, node_id);
+        if applied.model.default_group_id().as_deref() == Some(group_id)
+            && applied
+                .model
+                .group(group_id)
+                .is_some_and(|g| g.manually_selectable() || g.managed())
+        {
+            applied.compiled.default_proxy.node = Some(node_id.to_owned());
+        }
+        if let Some(outbounds) = applied.compiled.json["outbounds"].as_array_mut() {
+            for outbound in outbounds {
+                if outbound["type"] == "selector"
+                    && outbound["tag"] == group_tag
+                    && outbound["outbounds"]
+                        .as_array()
+                        .is_some_and(|members| members.iter().any(|m| m == outbound_tag))
+                {
+                    outbound["default"] = serde_json::json!(outbound_tag);
+                }
+            }
+        }
     }
 
     pub fn last_tail(&self) -> Vec<String> {
@@ -1117,5 +1156,63 @@ mod tests {
         .await
         .unwrap_err();
         assert!(error.to_string().contains("原代理恢复失败"));
+    }
+
+    #[test]
+    fn record_live_selection_updates_applied_model_and_selector_default() {
+        use crate::adapters::CoreAdapter;
+        use crate::model::{ChainHop, GroupKind, Node, OutboundGroup, Protocol, WorkMode};
+
+        let temp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_root(temp.path());
+        let manager = CoreManager::new(paths.clone(), LogBus::new(8));
+        let mut model = AppModel::default();
+        model.work_mode = WorkMode::Proxy;
+        let hk = Node::new("HK-1", Protocol::Socks, "203.0.113.10", 1080);
+        let us = Node::new("US-1", Protocol::Socks, "203.0.113.20", 1080);
+        let mut auto = OutboundGroup::new("Auto", GroupKind::UrlTest);
+        auto.members = vec![hk.id.clone()];
+        auto.selected = Some(hk.id.clone());
+        let chain = Node::new_chain(
+            "Auto->US",
+            vec![
+                ChainHop::Group(auto.id.clone()),
+                ChainHop::Node(us.id.clone()),
+            ],
+        );
+        model.add_nodes([hk.clone(), us, chain.clone()]);
+        model.groups.push(auto);
+        model.select_node("proxy", &hk.id);
+
+        let settings = Settings::default();
+        let ctx = adapters::CompileContext::new(
+            &settings,
+            paths.data_dir.clone(),
+            paths.runtime_dir.clone(),
+        );
+        let compiled = adapters::SingBoxAdapter
+            .compile(&model, &settings, &ctx)
+            .unwrap();
+        *manager.applied.lock() = Some(AppliedConfig {
+            model,
+            settings,
+            core: CoreKind::SingBox,
+            compiled,
+            path: paths.generated_config("sing-box"),
+        });
+
+        manager.record_live_selection("proxy", "group-proxy", &chain.id, &chain.outbound_tag());
+
+        let applied = manager.applied.lock().clone().unwrap();
+        assert_eq!(
+            applied.model.group("proxy").unwrap().selected.as_deref(),
+            Some(chain.id.as_str())
+        );
+        assert_eq!(
+            applied.compiled.default_proxy.node.as_deref(),
+            Some(chain.id.as_str())
+        );
+        let defaults: Vec<_> = adapters::singbox::selector_defaults(&applied.compiled).collect();
+        assert!(defaults.contains(&("group-proxy", chain.outbound_tag().as_str())));
     }
 }

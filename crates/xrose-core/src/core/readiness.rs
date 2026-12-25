@@ -67,7 +67,7 @@ impl CoreManager {
         replacing: bool,
     ) -> Result<()> {
         let selectors: Vec<_> = if compiled.core == CoreKind::SingBox {
-            adapters::singbox::mesh_selector_defaults(compiled).collect()
+            adapters::singbox::selector_defaults(compiled).collect()
         } else {
             Vec::new()
         };
@@ -96,7 +96,7 @@ impl CoreManager {
         let verified = if selectors.is_empty() {
             self.wait_for_inbounds(compiled).await
         } else {
-            self.restore_mesh_selectors(compiled, settings.api_port, &selectors, budget, replacing)
+            self.restore_selectors(compiled, settings.api_port, &selectors, budget, replacing)
                 .await
         };
         if let Err(error) = verified {
@@ -147,7 +147,7 @@ impl CoreManager {
 
     /// sing-box prefers its cache over configured defaults. The API can appear
     /// well after the process and mixed inbound, especially after S0 standby.
-    async fn restore_mesh_selectors(
+    async fn restore_selectors(
         &self,
         compiled: &CompiledConfig,
         port: u16,
@@ -167,23 +167,29 @@ impl CoreManager {
             })
             .await?;
         let client = ClashClient::new(port, "");
-        self.timed_start_step("等待内核控制接口就绪", budget, async {
-            loop {
-                let state = self.state();
-                startup_pid(&state, Some(pid))?;
-                if (!replacing || inbounds_ready(compiled, &state, started.elapsed()))
-                    && self.owns_api(pid, port).await?
-                    && let Ok(response) = client.proxies().await
-                    && selectors_ready(&response, selectors)
-                {
-                    return Ok(());
+        let initial = self
+            .timed_start_step("等待内核控制接口就绪", budget, async {
+                loop {
+                    let state = self.state();
+                    startup_pid(&state, Some(pid))?;
+                    if (!replacing || inbounds_ready(compiled, &state, started.elapsed()))
+                        && self.owns_api(pid, port).await?
+                        && let Ok(response) = client.proxies().await
+                        && selectors_ready(&response, selectors)
+                    {
+                        return Ok(response);
+                    }
+                    sleep(POLL).await;
                 }
-                sleep(POLL).await;
-            }
-        })
-        .await?;
+            })
+            .await?;
+        let mismatched = mismatched_selectors(&initial, selectors);
+        if mismatched.is_empty() {
+            startup_pid(&self.state(), Some(pid))?;
+            return Ok(());
+        }
         self.timed_start_step("恢复出站组节点选择", SELECT_TIMEOUT, async {
-            for &(group, tag) in selectors {
+            for &(group, tag) in &mismatched {
                 loop {
                     if self.owns_api(pid, port).await? && client.select(group, tag).await.is_ok() {
                         break;
@@ -231,6 +237,19 @@ fn selectors_ready(response: &ProxiesResponse, selectors: &[(&str, &str)]) -> bo
             .get(group)
             .is_some_and(|g| g.all.iter().any(|t| t == tag))
     })
+}
+
+fn mismatched_selectors<'a>(
+    response: &ProxiesResponse,
+    selectors: &[(&'a str, &'a str)],
+) -> Vec<(&'a str, &'a str)> {
+    selectors
+        .iter()
+        .copied()
+        .filter(|&(group, tag)| {
+            response.proxies.get(group).and_then(|g| g.now.as_deref()) != Some(tag)
+        })
+        .collect()
 }
 
 fn startup_pid(state: &ProcessState, expected: Option<u32>) -> Result<Option<u32>> {
@@ -308,6 +327,44 @@ mod tests {
         }
         assert!(selectors_ready(&response, &selections));
         assert!(!selectors_ready(&response, &[("group-a", "node-b")]));
+    }
+
+    #[test]
+    fn mismatched_selectors_filters_only_groups_overridden_by_cache() {
+        let mut response = ProxiesResponse::default();
+        response.proxies.insert(
+            "group-proxy".into(),
+            crate::runtime::clash::ClashProxy {
+                now: Some("node-hk".into()),
+                all: vec!["node-hk".into(), "node-chain".into()],
+                ..Default::default()
+            },
+        );
+        response.proxies.insert(
+            "group-matched".into(),
+            crate::runtime::clash::ClashProxy {
+                now: Some("node-us".into()),
+                all: vec!["node-hk".into(), "node-us".into()],
+                ..Default::default()
+            },
+        );
+        response.proxies.insert(
+            "group-unknown".into(),
+            crate::runtime::clash::ClashProxy {
+                now: None,
+                all: vec!["node-a".into(), "node-b".into()],
+                ..Default::default()
+            },
+        );
+        let selectors = [
+            ("group-proxy", "node-chain"),
+            ("group-matched", "node-us"),
+            ("group-unknown", "node-b"),
+        ];
+        assert_eq!(
+            mismatched_selectors(&response, &selectors),
+            vec![("group-proxy", "node-chain"), ("group-unknown", "node-b")]
+        );
     }
 
     #[tokio::test]
