@@ -232,6 +232,21 @@ impl RedactionRules {
     pub(crate) fn mesh_profile(&mut self, mesh: &MeshProfile) {
         self.secret(&mesh.network_secret.0);
         self.secret(&mesh.outbound_secret.0);
+        self.secret(&mesh.easytier.config_server.username.0);
+        self.secret(&mesh.easytier.config_server.machine_id);
+        if mesh.easytier.config_server.enabled {
+            if let Ok(full) = mesh.easytier.config_server.resolve_endpoint() {
+                self.secret(&full);
+            }
+            let server_url = mesh.easytier.config_server.effective_server_url();
+            if let Ok(url) = url::Url::parse(&server_url)
+                && let Some(host) = url.host_str()
+                && !host.is_empty()
+                && !host.eq_ignore_ascii_case("config-server.easytier.cn")
+            {
+                self.host(host, true);
+            }
+        }
         self.secret(&mesh.easytier.secure_mode.private_key.0);
         for group in &mesh.easytier.acl.groups {
             self.secret(&group.secret.0);
@@ -676,5 +691,31 @@ mod tests {
         assert!(!out.contains(&keys.server_private_b64));
         assert!(!out.contains(&keys.client_private_b64));
         assert!(!out.contains("203.0.113.15"));
+    }
+
+    #[test]
+    fn redacts_easytier_config_server_username_machine_id_and_self_hosted_host() {
+        let mut rules = RedactionRules::default();
+        rules.mesh_profile(&MeshProfile {
+            provider: crate::mesh::MeshProvider::EasyTier,
+            easytier: crate::mesh::EasyTierOptions {
+                config_server: crate::mesh::EasyTierConfigServer {
+                    enabled: true,
+                    server_url: "udp://config.private.example:22020".into(),
+                    username: MeshSecret("secret-web-token".into()),
+                    machine_id: "machine-fixture-uuid".into(),
+                    clear_username: false,
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let r = rules.build().unwrap();
+        let out = r.message(
+            "connecting udp://config.private.example:22020/secret-web-token id=machine-fixture-uuid host=config.private.example",
+        );
+        assert!(!out.contains("secret-web-token"));
+        assert!(!out.contains("machine-fixture-uuid"));
+        assert!(!out.contains("config.private.example"));
     }
 }

@@ -464,13 +464,18 @@ pub fn dispatch(request: &MeshRequest) -> Result<MeshReply> {
             #[cfg(not(windows))]
             let baseline = super::platform::baseline()?;
             let mut wanted = profile.remote_subnets.clone();
-            if !profile.ipv4.is_empty() {
+            let easytier_remote_managed = profile.provider == MeshProvider::EasyTier
+                && profile.easytier.config_server.enabled;
+            if !easytier_remote_managed && !profile.ipv4.is_empty() {
                 wanted.push(profile.ipv4.clone());
             }
-            if !profile.ipv6.is_empty() {
+            if !easytier_remote_managed && !profile.ipv6.is_empty() {
                 wanted.push(profile.ipv6.clone());
             }
-            if profile.provider == MeshProvider::EasyTier && profile.easytier.vpn_portal.enabled {
+            if profile.provider == MeshProvider::EasyTier
+                && !easytier_remote_managed
+                && profile.easytier.vpn_portal.enabled
+            {
                 wanted.push(profile.easytier.vpn_portal.client_cidr.clone());
             }
             if profile.provider == MeshProvider::Tailscale {
@@ -619,7 +624,8 @@ pub fn dispatch(request: &MeshRequest) -> Result<MeshReply> {
                         if next.provider == MeshProvider::EasyTier {
                             let changed = current.phase == MeshPhase::Connected
                                 && (next.phase != current.phase
-                                    || next.addresses != current.addresses);
+                                    || next.addresses != current.addresses
+                                    || next.network_name != current.network_name);
                             next.endpoint.revision = current.endpoint.revision + u64::from(changed);
                         }
                         *current = next;

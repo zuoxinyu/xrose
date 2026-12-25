@@ -17,7 +17,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::WindowExt;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
 use gpui_kit::component::dialog::Dialog;
-use gpui_kit::component::input::InputState;
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu};
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tooltip::Tooltip;
@@ -26,10 +26,11 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 pub(crate) use peer_actions::{RemoteDesktopDialogState, SshConnectDialogState};
 use xrose_core::mesh::{
-    EasyTierAcl, EasyTierAclAction, EasyTierAclChainType, EasyTierAclGroup, EasyTierAclGroupView,
-    EasyTierAclProtocol, EasyTierAclRule, EasyTierOptions, EasyTierSecureMode, EasyTierVpnPortal,
-    ExitRoutingMode, MeshPhase, MeshProfile, MeshProfileView, MeshProvider, MeshRuntimeView,
-    MeshSecret, TailscaleOptions, TailscaleSshServerOptions,
+    DEFAULT_CONFIG_SERVER_URL, EasyTierAcl, EasyTierAclAction, EasyTierAclChainType,
+    EasyTierAclGroup, EasyTierAclGroupView, EasyTierAclProtocol, EasyTierAclRule,
+    EasyTierConfigServer, EasyTierOptions, EasyTierSecureMode, EasyTierVpnPortal, ExitRoutingMode,
+    MeshPhase, MeshProfile, MeshProfileView, MeshProvider, MeshRuntimeView, MeshSecret,
+    OFFICIAL_CONFIG_CONSOLE_URL, TailscaleOptions, TailscaleSshServerOptions,
 };
 use xrose_core::service::ToastLevel;
 use xrose_core::settings::Language;
@@ -96,6 +97,12 @@ pub(crate) struct MeshForm {
     editing: bool,
     advanced_open: bool,
     easytier: EasyTierOptions,
+    et_config_server_enabled: bool,
+    et_config_server_url: Entity<InputState>,
+    et_config_server_username: Entity<InputState>,
+    et_config_server_has_username: bool,
+    et_config_server_clear_username: bool,
+    et_config_server_machine_id: Entity<InputState>,
     mtu: Entity<InputState>,
     et_listeners: Entity<InputState>,
     et_mapped_listeners: Entity<InputState>,
@@ -167,6 +174,16 @@ impl MeshForm {
             editing: false,
             advanced_open: false,
             easytier: Default::default(),
+            et_config_server_enabled: false,
+            et_config_server_url: super::text_input(window, cx, DEFAULT_CONFIG_SERVER_URL),
+            et_config_server_username: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("admin")
+                    .masked(true)
+            }),
+            et_config_server_has_username: false,
+            et_config_server_clear_username: false,
+            et_config_server_machine_id: super::text_input(window, cx, "留空自动生成固定 UUID"),
             mtu: super::text_input(window, cx, "400–1380"),
             et_listeners: super::text_input(window, cx, "tcp://0.0.0.0:11010, wg://0.0.0.0:11011"),
             et_mapped_listeners: super::text_input(window, cx, "tcp://203.0.113.10:11010"),
@@ -240,6 +257,7 @@ impl MeshForm {
     pub(super) fn clear_sensitive(&mut self, window: &mut Window, cx: &mut Context<AppView>) {
         for input in [
             &self.secret,
+            &self.et_config_server_username,
             &self.ts_auth_key,
             &self.ts_control_proxy,
             &self.et_secure_private_key,
@@ -318,12 +336,24 @@ impl MeshForm {
         self.existing_port_forwards = profile.port_forwards.clone();
         self.service_forwards = profile.service_forwards.clone();
         self.advanced_open = false;
+        self.et_config_server_enabled = profile.easytier.config_server.enabled;
+        self.et_config_server_has_username = profile.easytier.config_server.has_username;
+        self.et_config_server_clear_username = false;
         self.et_secure_has_key = profile.easytier.secure_mode.has_private_key;
         self.et_secure_clear_key = false;
         self.et_secure_public_key = profile.easytier.secure_mode.public_key.clone();
         self.et_saved_acl_groups = profile.easytier.acl.groups.clone();
         self.et_acl_rules = profile.easytier.acl.rules.clone();
+        let config_server_url_display = if profile.easytier.config_server.enabled
+            && profile.easytier.config_server.server_url.trim().is_empty()
+        {
+            DEFAULT_CONFIG_SERVER_URL.to_string()
+        } else {
+            profile.easytier.config_server.server_url.clone()
+        };
+        let config_server_machine_id = profile.easytier.config_server.machine_id.clone();
         self.easytier = EasyTierOptions {
+            config_server: Default::default(),
             p2p: profile.easytier.p2p,
             p2p_only: profile.easytier.p2p_only,
             request_p2p: profile.easytier.request_p2p,
@@ -377,6 +407,9 @@ impl MeshForm {
         self.auto_reconnect = profile.auto_reconnect;
         self.error = None;
         for (input, value) in [
+            (&self.et_config_server_url, config_server_url_display),
+            (&self.et_config_server_username, String::new()),
+            (&self.et_config_server_machine_id, config_server_machine_id),
             (
                 &self.mtu,
                 self.easytier.mtu.map(|n| n.to_string()).unwrap_or_default(),
@@ -484,49 +517,68 @@ impl MeshForm {
     fn profile(&self, cx: &Context<AppView>) -> xrose_core::Result<MeshProfile> {
         let value = |input: &Entity<InputState>| input.read(cx).value().trim().to_string();
         let list = |input: &Entity<InputState>| parse_list_tokens(&value(input));
+        let et_config_server =
+            self.provider == MeshProvider::EasyTier && self.et_config_server_enabled;
         let easytier = if self.provider == MeshProvider::EasyTier {
             let mut options = self.easytier.clone();
-            let mtu = value(&self.mtu);
-            options.mtu = if mtu.is_empty() {
-                None
-            } else {
-                Some(mtu.parse().map_err(|_| {
-                    xrose_core::Error::config("EasyTier MTU 必须为 400–1380，或留空使用默认值")
-                })?)
-            };
-            options.listeners = list(&self.et_listeners);
-            options.mapped_listeners = list(&self.et_mapped_listeners);
-            options.relay_network_whitelist = list(&self.et_relay_whitelist);
-            options.foreign_relay_bps_limit =
-                parse_relay_kib_limit(&value(&self.et_relay_bps_limit))?;
-            options.magic_dns_zone = value(&self.et_magic_dns_zone);
-            options.vpn_portal = EasyTierVpnPortal {
-                enabled: self.easytier.vpn_portal.enabled,
-                wireguard_listen: value(&self.et_portal_listen),
-                client_cidr: value(&self.et_portal_cidr),
-            };
-            let priv_raw = self
-                .et_secure_private_key
+            let cs_user_raw = self
+                .et_config_server_username
                 .read(cx)
                 .value()
                 .trim()
                 .to_string();
-            options.secure_mode = EasyTierSecureMode {
-                enabled: self.easytier.secure_mode.enabled,
-                private_key: MeshSecret(priv_raw.clone()),
-                clear_private_key: self.et_secure_clear_key && priv_raw.is_empty(),
+            options.config_server = EasyTierConfigServer {
+                enabled: self.et_config_server_enabled,
+                server_url: value(&self.et_config_server_url),
+                username: MeshSecret(cs_user_raw.clone()),
+                machine_id: value(&self.et_config_server_machine_id),
+                clear_username: self.et_config_server_clear_username && cs_user_raw.is_empty(),
             };
-            options.peer_public_keys = parse_peer_public_keys(&value(&self.et_peer_pubkeys))?;
-            options.acl = EasyTierAcl {
-                default_inbound: self.easytier.acl.default_inbound,
-                default_outbound: self.easytier.acl.default_outbound,
-                default_forward: self.easytier.acl.default_forward,
-                groups: parse_acl_groups(
-                    &self.et_acl_groups.read(cx).value(),
-                    &self.et_saved_acl_groups,
-                )?,
-                rules: self.et_acl_rules.clone(),
-            };
+            if self.et_config_server_enabled {
+                options.vpn_portal.enabled = false;
+            } else {
+                let mtu = value(&self.mtu);
+                options.mtu = if mtu.is_empty() {
+                    None
+                } else {
+                    Some(mtu.parse().map_err(|_| {
+                        xrose_core::Error::config("EasyTier MTU 必须为 400–1380，或留空使用默认值")
+                    })?)
+                };
+                options.listeners = list(&self.et_listeners);
+                options.mapped_listeners = list(&self.et_mapped_listeners);
+                options.relay_network_whitelist = list(&self.et_relay_whitelist);
+                options.foreign_relay_bps_limit =
+                    parse_relay_kib_limit(&value(&self.et_relay_bps_limit))?;
+                options.magic_dns_zone = value(&self.et_magic_dns_zone);
+                options.vpn_portal = EasyTierVpnPortal {
+                    enabled: self.easytier.vpn_portal.enabled,
+                    wireguard_listen: value(&self.et_portal_listen),
+                    client_cidr: value(&self.et_portal_cidr),
+                };
+                let priv_raw = self
+                    .et_secure_private_key
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_string();
+                options.secure_mode = EasyTierSecureMode {
+                    enabled: self.easytier.secure_mode.enabled,
+                    private_key: MeshSecret(priv_raw.clone()),
+                    clear_private_key: self.et_secure_clear_key && priv_raw.is_empty(),
+                };
+                options.peer_public_keys = parse_peer_public_keys(&value(&self.et_peer_pubkeys))?;
+                options.acl = EasyTierAcl {
+                    default_inbound: self.easytier.acl.default_inbound,
+                    default_outbound: self.easytier.acl.default_outbound,
+                    default_forward: self.easytier.acl.default_forward,
+                    groups: parse_acl_groups(
+                        &self.et_acl_groups.read(cx).value(),
+                        &self.et_saved_acl_groups,
+                    )?,
+                    rules: self.et_acl_rules.clone(),
+                };
+            }
             options
         } else {
             EasyTierOptions::default()
@@ -589,9 +641,21 @@ impl MeshForm {
             auto_connect: false,
             auto_reconnect: self.auto_reconnect,
             exit_node: value(&self.exit_node),
-            advertise_exit_node: self.advertise_exit,
-            exit_routing: self.exit_routing,
-            advertised_subnets: list(&self.advertised),
+            advertise_exit_node: if et_config_server {
+                false
+            } else {
+                self.advertise_exit
+            },
+            exit_routing: if et_config_server {
+                ExitRoutingMode::Direct
+            } else {
+                self.exit_routing
+            },
+            advertised_subnets: if et_config_server {
+                Vec::new()
+            } else {
+                list(&self.advertised)
+            },
             port_forwards: list(&self.forwards)
                 .iter()
                 .map(|v| {
@@ -1288,6 +1352,8 @@ impl AppView {
     fn mesh_dialog(&mut self, dialog: Dialog, window: &Window, cx: &mut Context<Self>) -> Dialog {
         let p = palette(cx);
         let busy = self.snapshot.busy.iter().any(|key| key == "mesh");
+        let et_config_server = self.mesh_form.provider == MeshProvider::EasyTier
+            && self.mesh_form.et_config_server_enabled;
         let toolbar = div()
             .w_full()
             .min_w(px(0.))
@@ -1316,26 +1382,28 @@ impl AppView {
                     cx.notify();
                 })),
             )
-            .child(
-                Button::new("mesh-advanced")
-                    .compact()
-                    .ghost()
-                    .disabled(busy)
-                    .icon(if self.mesh_form.advanced_open {
-                        IconName::ChevronLeft
-                    } else {
-                        IconName::Settings
-                    })
-                    .label(if self.mesh_form.advanced_open {
-                        self.tr("基本设置", "Basic settings")
-                    } else {
-                        self.tr("高级设置", "Advanced settings")
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.mesh_form.advanced_open = !this.mesh_form.advanced_open;
-                        cx.notify();
-                    })),
-            );
+            .when(!et_config_server, |d| {
+                d.child(
+                    Button::new("mesh-advanced")
+                        .compact()
+                        .ghost()
+                        .disabled(busy)
+                        .icon(if self.mesh_form.advanced_open {
+                            IconName::ChevronLeft
+                        } else {
+                            IconName::Settings
+                        })
+                        .label(if self.mesh_form.advanced_open {
+                            self.tr("基本设置", "Basic settings")
+                        } else {
+                            self.tr("高级设置", "Advanced settings")
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.mesh_form.advanced_open = !this.mesh_form.advanced_open;
+                            cx.notify();
+                        })),
+                )
+            });
         let body = if self.mesh_form.advanced_open {
             match self.mesh_form.provider {
                 MeshProvider::EasyTier => self.easytier_advanced_settings(&p, cx),
@@ -1417,50 +1485,167 @@ impl AppView {
                 ));
 
             if self.mesh_form.provider == MeshProvider::EasyTier {
-                form = form
-                    .child(dialog_field(
-                        &p,
-                        self.tr("网络名称", "Network name"),
-                        &self.mesh_form.network,
-                        FieldWidth::Medium,
-                    ))
-                    .child(dialog_field(
-                        &p,
-                        if self.mesh_form.editing {
-                            self.tr("网络密钥（留空保留）", "Network secret (blank to keep)")
-                        } else {
-                            self.tr("网络密钥", "Network secret")
-                        },
-                        &self.mesh_form.secret,
-                        FieldWidth::Full,
-                    ))
-                    .child(dialog_field_with_desc(
-                        &p,
-                        self.tr("入口节点", "Entry peers"),
+                form = form.child(dialog_control_row(
+                    &p,
+                    self.tr("配置来源", "Configuration source"),
+                    if self.mesh_form.et_config_server_enabled {
                         self.tr(
-                            "多个地址用逗号分隔。",
-                            "Separate multiple peers with commas.",
-                        ),
-                        &self.mesh_form.peers,
-                        FieldWidth::Full,
-                    ))
-                    .child(dialog_field_with_desc(
-                        &p,
-                        self.tr("虚拟 IPv4（可选）", "Virtual IPv4 (optional)"),
-                        self.tr("留空自动分配。", "Leave blank for automatic assignment."),
-                        &self.mesh_form.address,
-                        FieldWidth::Medium,
-                    ))
-                    .child(dialog_field_with_desc(
-                        &p,
-                        self.tr("虚拟 IPv6（可选）", "Virtual IPv6 (optional)"),
+                            "连接 EasyTier 配置服务器并由 Web 端统一下发单个网络配置。",
+                            "Connect to an EasyTier config server to manage one network from the web console.",
+                        )
+                    } else {
                         self.tr(
-                            "仅支持静态 IPv6 CIDR（例如 fd00:126::2/64）。",
-                            "Static IPv6 CIDR (for example, fd00:126::2/64).",
-                        ),
-                        &self.mesh_form.ipv6,
-                        FieldWidth::Medium,
-                    ));
+                            "在本机手动配置网络名称、密钥、入口节点及高级参数。",
+                            "Configure network name, secret, peers, and advanced options locally.",
+                        )
+                    },
+                    ChoiceGroup::new(
+                        "et-config-source",
+                        vec![
+                            self.tr("本地配置", "Local"),
+                            self.tr("配置服务器", "Config server"),
+                        ],
+                        usize::from(self.mesh_form.et_config_server_enabled),
+                    )
+                    .small()
+                    .on_change(cx.listener(|this, index: &usize, window, cx| {
+                        let enabled = *index == 1;
+                        this.mesh_form.et_config_server_enabled = enabled;
+                        if enabled {
+                            this.mesh_form.advanced_open = false;
+                            if this
+                                .mesh_form
+                                .et_config_server_url
+                                .read(cx)
+                                .value()
+                                .trim()
+                                .is_empty()
+                            {
+                                this.mesh_form.et_config_server_url.update(cx, |s, cx| {
+                                    s.set_value(DEFAULT_CONFIG_SERVER_URL, window, cx)
+                                });
+                            }
+                        }
+                        this.mesh_form.error = None;
+                        cx.notify();
+                    })),
+                ));
+                if self.mesh_form.et_config_server_enabled {
+                    let username_saved = self.mesh_form.editing
+                        && self.mesh_form.et_config_server_has_username
+                        && !self.mesh_form.et_config_server_clear_username;
+                    let username_label = if username_saved {
+                        self.tr("用户名（留空保留）", "Username (blank to keep)")
+                    } else {
+                        self.tr("用户名", "Username")
+                    };
+                    let username_desc = if self.mesh_form.et_config_server_clear_username {
+                        self.tr(
+                            "保存时将清除已保存的用户名，请填写新的配置服务器用户名。",
+                            "Saved username will be cleared; enter a new username before saving.",
+                        )
+                    } else {
+                        self.tr(
+                            "EasyTier Web 控制台的账号用户名，将与上方前缀拼接为完整配置服务器地址。",
+                            "Account username on the EasyTier web console, appended to the server prefix above.",
+                        )
+                    };
+                    let username_control = div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().flex_1().min_w(px(0.)).child(
+                            Input::new(&self.mesh_form.et_config_server_username).mask_toggle(),
+                        ))
+                        .when(username_saved, |d| {
+                            d.child(
+                                Button::new("et-clear-cs-username")
+                                    .ghost()
+                                    .compact()
+                                    .label(self.tr("清除已存", "Clear saved"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.mesh_form.et_config_server_clear_username = true;
+                                        this.mesh_form
+                                            .et_config_server_username
+                                            .update(cx, |s, cx| s.set_value("", window, cx));
+                                        cx.notify();
+                                    })),
+                            )
+                        });
+                    form = form
+                        .child(dialog_field_with_desc(
+                            &p,
+                            self.tr("配置服务器前缀", "Config server prefix"),
+                            self.tr(
+                                "默认使用官方服务器前缀，也可填写自建地址（支持 udp://、tcp://、ws://、wss://）；留空使用官方默认前缀。",
+                                "Defaults to the official server prefix, or enter a self-hosted prefix (udp://, tcp://, ws://, wss://). Leave blank for the official server.",
+                            ),
+                            &self.mesh_form.et_config_server_url,
+                            FieldWidth::Full,
+                        ))
+                        .child(dialog_control_row(
+                            &p,
+                            username_label,
+                            username_desc,
+                            username_control,
+                        ))
+                        .child(dialog_field_with_desc(
+                            &p,
+                            self.tr("设备标识（可选）", "Machine ID (optional)"),
+                            self.tr(
+                                "用于配置服务器识别本机并在重连后恢复下发配置；留空时自动生成固定 UUID。",
+                                "Identifies this device to the config server across reconnects; leave blank to auto-generate a stable UUID.",
+                            ),
+                            &self.mesh_form.et_config_server_machine_id,
+                            FieldWidth::Full,
+                        ));
+                } else {
+                    form = form
+                        .child(dialog_field(
+                            &p,
+                            self.tr("网络名称", "Network name"),
+                            &self.mesh_form.network,
+                            FieldWidth::Medium,
+                        ))
+                        .child(dialog_field(
+                            &p,
+                            if self.mesh_form.editing {
+                                self.tr("网络密钥（留空保留）", "Network secret (blank to keep)")
+                            } else {
+                                self.tr("网络密钥", "Network secret")
+                            },
+                            &self.mesh_form.secret,
+                            FieldWidth::Full,
+                        ))
+                        .child(dialog_field_with_desc(
+                            &p,
+                            self.tr("入口节点", "Entry peers"),
+                            self.tr(
+                                "多个地址用逗号分隔。",
+                                "Separate multiple peers with commas.",
+                            ),
+                            &self.mesh_form.peers,
+                            FieldWidth::Full,
+                        ))
+                        .child(dialog_field_with_desc(
+                            &p,
+                            self.tr("虚拟 IPv4（可选）", "Virtual IPv4 (optional)"),
+                            self.tr("留空自动分配。", "Leave blank for automatic assignment."),
+                            &self.mesh_form.address,
+                            FieldWidth::Medium,
+                        ))
+                        .child(dialog_field_with_desc(
+                            &p,
+                            self.tr("虚拟 IPv6（可选）", "Virtual IPv6 (optional)"),
+                            self.tr(
+                                "仅支持静态 IPv6 CIDR（例如 fd00:126::2/64）。",
+                                "Static IPv6 CIDR (for example, fd00:126::2/64).",
+                            ),
+                            &self.mesh_form.ipv6,
+                            FieldWidth::Medium,
+                        ));
+                }
             } else {
                 form = form.child(dialog_field_with_desc(
                     &p,
@@ -1486,6 +1671,18 @@ impl AppView {
                 )
             };
 
+            let remote_subnets_desc = if et_config_server {
+                self.tr(
+                    "仅允许此处批准的远端网段写入系统路由（与 Tailscale 策略一致），多个用逗号分隔。",
+                    "Only remote CIDRs explicitly approved here are installed into system routes (same policy as Tailscale), comma-separated.",
+                )
+            } else {
+                self.tr(
+                    "允许访问的远端网段，多个用逗号分隔。",
+                    "Allowed remote CIDRs, comma-separated.",
+                )
+            };
+
             form = form
                 .child(divider(&p))
                 .child(dialog_section_heading(
@@ -1495,20 +1692,19 @@ impl AppView {
                 .child(dialog_field_with_desc(
                     &p,
                     self.tr("远端网段（可选）", "Remote subnets (optional)"),
-                    self.tr(
-                        "允许访问的远端网段，多个用逗号分隔。",
-                        "Allowed remote CIDRs, comma-separated.",
-                    ),
+                    remote_subnets_desc,
                     &self.mesh_form.subnets,
                     FieldWidth::Full,
                 ))
-                .child(dialog_field_with_desc(
-                    &p,
-                    self.tr("本机发布子网（可选）", "Advertised subnets (optional)"),
-                    advertised_desc,
-                    &self.mesh_form.advertised,
-                    FieldWidth::Full,
-                ))
+                .when(!et_config_server, |d| {
+                    d.child(dialog_field_with_desc(
+                        &p,
+                        self.tr("本机发布子网（可选）", "Advertised subnets (optional)"),
+                        advertised_desc,
+                        &self.mesh_form.advertised,
+                        FieldWidth::Full,
+                    ))
+                })
                 .child(dialog_field_with_desc(
                     &p,
                     self.tr("出口节点（可选）", "Exit node (optional)"),
@@ -1536,38 +1732,40 @@ impl AppView {
                     &self.mesh_form.forwards,
                     FieldWidth::Full,
                 ))
-                .child(dialog_control_row(
-                    &p,
-                    self.tr("发布本机出口", "Advertise exit"),
-                    "",
-                    advertise_exit,
-                ))
-                .when(self.mesh_form.advertise_exit, |d| {
+                .when(!et_config_server, |d| {
                     d.child(dialog_control_row(
                         &p,
-                        self.tr("出口流量处理", "Exit traffic"),
-                        self.tr(
-                            "按规则分流使用当前配置的路由与 DNS，独立于本机工作模式。",
-                            "Routing uses this profile's rules and DNS independently of the local work mode.",
-                        ),
-                        ChoiceGroup::new(
-                            "mesh-exit-routing",
-                            vec![
-                                self.tr("直接转发", "Forward directly"),
-                                self.tr("按规则分流", "Apply routing rules"),
-                            ],
-                            usize::from(self.mesh_form.exit_routing != ExitRoutingMode::Direct),
-                        )
-                        .small()
-                        .on_change(cx.listener(|this, index, _, cx| {
-                            this.mesh_form.exit_routing = if *index == 0 {
-                                ExitRoutingMode::Direct
-                            } else {
-                                ExitRoutingMode::Rules
-                            };
-                            cx.notify();
-                        })),
+                        self.tr("发布本机出口", "Advertise exit"),
+                        "",
+                        advertise_exit,
                     ))
+                    .when(self.mesh_form.advertise_exit, |d| {
+                        d.child(dialog_control_row(
+                            &p,
+                            self.tr("出口流量处理", "Exit traffic"),
+                            self.tr(
+                                "按规则分流使用当前配置的路由与 DNS，独立于本机工作模式。",
+                                "Routing uses this profile's rules and DNS independently of the local work mode.",
+                            ),
+                            ChoiceGroup::new(
+                                "mesh-exit-routing",
+                                vec![
+                                    self.tr("直接转发", "Forward directly"),
+                                    self.tr("按规则分流", "Apply routing rules"),
+                                ],
+                                usize::from(self.mesh_form.exit_routing != ExitRoutingMode::Direct),
+                            )
+                            .small()
+                            .on_change(cx.listener(|this, index, _, cx| {
+                                this.mesh_form.exit_routing = if *index == 0 {
+                                    ExitRoutingMode::Direct
+                                } else {
+                                    ExitRoutingMode::Rules
+                                };
+                                cx.notify();
+                            })),
+                        ))
+                    })
                 });
             form
         };
@@ -1742,6 +1940,21 @@ impl AppView {
         };
 
         let mut secondary_tiles: Vec<Div> = Vec::new();
+        if let Some(remote_net) = state.network_name.as_deref().filter(|s| !s.is_empty()) {
+            secondary_tiles.push(mesh_metric_tile(
+                IconName::Cloud,
+                self.tr("托管网络", "Managed network"),
+                self.mesh_text(
+                    format!("mesh-{}-remote-net", profile.id),
+                    vec![remote_net.to_owned()],
+                    MeshTextKind::Plain,
+                    p,
+                    window,
+                    cx,
+                ),
+                p,
+            ));
+        }
         if let Some(suffix) = &state.dns_suffix {
             secondary_tiles.push(mesh_metric_tile(
                 IconName::Globe,
@@ -2711,6 +2924,7 @@ impl AppView {
                 MeshPhase::Starting
                     | MeshPhase::NeedsLogin
                     | MeshPhase::NeedsApproval
+                    | MeshPhase::AwaitingConfig
                     | MeshPhase::Connected
                     | MeshPhase::Stopping
             );
@@ -2731,6 +2945,7 @@ impl AppView {
                 MeshPhase::Disconnected => tr(lang, "未连接", "Disconnected"),
                 MeshPhase::Starting => tr(lang, "正在连接", "Connecting"),
                 MeshPhase::NeedsApproval => tr(lang, "等待管理员批准", "Awaiting device approval"),
+                MeshPhase::AwaitingConfig => tr(lang, "等待下发配置", "Awaiting configuration"),
                 MeshPhase::NeedsLogin if state.login_url.is_some() => {
                     tr(lang, "等待登录", "Sign-in required")
                 }
@@ -2746,6 +2961,7 @@ impl AppView {
                 MeshPhase::Starting
                 | MeshPhase::NeedsLogin
                 | MeshPhase::NeedsApproval
+                | MeshPhase::AwaitingConfig
                 | MeshPhase::Stopping => p.warn_text,
                 MeshPhase::Disconnected => p.muted_fg,
             };
@@ -2776,22 +2992,32 @@ impl AppView {
             let status_tip = (!status_tips.is_empty()).then(|| status_tips.join("\n"));
             let needs_auth = display_phase == MeshPhase::NeedsLogin;
             let needs_approval = display_phase == MeshPhase::NeedsApproval;
+            let awaiting_config = display_phase == MeshPhase::AwaitingConfig;
             let official_control = profile.control_url.is_empty()
                 || profile.control_url.trim_end_matches('/')
                     == "https://controlplane.tailscale.com";
-            let auth_action = if needs_approval && official_control {
-                Some((
-                    tr(lang, "打开设备列表", "Open Machines"),
-                    "https://login.tailscale.com/admin/machines".to_owned(),
-                ))
-            } else if needs_auth {
-                state
-                    .login_url
-                    .clone()
-                    .map(|url| (tr(lang, "在浏览器登录", "Sign in with browser"), url))
-            } else {
-                None
-            };
+            let official_et_console = provider == MeshProvider::EasyTier
+                && profile.easytier.config_server.enabled
+                && profile.easytier.config_server.is_official_server();
+            let auth_action =
+                if needs_approval && provider == MeshProvider::Tailscale && official_control {
+                    Some((
+                        tr(lang, "打开设备列表", "Open Machines"),
+                        "https://login.tailscale.com/admin/machines".to_owned(),
+                    ))
+                } else if awaiting_config && official_et_console {
+                    Some((
+                        tr(lang, "打开控制台", "Open console"),
+                        OFFICIAL_CONFIG_CONSOLE_URL.to_owned(),
+                    ))
+                } else if needs_auth {
+                    state
+                        .login_url
+                        .clone()
+                        .map(|url| (tr(lang, "在浏览器登录", "Sign in with browser"), url))
+                } else {
+                    None
+                };
             let pairing_seconds = self
                 .snapshot
                 .mesh_trust
@@ -2820,6 +3046,17 @@ impl AppView {
                                 p.info,
                                 p.info.opacity(0.1),
                             )))
+                            .when(
+                                provider == MeshProvider::EasyTier
+                                    && profile.easytier.config_server.enabled,
+                                |d| {
+                                    d.child(div().flex_shrink_0().child(pill(
+                                        tr(lang, "配置服务器", "Config server"),
+                                        p.muted_fg,
+                                        p.panel_alt,
+                                    )))
+                                },
+                            )
                             .child(
                                 div()
                                     .id(SharedString::from(format!("mesh-status-{}", profile.id)))
@@ -2906,6 +3143,7 @@ impl AppView {
                             })
                             .when_some(
                                 (provider == MeshProvider::EasyTier
+                                    && !profile.easytier.config_server.enabled
                                     && profile.easytier.vpn_portal.enabled)
                                     .then(|| id.clone()),
                                 |d, portal_id| {
@@ -2987,7 +3225,10 @@ impl AppView {
                 );
             }
             if active {
-                let auth_hint = if needs_approval && official_control {
+                let auth_hint = if needs_approval
+                    && provider == MeshProvider::Tailscale
+                    && official_control
+                {
                     Some(tr(
                         lang,
                         "请管理员在 Machines 页面找到标有 Needs approval 的设备，选择 Approve。",
@@ -2998,6 +3239,18 @@ impl AppView {
                         lang,
                         "请联系此控制服务器的管理员批准设备。",
                         "Ask the administrator of this control server to approve the device.",
+                    ))
+                } else if awaiting_config && official_et_console {
+                    Some(tr(
+                        lang,
+                        "已连接 EasyTier 官方配置服务器，请在 Web 控制台为本设备分配虚拟网络。",
+                        "Connected to the EasyTier config server. Assign a virtual network to this device in the web console.",
+                    ))
+                } else if awaiting_config {
+                    Some(tr(
+                        lang,
+                        "已连接配置服务器，请在 EasyTier Web 控制台为本设备分配虚拟网络。",
+                        "Connected to the config server. Assign a virtual network to this device in your EasyTier web console.",
                     ))
                 } else if needs_auth && state.login_url.is_none() {
                     Some(tr(

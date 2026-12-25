@@ -4784,6 +4784,7 @@ impl AppService {
                 crate::mesh::MeshPhase::Starting
                     | crate::mesh::MeshPhase::NeedsLogin
                     | crate::mesh::MeshPhase::NeedsApproval
+                    | crate::mesh::MeshPhase::AwaitingConfig
                     | crate::mesh::MeshPhase::Connected
             ) {
                 any_mesh_active = true;
@@ -7289,6 +7290,12 @@ impl AppService {
                         }
                         Some(state) if state.phase == crate::mesh::MeshPhase::NeedsApproval => {
                             service.notify(ToastLevel::Info, "请联系目标网络的管理员批准此设备")
+                        }
+                        Some(state) if state.phase == crate::mesh::MeshPhase::AwaitingConfig => {
+                            service.notify(
+                                ToastLevel::Info,
+                                "已连接 EasyTier 配置服务器，请在 Web 控制台为本设备分配网络",
+                            )
                         }
                         Some(state) if state.phase == crate::mesh::MeshPhase::Connected => {}
                         other => service.mesh_connection_failed(

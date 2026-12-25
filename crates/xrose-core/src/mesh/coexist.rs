@@ -83,6 +83,7 @@ pub fn plan(networks: &[MeshRuntimeView], protected: &[String]) -> Result<Coexis
             MeshPhase::Starting
                 | MeshPhase::NeedsLogin
                 | MeshPhase::NeedsApproval
+                | MeshPhase::AwaitingConfig
                 | MeshPhase::Connected
         )
     });

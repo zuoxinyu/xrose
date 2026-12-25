@@ -73,6 +73,7 @@ fn is_active_phase(phase: MeshPhase) -> bool {
         MeshPhase::Starting
             | MeshPhase::NeedsLogin
             | MeshPhase::NeedsApproval
+            | MeshPhase::AwaitingConfig
             | MeshPhase::Connected
             | MeshPhase::Stopping
     )
@@ -93,6 +94,7 @@ fn mesh_phase_status_label(
         MeshPhase::NeedsLogin if has_login_url => tr(lang, "待登录", "Sign-in required"),
         MeshPhase::NeedsLogin => tr(lang, "待登录", "Waiting for sign-in"),
         MeshPhase::NeedsApproval => tr(lang, "待批准", "Approval required"),
+        MeshPhase::AwaitingConfig => tr(lang, "待配置", "Awaiting config"),
         MeshPhase::Connected => tr(lang, "已连接", "Connected"),
         MeshPhase::Stopping => tr(lang, "断开中", "Disconnecting"),
         MeshPhase::Failed => tr(lang, "异常", "Failed"),
@@ -203,10 +205,21 @@ impl HeaderMeshState {
         let official_control = selected_profile.control_url.is_empty()
             || selected_profile.control_url.trim_end_matches('/')
                 == "https://controlplane.tailscale.com";
-        let auth_action = if phase == MeshPhase::NeedsApproval && official_control {
+        let official_et_console = provider == MeshProvider::EasyTier
+            && selected_profile.easytier.config_server.enabled
+            && selected_profile.easytier.config_server.is_official_server();
+        let auth_action = if phase == MeshPhase::NeedsApproval
+            && provider == MeshProvider::Tailscale
+            && official_control
+        {
             Some((
                 tr(lang, "打开设备列表", "Open Machines"),
                 "https://login.tailscale.com/admin/machines".to_owned(),
+            ))
+        } else if phase == MeshPhase::AwaitingConfig && official_et_console {
+            Some((
+                tr(lang, "打开控制台", "Open console"),
+                xrose_core::mesh::OFFICIAL_CONFIG_CONSOLE_URL.to_owned(),
             ))
         } else if phase == MeshPhase::NeedsLogin {
             matching_net
@@ -245,7 +258,10 @@ impl HeaderMeshState {
             ))
         } else if phase == MeshPhase::Failed {
             connection_error.map(|err| (true, err.into()))
-        } else if phase == MeshPhase::NeedsApproval && official_control {
+        } else if phase == MeshPhase::NeedsApproval
+            && provider == MeshProvider::Tailscale
+            && official_control
+        {
             Some((
                 false,
                 tr(
@@ -261,6 +277,15 @@ impl HeaderMeshState {
                     lang,
                     "请联系控制服务器管理员批准此设备。",
                     "Ask the control server administrator to approve this device.",
+                ),
+            ))
+        } else if phase == MeshPhase::AwaitingConfig {
+            Some((
+                false,
+                tr(
+                    lang,
+                    "已连接配置服务器，请在 EasyTier Web 控制台为本设备分配网络。",
+                    "Connected to the config server; assign a network in the EasyTier web console.",
                 ),
             ))
         } else if phase == MeshPhase::NeedsLogin && auth_action.is_some() {
@@ -338,7 +363,7 @@ pub(super) fn summarize_mesh_trigger(
     let tone = if state.retrying
         || matches!(
             state.phase,
-            MeshPhase::NeedsLogin | MeshPhase::NeedsApproval
+            MeshPhase::NeedsLogin | MeshPhase::NeedsApproval | MeshPhase::AwaitingConfig
         ) {
         HeaderMeshTone::Warning
     } else if state.phase == MeshPhase::Failed {
@@ -360,6 +385,9 @@ pub(super) fn summarize_mesh_trigger(
             MeshPhase::NeedsLogin => format!("{full} · {}", tr(lang, "待登录", "Sign-in")).into(),
             MeshPhase::NeedsApproval => {
                 format!("{full} · {}", tr(lang, "待批准", "Approval")).into()
+            }
+            MeshPhase::AwaitingConfig => {
+                format!("{full} · {}", tr(lang, "待配置", "Config")).into()
             }
             MeshPhase::Failed => format!("{full} · {}", tr(lang, "异常", "Failed")).into(),
             _ => full.into(),
@@ -1187,6 +1215,53 @@ mod tests {
         let approval_sum = summarize_mesh_trigger(&ts_approval, false, Language::En);
         assert_eq!(approval_sum.tone, HeaderMeshTone::Warning);
         assert_eq!(approval_sum.label, "Tailscale · Approval");
+
+        // EasyTier AwaitingConfig on official vs self-hosted config server
+        snapshot.mesh_reconnecting.remove("et-1");
+        snapshot.mesh.profiles[0].easytier.config_server.enabled = true;
+        snapshot.mesh.profiles[0].easytier.config_server.server_url = String::new();
+        snapshot.mesh.networks = vec![MeshRuntimeView {
+            profile_id: "et-1".into(),
+            provider: MeshProvider::EasyTier,
+            phase: MeshPhase::AwaitingConfig,
+            ..Default::default()
+        }];
+        let et_await_official = HeaderMeshState::from_snapshot(
+            &snapshot,
+            MeshProvider::EasyTier,
+            false,
+            None,
+            Language::Zh,
+        )
+        .unwrap();
+        assert_eq!(
+            et_await_official
+                .auth_action
+                .as_ref()
+                .map(|(_, u)| u.as_str()),
+            Some(xrose_core::mesh::OFFICIAL_CONFIG_CONSOLE_URL)
+        );
+        let await_sum = summarize_mesh_trigger(&et_await_official, false, Language::Zh);
+        assert_eq!(await_sum.tone, HeaderMeshTone::Warning);
+        assert_eq!(await_sum.label, "EasyTier · 待配置");
+
+        snapshot.mesh.profiles[0].easytier.config_server.server_url =
+            "udp://198.51.100.10:22020".into();
+        let et_await_self_hosted = HeaderMeshState::from_snapshot(
+            &snapshot,
+            MeshProvider::EasyTier,
+            false,
+            None,
+            Language::Zh,
+        )
+        .unwrap();
+        assert!(et_await_self_hosted.auth_action.is_none());
+        snapshot.mesh.profiles[0].easytier.config_server.enabled = false;
+        snapshot.mesh.profiles[0]
+            .easytier
+            .config_server
+            .server_url
+            .clear();
 
         // Failed via mesh_connection_errors
         snapshot.mesh.networks.clear();

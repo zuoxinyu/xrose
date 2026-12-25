@@ -50,6 +50,7 @@ impl DashboardMeshStatus {
             xrose_core::mesh::MeshPhase::Starting
                 | xrose_core::mesh::MeshPhase::NeedsLogin
                 | xrose_core::mesh::MeshPhase::NeedsApproval
+                | xrose_core::mesh::MeshPhase::AwaitingConfig
                 | xrose_core::mesh::MeshPhase::Connected
                 | xrose_core::mesh::MeshPhase::Stopping
         )
@@ -61,6 +62,7 @@ impl DashboardMeshStatus {
             xrose_core::mesh::MeshPhase::Starting
                 | xrose_core::mesh::MeshPhase::NeedsLogin
                 | xrose_core::mesh::MeshPhase::NeedsApproval
+                | xrose_core::mesh::MeshPhase::AwaitingConfig
                 | xrose_core::mesh::MeshPhase::Connected
         ) || self.retrying
     }
@@ -120,6 +122,7 @@ pub(super) fn mesh_phase_label(
         Starting => tr(lang, "连接中", "Connecting"),
         NeedsLogin => tr(lang, "待登录", "Sign-in required"),
         NeedsApproval => tr(lang, "待批准", "Approval required"),
+        AwaitingConfig => tr(lang, "待配置", "Awaiting config"),
         Stopping => tr(lang, "断开中", "Disconnecting"),
         Failed => tr(lang, "异常", "Failed"),
         Disconnected => tr(lang, "未连接", "Disconnected"),
@@ -508,6 +511,7 @@ fn mesh_status(
         MeshPhase::Starting
             | MeshPhase::NeedsLogin
             | MeshPhase::NeedsApproval
+            | MeshPhase::AwaitingConfig
             | MeshPhase::Connected
             | MeshPhase::Stopping
     );

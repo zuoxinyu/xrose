@@ -41,6 +41,7 @@ pub fn main() -> Result<()> {
     let reader_stop = stopping.clone();
     std::thread::spawn(move || read_commands(std::io::stdin().lock(), sender, reader_stop));
     let mut builder = if boot.profile.provider == MeshProvider::EasyTier
+        && !boot.profile.easytier.config_server.enabled
         && !boot.profile.easytier.device.multi_thread
     {
         tokio::runtime::Builder::new_current_thread()
@@ -190,6 +191,19 @@ pub fn main() -> Result<()> {
                             let mesh_space=["100.64.0.0/10".parse::<ipnet::IpNet>().unwrap(),"fd7a:115c:a1e0::/48".parse().unwrap(),super::TAILSCALE_TUN_NETWORK.parse().unwrap(),super::TAILSCALE_TUN_IPV6_NETWORK.parse().unwrap()];
                             let allowed=mesh_space.iter().chain(boot.profile.remote_subnets.iter().filter_map(|v|v.parse().ok()).collect::<Vec<ipnet::IpNet>>().iter()).any(|n|n.contains(&net.network())&&n.prefix_len()<=net.prefix_len());
                             if !allowed{return Err(Error::other("Tailscale 下发了未批准的远端网段，已断开；请在配置中明确添加该网段"));}
+                        } else if state.provider==MeshProvider::EasyTier && boot.profile.easytier.config_server.enabled {
+                            let allowed_nets: Vec<ipnet::IpNet> = state
+                                .routes
+                                .iter()
+                                .chain(boot.profile.remote_subnets.iter())
+                                .filter_map(|v| v.parse().ok())
+                                .collect();
+                            let allowed = allowed_nets
+                                .iter()
+                                .any(|n| n.contains(&net.network()) && n.prefix_len() <= net.prefix_len());
+                            if !allowed {
+                                return Err(Error::other("EasyTier 下发了未批准的远端网段，已断开；请在配置中明确添加该网段"));
+                            }
                         }
                         state.routes.push(net.trunc().to_string());
                     }
@@ -297,8 +311,12 @@ impl Backend {
         }
         match b.profile.provider {
             MeshProvider::EasyTier => Ok(Self::EasyTier(
-                super::easytier::Backend::start_with_exit(b.profile.clone(), b.exit_bridge.clone())
-                    .await?,
+                super::easytier::Backend::start_with_runtime(
+                    b.profile.clone(),
+                    b.exit_bridge.clone(),
+                    b.baseline.protected.clone(),
+                )
+                .await?,
             )),
             MeshProvider::Tailscale => Ok(Self::Tailscale(
                 super::tailscale::Backend::start(
@@ -317,7 +335,7 @@ impl Backend {
     }
     fn notify_handle(&self) -> std::sync::Arc<tokio::sync::Notify> {
         match self {
-            Self::EasyTier(_) => std::sync::Arc::new(tokio::sync::Notify::new()),
+            Self::EasyTier(e) => e.notify_handle(),
             Self::Tailscale(t) => t.notify_handle(),
         }
     }

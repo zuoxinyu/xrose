@@ -302,6 +302,12 @@ impl MeshController {
             {
                 profile.tailscale.control_proxy = old.tailscale.control_proxy.clone();
             }
+            if !profile.easytier.config_server.clear_username
+                && profile.easytier.config_server.username.0.is_empty()
+            {
+                profile.easytier.config_server.username =
+                    old.easytier.config_server.username.clone();
+            }
             if !profile.easytier.secure_mode.clear_private_key
                 && profile.easytier.secure_mode.private_key.0.is_empty()
             {
@@ -323,8 +329,16 @@ impl MeshController {
         }
         profile.tailscale.clear_auth_key = false;
         profile.tailscale.clear_control_proxy = false;
+        profile.easytier.config_server.clear_username = false;
         profile.easytier.secure_mode.clear_private_key = false;
         if profile.provider == MeshProvider::EasyTier
+            && profile.easytier.config_server.enabled
+            && profile.easytier.config_server.machine_id.trim().is_empty()
+        {
+            profile.easytier.config_server.machine_id = uuid::Uuid::new_v4().to_string();
+        }
+        if profile.provider == MeshProvider::EasyTier
+            && !profile.easytier.config_server.enabled
             && profile.easytier.secure_mode.enabled
             && profile.easytier.secure_mode.private_key.0.trim().is_empty()
         {
@@ -357,7 +371,10 @@ impl MeshController {
     /// the generated private key inside snapshots or logs.
     pub fn vpn_portal_client_config(&self, id: &str) -> Result<String> {
         let profile = self.profile(id)?;
-        if profile.provider != MeshProvider::EasyTier || !profile.easytier.vpn_portal.enabled {
+        if profile.provider != MeshProvider::EasyTier
+            || profile.easytier.config_server.enabled
+            || !profile.easytier.vpn_portal.enabled
+        {
             return Err(Error::config("该组网未启用 EasyTier WireGuard VPN 门户"));
         }
         profile.easytier.vpn_portal.validate()?;
@@ -1012,10 +1029,14 @@ fn startup_ready(
                     .iter()
                     .any(|p| p.id == id && p.online && p.exit_selected && p.offers_exit)
             })),
-            MeshPhase::NeedsLogin | MeshPhase::NeedsApproval if expected_exit.is_some() => {
-                Err(Error::other("请先完成组网设备授权再切换出口"))
+            MeshPhase::NeedsLogin | MeshPhase::NeedsApproval | MeshPhase::AwaitingConfig
+                if expected_exit.is_some() =>
+            {
+                Err(Error::other("请先完成组网设备授权或等待配置下发再切换出口"))
             }
-            MeshPhase::NeedsLogin | MeshPhase::NeedsApproval => Ok(true),
+            MeshPhase::NeedsLogin | MeshPhase::NeedsApproval | MeshPhase::AwaitingConfig => {
+                Ok(true)
+            }
             MeshPhase::Failed => Err(Error::other(
                 state.error.clone().unwrap_or_else(|| "组网启动失败".into()),
             )),
@@ -1546,5 +1567,62 @@ mod tests {
         assert!(wg_conf.contains("10.14.14.0/24"));
         assert!(wg_conf.contains("192.168.50.0/24"));
         assert!(wg_conf.contains("Endpoint = 203.0.113.10:22022"));
+    }
+
+    #[test]
+    fn config_server_save_generates_machine_id_preserves_username_and_startup_ready_accepts_awaiting()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_root(dir.path());
+        paths.ensure().unwrap();
+        let controller = MeshController::new(paths.clone(), Store::open(&paths).unwrap()).unwrap();
+
+        let profile = MeshProfile {
+            name: "Web 托管测试".into(),
+            provider: MeshProvider::EasyTier,
+            easytier: super::super::EasyTierOptions {
+                config_server: super::super::EasyTierConfigServer {
+                    enabled: true,
+                    server_url: String::new(),
+                    username: MeshSecret("fixture-web-user".into()),
+                    machine_id: String::new(),
+                    clear_username: false,
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let id = controller.save(profile).unwrap();
+        let saved = controller.profile(&id).unwrap();
+        assert!(uuid::Uuid::parse_str(&saved.easytier.config_server.machine_id).is_ok());
+        assert_eq!(saved.easytier.config_server.username.0, "fixture-web-user");
+        assert!(controller.vpn_portal_client_config(&id).is_err());
+
+        // Blank username on re-save preserves existing encrypted credential.
+        let mut keep = saved.clone();
+        keep.easytier.config_server.username = MeshSecret::default();
+        controller.save(keep).unwrap();
+        let kept = controller.profile(&id).unwrap();
+        assert_eq!(kept.easytier.config_server.username.0, "fixture-web-user");
+        assert_eq!(
+            kept.easytier.config_server.machine_id,
+            saved.easytier.config_server.machine_id
+        );
+
+        // Clearing username while enabled must fail validation.
+        let mut cleared = kept.clone();
+        cleared.easytier.config_server.clear_username = true;
+        cleared.easytier.config_server.username = MeshSecret::default();
+        assert!(controller.save(cleared).is_err());
+
+        // AwaitingConfig counts as startup-ready for connect, but not for exit takeover.
+        let waiting = vec![MeshRuntimeView {
+            profile_id: id.clone(),
+            provider: MeshProvider::EasyTier,
+            phase: MeshPhase::AwaitingConfig,
+            ..Default::default()
+        }];
+        assert_eq!(startup_ready(&waiting, &id, None).unwrap(), true);
+        assert!(startup_ready(&waiting, &id, Some("peer-1")).is_err());
     }
 }

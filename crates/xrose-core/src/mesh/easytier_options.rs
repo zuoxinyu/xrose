@@ -1,6 +1,180 @@
-//! EasyTier connection preferences, listeners, VPN portal, MagicDNS, secure mode, and ACL options.
+//! EasyTier connection preferences, config server, listeners, VPN portal, MagicDNS, secure mode, and ACL options.
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+
+pub const DEFAULT_CONFIG_SERVER_URL: &str = "udp://config-server.easytier.cn:22020";
+pub const OFFICIAL_CONFIG_CONSOLE_URL: &str = "https://easytier.cn/web";
+
+const CONFIG_SERVER_TOKEN_ENCODE_SET: &percent_encoding::AsciiSet =
+    &percent_encoding::NON_ALPHANUMERIC
+        .remove(b'-')
+        .remove(b'_')
+        .remove(b'.')
+        .remove(b'~');
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EasyTierConfigServer {
+    pub enabled: bool,
+    /// Config server URL prefix (e.g. `udp://config-server.easytier.cn:22020`).
+    /// Empty uses `DEFAULT_CONFIG_SERVER_URL`.
+    pub server_url: String,
+    /// Account username / token appended as the final path segment.
+    pub username: super::MeshSecret,
+    /// Stable device identifier reported to the config server (UUID or seed).
+    pub machine_id: String,
+    #[serde(default, skip_serializing)]
+    pub clear_username: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EasyTierConfigServerView {
+    pub enabled: bool,
+    pub server_url: String,
+    pub has_username: bool,
+    pub machine_id: String,
+}
+
+impl EasyTierConfigServer {
+    pub fn effective_server_url(&self) -> String {
+        let trimmed = self.server_url.trim();
+        if trimmed.is_empty() {
+            DEFAULT_CONFIG_SERVER_URL.to_string()
+        } else {
+            trimmed.trim_end_matches('/').to_string()
+        }
+    }
+
+    pub fn is_official_server(&self) -> bool {
+        let effective = self.effective_server_url();
+        url::Url::parse(&effective)
+            .ok()
+            .and_then(|u| {
+                u.host_str()
+                    .map(|h| h.eq_ignore_ascii_case("config-server.easytier.cn"))
+            })
+            .unwrap_or(false)
+    }
+
+    pub fn summary(&self) -> EasyTierConfigServerView {
+        EasyTierConfigServerView {
+            enabled: self.enabled,
+            server_url: self.server_url.clone(),
+            has_username: !self.username.0.trim().is_empty(),
+            machine_id: self.machine_id.clone(),
+        }
+    }
+
+    /// Validates server prefix, username, and machine ID, returning the full
+    /// EasyTier config-server URL accepted by `easytier::web_client`.
+    pub fn resolve_endpoint(&self) -> crate::Result<String> {
+        let base_raw = self.effective_server_url();
+        if base_raw.len() > 512 || base_raw.chars().any(char::is_control) {
+            return Err(crate::Error::config("EasyTier 配置服务器地址无效或过长"));
+        }
+        let mut parsed = url::Url::parse(&base_raw).map_err(|_| {
+            crate::Error::config(
+                "配置服务器地址格式无效，支持 udp://、tcp://、ws:// 或 wss:// 前缀",
+            )
+        })?;
+        let scheme = parsed.scheme();
+        if !matches!(scheme, "udp" | "tcp" | "ws" | "wss")
+            || parsed.host_str().is_none()
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+        {
+            return Err(crate::Error::config(
+                "配置服务器地址必须是 udp/tcp/ws/wss 前缀，且不能包含内嵌凭据、查询参数或锚点",
+            ));
+        }
+        if matches!(scheme, "udp" | "tcp") {
+            if parsed.port().is_none_or(|p| p == 0) {
+                return Err(crate::Error::config(
+                    "UDP/TCP 配置服务器地址必须指定端口（例如 udp://config-server.easytier.cn:22020）",
+                ));
+            }
+            if !matches!(parsed.path(), "" | "/") {
+                return Err(crate::Error::config(
+                    "UDP/TCP 配置服务器地址前缀不能包含路径，请将用户名填写到「用户名」输入框中",
+                ));
+            }
+            parsed.set_path("");
+        } else {
+            let trimmed_path = parsed.path().trim_end_matches('/').to_string();
+            parsed.set_path(&trimmed_path);
+        }
+
+        let username = self.username.0.trim();
+        if username.is_empty() {
+            return Err(crate::Error::config("请填写 EasyTier 配置服务器用户名"));
+        }
+        if username.len() > 256
+            || username
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(crate::Error::config(
+                "配置服务器用户名长度不能超过 256 字节，且不能包含空白或控制字符",
+            ));
+        }
+        let machine_id = self.machine_id.trim();
+        if machine_id.len() > 128
+            || machine_id
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(crate::Error::config(
+                "设备标识（Machine ID）长度不能超过 128 字节，且不能包含空白或控制字符",
+            ));
+        }
+
+        let encoded =
+            percent_encoding::utf8_percent_encode(username, CONFIG_SERVER_TOKEN_ENCODE_SET);
+        let full = format!("{}/{}", parsed.as_str().trim_end_matches('/'), encoded);
+        easytier::web_client::parse_config_server_endpoint(&full)
+            .map_err(|_| crate::Error::config("EasyTier 配置服务器地址或用户名无效"))?;
+        Ok(full)
+    }
+
+    pub fn validate(&self) -> crate::Result<()> {
+        if !self.enabled {
+            if self.server_url.len() > 512
+                || self.username.0.len() > 256
+                || self.machine_id.len() > 128
+            {
+                return Err(crate::Error::config("EasyTier 配置服务器参数过长"));
+            }
+            return Ok(());
+        }
+        let _ = self.resolve_endpoint()?;
+        Ok(())
+    }
+}
+
+impl EasyTierConfigServerView {
+    pub fn effective_server_url(&self) -> String {
+        let trimmed = self.server_url.trim();
+        if trimmed.is_empty() {
+            DEFAULT_CONFIG_SERVER_URL.to_string()
+        } else {
+            trimmed.trim_end_matches('/').to_string()
+        }
+    }
+
+    pub fn is_official_server(&self) -> bool {
+        let effective = self.effective_server_url();
+        url::Url::parse(&effective)
+            .ok()
+            .and_then(|u| {
+                u.host_str()
+                    .map(|h| h.eq_ignore_ascii_case("config-server.easytier.cn"))
+            })
+            .unwrap_or(false)
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -406,6 +580,7 @@ pub(crate) fn valid_listener_url(raw: &str) -> crate::Result<(url::Url, bool)> {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EasyTierOptions {
+    pub config_server: EasyTierConfigServer,
     pub p2p: P2pPolicy,
     pub p2p_only: bool,
     pub request_p2p: bool,
@@ -433,6 +608,7 @@ pub struct EasyTierOptions {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EasyTierOptionsView {
+    pub config_server: EasyTierConfigServerView,
     pub p2p: P2pPolicy,
     pub p2p_only: bool,
     pub request_p2p: bool,
@@ -518,6 +694,7 @@ impl EasyTierOptions {
             None
         };
         EasyTierOptionsView {
+            config_server: self.config_server.summary(),
             p2p: self.p2p,
             p2p_only: self.p2p_only,
             request_p2p: self.request_p2p,
@@ -547,6 +724,15 @@ impl EasyTierOptions {
     }
 
     pub(super) fn validate(&self) -> crate::Result<()> {
+        self.config_server.validate()?;
+        if self.config_server.enabled {
+            if self.vpn_portal.enabled {
+                return Err(crate::Error::config(
+                    "配置服务器模式下请在 Web 控制台管理 VPN 门户",
+                ));
+            }
+            return Ok(());
+        }
         if self.mtu.is_some_and(|mtu| !(400..=1380).contains(&mtu)) {
             return Err(crate::Error::config(
                 "EasyTier MTU 必须为 400–1380，或留空使用默认值",
@@ -636,5 +822,113 @@ impl EasyTierOptions {
         }
         self.acl.validate()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_server_defaults_to_official_prefix_and_encodes_username() {
+        let cs = EasyTierConfigServer {
+            enabled: true,
+            server_url: String::new(),
+            username: super::super::MeshSecret("alice@example".into()),
+            machine_id: String::new(),
+            clear_username: false,
+        };
+        assert!(cs.is_official_server());
+        assert_eq!(cs.effective_server_url(), DEFAULT_CONFIG_SERVER_URL);
+        let endpoint = cs.resolve_endpoint().unwrap();
+        assert_eq!(
+            endpoint,
+            "udp://config-server.easytier.cn:22020/alice%40example"
+        );
+        let summary = cs.summary();
+        assert!(summary.enabled);
+        assert!(summary.has_username);
+        assert!(summary.is_official_server());
+    }
+
+    #[test]
+    fn config_server_supports_self_hosted_schemes_and_rejects_invalid_inputs() {
+        for (prefix, user, expected) in [
+            (
+                "udp://198.51.100.10:22020",
+                "team-user",
+                "udp://198.51.100.10:22020/team-user",
+            ),
+            (
+                "tcp://et.example.test:22020/",
+                "admin",
+                "tcp://et.example.test:22020/admin",
+            ),
+            (
+                "ws://et.example.test:22020/ws/",
+                "ops",
+                "ws://et.example.test:22020/ws/ops",
+            ),
+            (
+                "wss://et.example.test/config",
+                "ops",
+                "wss://et.example.test/config/ops",
+            ),
+        ] {
+            let cs = EasyTierConfigServer {
+                enabled: true,
+                server_url: prefix.into(),
+                username: super::super::MeshSecret(user.into()),
+                machine_id: "node-01".into(),
+                clear_username: false,
+            };
+            assert!(!cs.is_official_server());
+            assert_eq!(cs.resolve_endpoint().unwrap(), expected);
+        }
+
+        // UDP/TCP with path must instruct user to move username into the username input.
+        let with_path = EasyTierConfigServer {
+            enabled: true,
+            server_url: "udp://198.51.100.10:22020/admin".into(),
+            username: super::super::MeshSecret("admin".into()),
+            ..Default::default()
+        };
+        assert!(
+            with_path
+                .resolve_endpoint()
+                .unwrap_err()
+                .to_string()
+                .contains("用户名")
+        );
+
+        // Missing port on UDP/TCP, unsupported scheme, empty username, or embedded credentials.
+        for bad in [
+            EasyTierConfigServer {
+                enabled: true,
+                server_url: "udp://198.51.100.10".into(),
+                username: super::super::MeshSecret("admin".into()),
+                ..Default::default()
+            },
+            EasyTierConfigServer {
+                enabled: true,
+                server_url: "https://et.example.test".into(),
+                username: super::super::MeshSecret("admin".into()),
+                ..Default::default()
+            },
+            EasyTierConfigServer {
+                enabled: true,
+                server_url: "udp://198.51.100.10:22020".into(),
+                username: super::super::MeshSecret::default(),
+                ..Default::default()
+            },
+            EasyTierConfigServer {
+                enabled: true,
+                server_url: "udp://user:pass@198.51.100.10:22020".into(),
+                username: super::super::MeshSecret("admin".into()),
+                ..Default::default()
+            },
+        ] {
+            assert!(bad.validate().is_err());
+        }
     }
 }

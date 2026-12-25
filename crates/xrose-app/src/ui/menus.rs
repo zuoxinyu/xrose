@@ -514,7 +514,10 @@ impl AppView {
                         !active && available,
                         Command::EditMesh(id.clone()),
                     ));
-                if p.provider == MeshProvider::EasyTier && p.easytier.vpn_portal.enabled {
+                if p.provider == MeshProvider::EasyTier
+                    && !p.easytier.config_server.enabled
+                    && p.easytier.vpn_portal.enabled
+                {
                     menu = menu.item(item(
                         &view,
                         tr(lang, "WireGuard 门户配置…", "WireGuard portal config…"),

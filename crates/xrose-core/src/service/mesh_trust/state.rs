@@ -29,6 +29,22 @@ fn profile_stamp(profile: &MeshProfile) -> Result<[u8; 32]> {
             &profile.network_name,
             &profile.network_secret.0,
             &profile.easytier.secure_mode.private_key.0,
+            profile.easytier.config_server.enabled,
+            profile
+                .easytier
+                .config_server
+                .enabled
+                .then(|| profile.easytier.config_server.effective_server_url()),
+            profile
+                .easytier
+                .config_server
+                .enabled
+                .then_some(&profile.easytier.config_server.username.0),
+            profile
+                .easytier
+                .config_server
+                .enabled
+                .then_some(&profile.easytier.config_server.machine_id),
         )),
         MeshProvider::Tailscale => fingerprint(&(
             profile.provider,

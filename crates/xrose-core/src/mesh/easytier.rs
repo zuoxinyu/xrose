@@ -2,12 +2,21 @@
 use super::{MeshPeer, MeshPhase, MeshProfile, MeshProvider, MeshRuntimeView};
 use crate::{Error, Result};
 use easytier::{
-    common::config::{ConfigLoader, NetworkIdentity, PeerConfig, TomlConfigLoader},
-    common::global_ctx::GlobalCtxEvent,
+    common::{
+        MachineIdOptions,
+        config::{ConfigLoader, NetworkIdentity, PeerConfig, TomlConfigLoader},
+        global_ctx::GlobalCtxEvent,
+    },
     instance::factory::{
-        NativeCoreInstance, create_native_instance, subscribe_native_instance_event,
+        NativeCoreInstance, NativeInstanceManager, create_native_instance,
+        native_instance_manager_with_runtime, subscribe_native_instance_event,
     },
     proto::acl::{Acl, AclV1, Action, Chain, ChainType, GroupIdentity, GroupInfo, Protocol, Rule},
+    web_client::{WebClient, WebClientHooks, run_web_client},
+};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
 };
 
 pub(crate) const VPN_PORTAL_CLIENT_NAME: &str = "default";
@@ -494,6 +503,37 @@ impl StartupObservation {
             _ => {}
         }
     }
+    fn observe_journal_json(&mut self, raw: &str) {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
+            return;
+        };
+        let Some(event) = value.get("event").and_then(serde_json::Value::as_object) else {
+            return;
+        };
+        if let Some(name) = event
+            .get("TunDeviceReady")
+            .and_then(serde_json::Value::as_str)
+        {
+            self.interface = name.to_owned();
+            self.tun_failed = false;
+        } else if event.contains_key("TunDeviceError") {
+            self.tun_failed = true;
+        } else if let Some(relay) = event
+            .get("UdpBroadcastRelayStartResult")
+            .and_then(serde_json::Value::as_object)
+        {
+            self.broadcast_relay_failed = relay.get("error").is_some_and(|v| !v.is_null());
+        } else if event.contains_key("PeerConnAdded") {
+            self.peer_connected = true;
+            self.connection_failure = None;
+        } else if let Some(arr) = event
+            .get("ConnectError")
+            .and_then(serde_json::Value::as_array)
+            && let Some(err) = arr.get(2).and_then(serde_json::Value::as_str)
+        {
+            self.connection_failure = Some(ConnectionFailure::classify(err));
+        }
+    }
     fn pending_message(&self, has_address: bool) -> &'static str {
         if self.tun_failed {
             "EasyTier 虚拟网卡初始化失败，请检查提权助手与系统网卡权限"
@@ -511,9 +551,235 @@ impl StartupObservation {
     }
 }
 
-pub struct Backend {
-    instance: std::sync::Arc<NativeCoreInstance>,
+fn ensure_exit_group_in_acl(config: &TomlConfigLoader, advertise_exit: bool) {
+    let secret = config
+        .get_network_identity()
+        .network_secret
+        .unwrap_or_default();
+    let exit_declare = GroupIdentity {
+        group_name: EXIT_GROUP.into(),
+        group_secret: crate::util::sha256_bytes(format!("{EXIT_GROUP}:{secret}").as_bytes()),
+    };
+    let mut acl = config.get_acl().unwrap_or_default();
+    let v1 = acl.acl_v1.get_or_insert_with(AclV1::default);
+    let group = v1.group.get_or_insert_with(GroupInfo::default);
+    group.declares.retain(|g| g.group_name != EXIT_GROUP);
+    group.declares.push(exit_declare);
+    if advertise_exit {
+        if !group.members.iter().any(|m| m == EXIT_GROUP) {
+            group.members.push(EXIT_GROUP.into());
+        }
+    } else {
+        group.members.retain(|m| m != EXIT_GROUP);
+    }
+    config.set_acl(Some(acl));
+}
+
+/// Applies Xrose host-safety invariants to a remote config pushed by EasyTier Web.
+/// Returns `Ok(Some(zone))` when remote MagicDNS should be served by Xrose's scoped responder.
+pub(crate) fn sanitize_remote_config(
+    config: &TomlConfigLoader,
+    profile: &MeshProfile,
+    protected: &[String],
+) -> std::result::Result<Option<String>, String> {
+    let mut static_cidrs = Vec::new();
+    if let Some(ipv4) = config.get_ipv4()
+        && let Some(net) = to_v4_net(ipv4)
+    {
+        static_cidrs.push(net.trunc().to_string());
+    }
+    if let Some(ipv6) = config.get_ipv6()
+        && let Some(net) = to_v6_net(ipv6)
+    {
+        static_cidrs.push(net.trunc().to_string());
+    }
+    if !static_cidrs.is_empty() {
+        super::coexist::check_networks(&static_cidrs, protected).map_err(|err| err.to_string())?;
+    }
+
+    let mut flags = config.get_flags();
+    let requested_magic_dns = flags.accept_dns;
+    let magic_dns_zone = if requested_magic_dns {
+        #[allow(deprecated)]
+        let resolved = config
+            .get_dns()
+            .and_then(|dns| dns.domain)
+            .map(|d| d.trim().trim_end_matches('.').to_ascii_lowercase())
+            .filter(|z| !z.is_empty())
+            .or_else(|| {
+                let legacy = flags
+                    .tld_dns_zone
+                    .trim()
+                    .trim_end_matches('.')
+                    .to_ascii_lowercase();
+                (!legacy.is_empty()).then_some(legacy)
+            })
+            .unwrap_or_else(|| "et.net".to_string());
+        if super::coexist::valid_suffix(&resolved) {
+            Some(resolved)
+        } else {
+            return Err("配置服务器下发的 MagicDNS 域名后缀无效".into());
+        }
+    } else {
+        None
+    };
+
+    flags.no_tun = false;
+    flags.dev_name = profile.interface_name();
+    flags.accept_dns = false;
+    let advertise_exit = flags.enable_exit_node;
+    config.set_flags(flags);
+
+    // Keep route installation strictly aligned with the local allowlist, matching Tailscale.
+    config.set_routes(Some(
+        profile
+            .remote_subnets
+            .iter()
+            .filter(|n| n.parse::<ipnet::Ipv4Net>().is_ok())
+            .filter_map(|n| n.parse().ok())
+            .collect(),
+    ));
+    config.set_exit_nodes(if profile.exit_node.is_empty() {
+        Vec::new()
+    } else {
+        vec![
+            profile
+                .exit_node
+                .parse()
+                .map_err(|_| "出口节点地址无效".to_string())?,
+        ]
+    });
+    config.set_socks5_portal(None);
+    config.set_port_forwards(Vec::new());
+    ensure_exit_group_in_acl(config, advertise_exit);
+    Ok(magic_dns_zone)
+}
+
+struct ManagedHookState {
     profile: MeshProfile,
+    protected: Vec<String>,
+    notify: Arc<tokio::sync::Notify>,
+    generation: AtomicU64,
+    pending_magic_dns_zone: parking_lot::Mutex<Option<String>>,
+    active_magic_dns_zone: parking_lot::Mutex<Option<String>>,
+    last_rejection: parking_lot::Mutex<Option<String>>,
+}
+
+impl ManagedHookState {
+    fn new(profile: MeshProfile, protected: Vec<String>, notify: Arc<tokio::sync::Notify>) -> Self {
+        Self {
+            profile,
+            protected,
+            notify,
+            generation: AtomicU64::new(0),
+            pending_magic_dns_zone: parking_lot::Mutex::new(None),
+            active_magic_dns_zone: parking_lot::Mutex::new(None),
+            last_rejection: parking_lot::Mutex::new(None),
+        }
+    }
+
+    fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    fn magic_dns_zone(&self) -> Option<String> {
+        self.active_magic_dns_zone.lock().clone()
+    }
+
+    fn last_rejection(&self) -> Option<String> {
+        self.last_rejection.lock().clone()
+    }
+}
+
+struct ManagedHooks {
+    manager: Arc<NativeInstanceManager>,
+    state: Arc<ManagedHookState>,
+}
+
+fn check_single_managed_instance(
+    existing_ids: &[uuid::Uuid],
+    target_id: uuid::Uuid,
+) -> std::result::Result<(), String> {
+    if existing_ids.iter().any(|&id| id != target_id) {
+        return Err("Xrose 单个 EasyTier 配置仅支持托管一个远端网络实例".to_string());
+    }
+    Ok(())
+}
+
+#[async_trait::async_trait]
+impl WebClientHooks for ManagedHooks {
+    async fn pre_run_network_instance(
+        &self,
+        config: &TomlConfigLoader,
+    ) -> std::result::Result<(), String> {
+        let target_id = config.get_id();
+        let existing = self.manager.instance_ids();
+        if let Err(msg) = check_single_managed_instance(&existing, target_id) {
+            *self.state.last_rejection.lock() = Some(msg.clone());
+            self.state.notify.notify_one();
+            return Err(msg);
+        }
+        match sanitize_remote_config(config, &self.state.profile, &self.state.protected) {
+            Ok(zone) => {
+                *self.state.pending_magic_dns_zone.lock() = zone;
+                *self.state.last_rejection.lock() = None;
+                Ok(())
+            }
+            Err(err) => {
+                *self.state.last_rejection.lock() = Some(err.clone());
+                self.state.notify.notify_one();
+                Err(err)
+            }
+        }
+    }
+
+    async fn post_run_network_instance(
+        &self,
+        _instance_id: &uuid::Uuid,
+    ) -> std::result::Result<(), String> {
+        let zone = self.state.pending_magic_dns_zone.lock().take();
+        *self.state.active_magic_dns_zone.lock() = zone;
+        *self.state.last_rejection.lock() = None;
+        self.state.generation.fetch_add(1, Ordering::AcqRel);
+        self.state.notify.notify_one();
+        Ok(())
+    }
+
+    async fn post_remove_network_instances(
+        &self,
+        _instance_ids: &[uuid::Uuid],
+    ) -> std::result::Result<(), String> {
+        if self.manager.instance_ids().is_empty() {
+            *self.state.active_magic_dns_zone.lock() = None;
+        }
+        self.state.generation.fetch_add(1, Ordering::AcqRel);
+        self.state.notify.notify_one();
+        Ok(())
+    }
+}
+
+enum BackendRuntime {
+    Local {
+        instance: Arc<NativeCoreInstance>,
+    },
+    ConfigServer {
+        web_client: Option<WebClient>,
+        manager: Arc<NativeInstanceManager>,
+        hook_state: Arc<ManagedHookState>,
+        ever_connected: bool,
+        active_id: Option<uuid::Uuid>,
+        active_generation: u64,
+        active_instance: Option<Arc<NativeCoreInstance>>,
+        active_network_name: Option<String>,
+        active_magic_dns_zone: Option<String>,
+        services_addresses: Vec<std::net::IpAddr>,
+    },
+}
+
+pub struct Backend {
+    runtime: BackendRuntime,
+    profile: MeshProfile,
+    notify: Arc<tokio::sync::Notify>,
     gateway: Option<super::easytier_gateway::Gateway>,
     forward_gateway: Option<(super::easytier_gateway::Gateway, super::forwards::Forwards)>,
     services: super::forwards::Forwards,
@@ -522,7 +788,7 @@ pub struct Backend {
     magic_dns_failed: bool,
     ipv6_routes_installed: parking_lot::Mutex<bool>,
     started: std::time::Instant,
-    observation: std::sync::Arc<parking_lot::Mutex<StartupObservation>>,
+    observation: Arc<parking_lot::Mutex<StartupObservation>>,
     _events: Option<tokio_util::task::AbortOnDropHandle<()>>,
 }
 fn to_v4_net(ip: impl std::fmt::Display) -> Option<ipnet::Ipv4Net> {
@@ -548,14 +814,63 @@ fn route_v6(route: &easytier::proto::api::instance::Route) -> Option<std::net::I
         .filter(|addr| !addr.is_unspecified())
 }
 
+fn spawn_instance_observer(
+    instance: &NativeCoreInstance,
+    observation: Arc<parking_lot::Mutex<StartupObservation>>,
+    notify: Arc<tokio::sync::Notify>,
+    replay_journal: bool,
+) -> Option<tokio_util::task::AbortOnDropHandle<()>> {
+    let receiver = subscribe_native_instance_event(instance);
+    if replay_journal {
+        let history = instance.management_events();
+        let mut obs = observation.lock();
+        for entry in history.iter().rev() {
+            obs.observe_journal_json(entry);
+        }
+    }
+    receiver.map(|mut receiver| {
+        tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+            loop {
+                match receiver.recv().await {
+                    Ok(event) => {
+                        let wake = matches!(
+                            event,
+                            GlobalCtxEvent::TunDeviceReady(_)
+                                | GlobalCtxEvent::TunDeviceError(_)
+                                | GlobalCtxEvent::PeerConnAdded(_)
+                                | GlobalCtxEvent::ConnectError(_, _, _)
+                        );
+                        observation.lock().observe(event);
+                        if wake {
+                            notify.notify_one();
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    _ => {}
+                }
+            }
+        }))
+    })
+}
+
 impl Backend {
     pub async fn start(profile: MeshProfile) -> Result<Self> {
-        Self::start_with_exit(profile, None).await
+        Self::start_with_runtime(profile, None, Vec::new()).await
     }
     pub async fn start_with_exit(
         profile: MeshProfile,
         bridge: Option<super::ExitBridge>,
     ) -> Result<Self> {
+        Self::start_with_runtime(profile, bridge, Vec::new()).await
+    }
+    pub async fn start_with_runtime(
+        profile: MeshProfile,
+        bridge: Option<super::ExitBridge>,
+        protected: Vec<String>,
+    ) -> Result<Self> {
+        if profile.easytier.config_server.enabled {
+            return Self::start_config_server(profile, protected).await;
+        }
         let policy_exit =
             profile.advertise_exit_node && profile.exit_routing == super::ExitRoutingMode::Rules;
         if policy_exit {
@@ -573,27 +888,19 @@ impl Backend {
         }
         let instance = create_native_instance(config)
             .map_err(|_| Error::other("EasyTier 初始化失败，请检查网络配置"))?;
-        let observation =
-            std::sync::Arc::new(parking_lot::Mutex::new(StartupObservation::default()));
-        let events = subscribe_native_instance_event(&instance).map(|mut receiver| {
-            let observed = observation.clone();
-            tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
-                loop {
-                    match receiver.recv().await {
-                        Ok(event) => observed.lock().observe(event),
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                        _ => {}
-                    }
-                }
-            }))
-        });
+        let observation = Arc::new(parking_lot::Mutex::new(StartupObservation::default()));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let events = spawn_instance_observer(&instance, observation.clone(), notify.clone(), false);
         instance
             .start()
             .await
             .map_err(|_| Error::other("EasyTier 启动失败，请检查虚拟网卡权限和网络配置"))?;
         let mut result = Self {
-            instance,
+            runtime: BackendRuntime::Local {
+                instance: instance.clone(),
+            },
             profile,
+            notify,
             gateway: None,
             forward_gateway: None,
             services: super::forwards::Forwards::direct(),
@@ -612,7 +919,7 @@ impl Backend {
         {
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(40);
             let (v4_inet, v6_inet) = loop {
-                let node = result.instance.node_snapshot().await;
+                let node = instance.node_snapshot().await;
                 let v4 = node.ipv4_addr;
                 let v6 = node.ipv6_addr;
                 if v4.is_some() {
@@ -631,7 +938,7 @@ impl Backend {
             if policy_exit {
                 result.exit_gateway = Some(
                     super::easytier_exit::Gateway::start(
-                        result.instance.peer_manager().clone(),
+                        instance.peer_manager().clone(),
                         v4_inet.map(|ip| ip.address()),
                         v6_inet.map(|ip| ip.address()),
                         bridge.unwrap(),
@@ -642,7 +949,7 @@ impl Backend {
             if result.profile.outbound_port != 0 {
                 result.gateway = Some(
                     super::easytier_gateway::Gateway::start(
-                        result.instance.peer_manager().clone(),
+                        instance.peer_manager().clone(),
                         v4_inet.and_then(to_v4_net),
                         v6_inet.and_then(to_v6_net),
                         result.profile.outbound_port,
@@ -666,8 +973,7 @@ impl Backend {
             }
         }
         if policy_exit {
-            result
-                .instance
+            instance
                 .peer_manager()
                 .acl_filter()
                 .reload_rules(original_acl.as_ref());
@@ -683,7 +989,7 @@ impl Backend {
             match super::easytier_dns::MagicDnsServer::start(
                 listen,
                 result.profile.easytier.effective_magic_dns_zone(),
-                result.instance.clone(),
+                instance.clone(),
             )
             .await
             {
@@ -693,6 +999,174 @@ impl Backend {
         }
         Ok(result)
     }
+
+    async fn start_config_server(profile: MeshProfile, protected: Vec<String>) -> Result<Self> {
+        profile.validate()?;
+        let endpoint = profile.easytier.config_server.resolve_endpoint()?;
+        let machine_id = {
+            let trimmed = profile.easytier.config_server.machine_id.trim();
+            if trimmed.is_empty() {
+                profile.id.clone()
+            } else {
+                trimmed.to_owned()
+            }
+        };
+        let manager = Arc::new(native_instance_manager_with_runtime(
+            tokio::runtime::Handle::current(),
+        ));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let hook_state = Arc::new(ManagedHookState::new(
+            profile.clone(),
+            protected,
+            notify.clone(),
+        ));
+        let hooks: Arc<dyn WebClientHooks> = Arc::new(ManagedHooks {
+            manager: manager.clone(),
+            state: hook_state.clone(),
+        });
+        let web_client = run_web_client(
+            &endpoint,
+            MachineIdOptions {
+                explicit_machine_id: Some(machine_id),
+                state_dir: None,
+            },
+            Some(profile.hostname.clone()),
+            false,
+            manager.clone(),
+            Some(hooks),
+        )
+        .await
+        .map_err(|_| Error::other("EasyTier 配置服务器初始化失败，请检查地址与用户名"))?;
+
+        Ok(Self {
+            runtime: BackendRuntime::ConfigServer {
+                web_client: Some(web_client),
+                manager,
+                hook_state,
+                ever_connected: false,
+                active_id: None,
+                active_generation: 0,
+                active_instance: None,
+                active_network_name: None,
+                active_magic_dns_zone: None,
+                services_addresses: Vec::new(),
+            },
+            profile,
+            notify,
+            gateway: None,
+            forward_gateway: None,
+            services: super::forwards::Forwards::direct(),
+            exit_gateway: None,
+            magic_dns: None,
+            magic_dns_failed: false,
+            ipv6_routes_installed: parking_lot::Mutex::new(false),
+            started: std::time::Instant::now(),
+            observation: Arc::new(parking_lot::Mutex::new(StartupObservation::default())),
+            _events: None,
+        })
+    }
+
+    pub(super) fn notify_handle(&self) -> Arc<tokio::sync::Notify> {
+        self.notify.clone()
+    }
+
+    fn active_instance(&self) -> Option<Arc<NativeCoreInstance>> {
+        match &self.runtime {
+            BackendRuntime::Local { instance } => Some(instance.clone()),
+            BackendRuntime::ConfigServer {
+                active_instance, ..
+            } => active_instance.clone(),
+        }
+    }
+
+    async fn clear_instance_sidecars(&mut self) {
+        self.magic_dns.take();
+        self.magic_dns_failed = false;
+        self.exit_gateway.take();
+        self.gateway.take();
+        self.forward_gateway.take();
+        let _ = self.services.apply(&[]).await;
+        self._events.take();
+        *self.observation.lock() = StartupObservation::default();
+        *self.ipv6_routes_installed.lock() = false;
+        if let BackendRuntime::ConfigServer {
+            services_addresses, ..
+        } = &mut self.runtime
+        {
+            services_addresses.clear();
+        }
+    }
+
+    async fn reconcile_managed_instance(&mut self) {
+        let (next_instance, next_id, next_gen, next_network_name, next_magic_zone, changed) =
+            match &self.runtime {
+                BackendRuntime::Local { .. } => return,
+                BackendRuntime::ConfigServer {
+                    manager,
+                    hook_state,
+                    active_id,
+                    active_generation,
+                    ..
+                } => {
+                    let current = manager.instances().into_iter().next();
+                    let next_id = current.as_ref().map(|inst| inst.instance_id());
+                    let next_gen = hook_state.generation();
+                    let changed = next_id != *active_id || next_gen != *active_generation;
+                    let next_network_name = next_id
+                        .and_then(|id| manager.config(id))
+                        .map(|cfg| cfg.get_network_identity().network_name)
+                        .filter(|name| !name.trim().is_empty());
+                    let next_magic_zone = hook_state.magic_dns_zone();
+                    (
+                        current,
+                        next_id,
+                        next_gen,
+                        next_network_name,
+                        next_magic_zone,
+                        changed,
+                    )
+                }
+            };
+        if !changed {
+            return;
+        }
+        self.clear_instance_sidecars().await;
+        if let Some(inst) = &next_instance {
+            self._events =
+                spawn_instance_observer(inst, self.observation.clone(), self.notify.clone(), true);
+            if let Some(zone) = &next_magic_zone {
+                let listen: std::net::SocketAddr = (
+                    super::EASYTIER_DNS_ADDRESS
+                        .parse::<std::net::IpAddr>()
+                        .expect("valid loopback DNS address"),
+                    53,
+                )
+                    .into();
+                match super::easytier_dns::MagicDnsServer::start(listen, zone.clone(), inst.clone())
+                    .await
+                {
+                    Ok(server) => self.magic_dns = Some(server),
+                    Err(_) => self.magic_dns_failed = true,
+                }
+            }
+        }
+        if let BackendRuntime::ConfigServer {
+            active_id,
+            active_generation,
+            active_instance,
+            active_network_name,
+            active_magic_dns_zone,
+            ..
+        } = &mut self.runtime
+        {
+            *active_id = next_id;
+            *active_generation = next_gen;
+            *active_instance = next_instance;
+            *active_network_name = next_network_name;
+            *active_magic_dns_zone = next_magic_zone;
+        }
+    }
+
     pub(super) async fn set_forward_rules(&mut self, rules: &super::ForwardRules) -> Result<()> {
         // A direction change can reuse a port formerly bound on a wildcard address.
         // Release only that rule, including when rolling back a failed update.
@@ -717,13 +1191,24 @@ impl Backend {
             )
             .await;
         self.set_forwards(&rules.local).await?;
-        self.set_services(&rules.services).await
+        self.set_services(&rules.services).await?;
+        rules.assign(&mut self.profile);
+        Ok(())
     }
     pub(super) async fn set_services(&mut self, services: &[super::ServiceForward]) -> Result<()> {
         if services.is_empty() {
+            if let BackendRuntime::ConfigServer {
+                services_addresses, ..
+            } = &mut self.runtime
+            {
+                services_addresses.clear();
+            }
             return self.services.apply(&[]).await;
         }
-        let node = self.instance.node_snapshot().await;
+        let instance = self
+            .active_instance()
+            .ok_or_else(|| Error::other("请等待配置服务器下发网络并获得虚拟地址后重试"))?;
+        let node = instance.node_snapshot().await;
         let addresses: Vec<std::net::IpAddr> = [
             node.ipv4_addr.map(|ip| std::net::IpAddr::V4(ip.address())),
             node.ipv6_addr.map(|ip| std::net::IpAddr::V6(ip.address())),
@@ -748,11 +1233,21 @@ impl Backend {
         if rules.iter().any(|r| r.listen == r.target) {
             return Err(Error::config("服务转发不能指向自身监听地址"));
         }
-        self.services.apply(&rules).await
+        self.services.apply(&rules).await?;
+        if let BackendRuntime::ConfigServer {
+            services_addresses, ..
+        } = &mut self.runtime
+        {
+            *services_addresses = addresses;
+        }
+        Ok(())
     }
     pub(super) async fn set_forwards(&mut self, rules: &[super::PortForward]) -> Result<()> {
         if self.forward_gateway.is_none() && !rules.is_empty() {
-            let node = self.instance.node_snapshot().await;
+            let instance = self
+                .active_instance()
+                .ok_or_else(|| Error::other("请等待配置服务器下发网络并获得虚拟地址后重试"))?;
+            let node = instance.node_snapshot().await;
             let v4_net = node.ipv4_addr.and_then(to_v4_net);
             let v6_net = node.ipv6_addr.and_then(to_v6_net);
             if v4_net.is_none() && v6_net.is_none() {
@@ -760,7 +1255,7 @@ impl Backend {
             }
             let password = super::MeshSecret(uuid::Uuid::new_v4().simple().to_string());
             let gateway = super::easytier_gateway::Gateway::start(
-                self.instance.peer_manager().clone(),
+                instance.peer_manager().clone(),
                 v4_net,
                 v6_net,
                 0,
@@ -777,31 +1272,140 @@ impl Backend {
         Ok(())
     }
     pub async fn shutdown(&mut self) {
-        self.magic_dns.take();
-        self.exit_gateway.take();
-        self.gateway.take();
-        self.forward_gateway.take();
-        let _ = self.services.apply(&[]).await;
-        // `NativeCoreInstance::stop` tears down components cleanly; bound it here
-        // so NIC/firewall teardown completes without stalling worker exit.
-        let _ =
-            tokio::time::timeout(std::time::Duration::from_millis(250), self.instance.stop()).await;
+        if let BackendRuntime::ConfigServer { web_client, .. } = &mut self.runtime {
+            web_client.take();
+        }
+        self.clear_instance_sidecars().await;
+        match &mut self.runtime {
+            BackendRuntime::Local { instance } => {
+                // `NativeCoreInstance::stop` tears down components cleanly; bound it here
+                // so NIC/firewall teardown completes without stalling worker exit.
+                let _ =
+                    tokio::time::timeout(std::time::Duration::from_millis(250), instance.stop())
+                        .await;
+            }
+            BackendRuntime::ConfigServer {
+                manager,
+                active_instance,
+                active_id,
+                ..
+            } => {
+                active_instance.take();
+                *active_id = None;
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_millis(500),
+                    manager.retain_network_instances(&[]),
+                )
+                .await;
+            }
+        }
     }
-    pub async fn snapshot(&self) -> Result<MeshRuntimeView> {
-        let node = self.instance.node_snapshot().await;
+    pub async fn snapshot(&mut self) -> Result<MeshRuntimeView> {
+        self.reconcile_managed_instance().await;
+        let is_config_server = matches!(self.runtime, BackendRuntime::ConfigServer { .. });
+        let instance = match &mut self.runtime {
+            BackendRuntime::Local { instance } => instance.clone(),
+            BackendRuntime::ConfigServer {
+                web_client,
+                hook_state,
+                ever_connected,
+                active_instance,
+                ..
+            } => {
+                let connected_server = web_client.as_ref().is_some_and(WebClient::is_connected);
+                if connected_server {
+                    *ever_connected = true;
+                }
+                match active_instance.clone() {
+                    Some(inst) => {
+                        *ever_connected = true;
+                        inst
+                    }
+                    None => {
+                        if connected_server {
+                            return Ok(MeshRuntimeView {
+                                profile_id: self.profile.id.clone(),
+                                provider: MeshProvider::EasyTier,
+                                phase: MeshPhase::AwaitingConfig,
+                                local_hostname: self.profile.hostname.clone(),
+                                warning: hook_state.last_rejection(),
+                                updated_at: crate::util::now_unix(),
+                                ..Default::default()
+                            });
+                        }
+                        if !*ever_connected && self.started.elapsed().as_secs() > 45 {
+                            return Err(Error::other(
+                                "无法连接 EasyTier 配置服务器，请检查服务器地址、用户名与网络可达性",
+                            ));
+                        }
+                        let msg = if *ever_connected {
+                            "与 EasyTier 配置服务器断开，正在重连…"
+                        } else {
+                            "正在连接 EasyTier 配置服务器…"
+                        };
+                        return Ok(MeshRuntimeView {
+                            profile_id: self.profile.id.clone(),
+                            provider: MeshProvider::EasyTier,
+                            phase: MeshPhase::Starting,
+                            local_hostname: self.profile.hostname.clone(),
+                            warning: Some(msg.into()),
+                            updated_at: crate::util::now_unix(),
+                            ..Default::default()
+                        });
+                    }
+                }
+            }
+        };
+
+        let node = instance.node_snapshot().await;
         let v4 = node.ipv4_addr;
         let v6 = node.ipv6_addr;
-        let observation = self.observation.lock().clone();
+        let mut observation = self.observation.lock().clone();
+        if is_config_server && !observation.tun_failed {
+            if observation.interface.is_empty() && instance.is_ready() {
+                for entry in instance.management_events().iter().rev() {
+                    observation.observe_journal_json(entry);
+                }
+            }
+            if let Some(err) = instance.latest_error() {
+                let lower = err.to_ascii_lowercase();
+                if lower.contains("tun") || lower.contains("wintun") || lower.contains("utun") {
+                    observation.tun_failed = true;
+                } else if observation.connection_failure.is_none() {
+                    observation.connection_failure = Some(ConnectionFailure::classify(&err));
+                }
+            }
+            if !observation.interface.is_empty()
+                || observation.tun_failed
+                || observation.connection_failure.is_some()
+            {
+                *self.observation.lock() = observation.clone();
+            }
+        }
         if observation.tun_failed {
             return Err(Error::other(
                 observation.pending_message(v4.is_some() || v6.is_some()),
             ));
         }
+        let remote_network_name = match &self.runtime {
+            BackendRuntime::Local { .. } => None,
+            BackendRuntime::ConfigServer {
+                active_network_name,
+                ..
+            } => active_network_name.clone(),
+        };
+        let local_hostname = if node.hostname.trim().is_empty() {
+            self.profile.hostname.clone()
+        } else {
+            node.hostname.clone()
+        };
         let mut state = MeshRuntimeView {
             profile_id: self.profile.id.clone(),
             provider: MeshProvider::EasyTier,
             phase: MeshPhase::Starting,
             interface: observation.interface.clone(),
+            local_hostname,
+            network_name: remote_network_name,
             routes: self.profile.remote_subnets.clone(),
             updated_at: crate::util::now_unix(),
             ..Default::default()
@@ -821,23 +1425,83 @@ impl Backend {
                 state.routes.push(net.trunc().to_string());
             }
         }
+        let mut managed_sidecar_warning: Option<String> = None;
         if !active_ips.is_empty() {
-            self.services.check_addresses(&active_ips)?;
             let v4_addr = v4.map(|ip| ip.address());
             let v6_addr = v6.map(|ip| ip.address());
-            if let Some(gateway) = &self.exit_gateway {
-                gateway.check_addresses(v4_addr, v6_addr)?;
-            }
-            if let Some(gateway) = &self.gateway {
-                gateway.check_addresses(v4_addr, v6_addr)?;
-            }
-            if let Some((gateway, _)) = &self.forward_gateway {
-                gateway.check_addresses(v4_addr, v6_addr)?;
+            if is_config_server {
+                if let Some(gateway) = &self.gateway
+                    && gateway.check_addresses(v4_addr, v6_addr).is_err()
+                {
+                    self.gateway.take();
+                }
+                if let Some((gateway, _)) = &self.forward_gateway
+                    && gateway.check_addresses(v4_addr, v6_addr).is_err()
+                {
+                    self.forward_gateway.take();
+                }
+                if self.profile.outbound_port != 0 && self.gateway.is_none() {
+                    match super::easytier_gateway::Gateway::start(
+                        instance.peer_manager().clone(),
+                        v4.and_then(to_v4_net),
+                        v6.and_then(to_v6_net),
+                        self.profile.outbound_port,
+                        self.profile.outbound_secret.clone(),
+                        super::easytier_gateway::GatewayRoute::SelectedExit,
+                    )
+                    .await
+                    {
+                        Ok(gw) => self.gateway = Some(gw),
+                        Err(err) => managed_sidecar_warning = Some(err.to_string()),
+                    }
+                }
+                if !self.profile.port_forwards.is_empty() && self.forward_gateway.is_none() {
+                    let rules = self.profile.port_forwards.clone();
+                    if let Err(err) = self.set_forwards(&rules).await {
+                        managed_sidecar_warning.get_or_insert_with(|| err.to_string());
+                    }
+                }
+                if !self.profile.service_forwards.is_empty() {
+                    let needs_rebind = match &self.runtime {
+                        BackendRuntime::ConfigServer {
+                            services_addresses, ..
+                        } => *services_addresses != active_ips,
+                        BackendRuntime::Local { .. } => false,
+                    };
+                    if needs_rebind {
+                        let services = self.profile.service_forwards.clone();
+                        if let Err(err) = self.set_services(&services).await {
+                            managed_sidecar_warning.get_or_insert_with(|| err.to_string());
+                        }
+                    }
+                }
+            } else {
+                self.services.check_addresses(&active_ips)?;
+                if let Some(gateway) = &self.exit_gateway {
+                    gateway.check_addresses(v4_addr, v6_addr)?;
+                }
+                if let Some(gateway) = &self.gateway {
+                    gateway.check_addresses(v4_addr, v6_addr)?;
+                }
+                if let Some((gateway, _)) = &self.forward_gateway {
+                    gateway.check_addresses(v4_addr, v6_addr)?;
+                }
             }
             if !state.interface.is_empty() {
                 state.phase = MeshPhase::Connected;
             }
         }
+        let active_magic_zone = match &self.runtime {
+            BackendRuntime::Local { .. } => self
+                .profile
+                .easytier
+                .magic_dns
+                .then(|| self.profile.easytier.effective_magic_dns_zone()),
+            BackendRuntime::ConfigServer {
+                active_magic_dns_zone,
+                ..
+            } => active_magic_dns_zone.clone(),
+        };
         if state.phase == MeshPhase::Connected && !state.interface.is_empty() {
             let mut installed = self.ipv6_routes_installed.lock();
             if !*installed {
@@ -853,32 +1517,46 @@ impl Backend {
                 }
                 *installed = true;
             }
-            if self.magic_dns.is_some() {
-                state.dns_suffix = Some(self.profile.easytier.effective_magic_dns_zone());
+            if self.magic_dns.is_some()
+                && let Some(zone) = &active_magic_zone
+            {
+                state.dns_suffix = Some(zone.clone());
                 state.dns_address = Some(super::EASYTIER_DNS_ADDRESS.into());
             }
         }
+        let rejection_warning = match &self.runtime {
+            BackendRuntime::ConfigServer { hook_state, .. } => hook_state.last_rejection(),
+            BackendRuntime::Local { .. } => None,
+        };
         if state.phase != MeshPhase::Connected {
             let message = observation.pending_message(!state.addresses.is_empty());
-            if self.started.elapsed().as_secs() > 45 {
+            if !is_config_server && self.started.elapsed().as_secs() > 45 {
                 return Err(Error::other(message));
             }
-            state.warning = Some(message.into());
+            state.warning = rejection_warning.or_else(|| Some(message.into()));
+        } else if let Some(warning) = rejection_warning.or(managed_sidecar_warning) {
+            state.warning = Some(warning);
         } else if observation.broadcast_relay_failed {
             state.warning = Some("UDP 广播中继未启动，请检查物理网卡和提权助手权限".into());
-        } else if self.profile.easytier.magic_dns && self.magic_dns_failed {
+        } else if active_magic_zone.is_some() && self.magic_dns_failed {
             state.warning = Some("EasyTier MagicDNS 未能监听 53 端口，域名解析未启用".into());
         }
-        let manager = self.instance.peer_manager();
+        let latency_first = if is_config_server {
+            instance
+                .toml_config()
+                .is_some_and(|cfg| cfg.get_flags().latency_first)
+        } else {
+            self.profile.easytier.latency_first
+        };
+        let manager = instance.peer_manager();
         let route = manager.get_route();
-        let routes: Vec<easytier::proto::api::instance::Route> = self
-            .instance
+        let routes: Vec<easytier::proto::api::instance::Route> = instance
             .route_snapshots()
             .await
             .into_iter()
             .map(Into::into)
             .collect();
-        let peer_infos = self.instance.peer_snapshots().await;
+        let peer_infos = instance.peer_snapshots().await;
         let mut peer_info_map: std::collections::HashMap<
             u32,
             easytier::proto::api::instance::PeerInfo,
@@ -962,7 +1640,7 @@ impl Backend {
                     r,
                     peer_info_map.remove(&r.peer_id),
                     &hop_names,
-                    self.profile.easytier.latency_first,
+                    latency_first,
                 );
                 peer
             })
@@ -1658,5 +2336,124 @@ mod tests {
                 173, 29, 62, 138, 202, 41, 172, 230, 189, 237, 207, 100, 51, 236,
             ]
         );
+    }
+
+    #[test]
+    fn sanitize_remote_config_enforces_route_allowlist_nic_dns_and_strips_host_listeners() {
+        let profile = MeshProfile {
+            provider: MeshProvider::EasyTier,
+            remote_subnets: vec!["198.51.100.0/24".into()],
+            easytier: super::super::EasyTierOptions {
+                config_server: super::super::EasyTierConfigServer {
+                    enabled: true,
+                    server_url: String::new(),
+                    username: super::super::MeshSecret("fixture-user".into()),
+                    machine_id: "fixture-machine".into(),
+                    clear_username: false,
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(profile.validate().is_ok());
+
+        let config = TomlConfigLoader::default();
+        config.set_network_identity(NetworkIdentity::new(
+            "remote-corp".into(),
+            "remote-secret".into(),
+        ));
+        config.set_ipv4(Some("10.126.126.5/24".parse().unwrap()));
+        config.set_routes(None);
+        config.set_exit_nodes(vec!["10.126.126.1".parse().unwrap()]);
+        config.set_socks5_portal(Some(url::Url::parse("socks5://0.0.0.0:10800").unwrap()));
+        config.set_port_forwards(vec![easytier_core::config::toml::PortForwardConfig {
+            proto: "tcp".into(),
+            bind_addr: "0.0.0.0:9090".parse().unwrap(),
+            dst_addr: "10.126.126.9:80".parse().unwrap(),
+        }]);
+        config.set_acl(Some(Acl {
+            acl_v1: Some(AclV1 {
+                chains: vec![Chain {
+                    name: "web-inbound".into(),
+                    chain_type: ChainType::Inbound as i32,
+                    enabled: true,
+                    default_action: Action::Drop as i32,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        }));
+        let mut flags = config.get_flags();
+        flags.no_tun = true;
+        flags.dev_name = "evil-tun0".into();
+        flags.accept_dns = true;
+        flags.enable_exit_node = true;
+        #[allow(deprecated)]
+        {
+            flags.tld_dns_zone = "Corp.Mesh.".into();
+        }
+        config.set_flags(flags);
+
+        let protected = vec!["192.168.1.0/24".into()];
+        let dns_zone = sanitize_remote_config(&config, &profile, &protected).unwrap();
+        assert_eq!(dns_zone.as_deref(), Some("corp.mesh"));
+
+        let sanitized_flags = config.get_flags();
+        assert!(!sanitized_flags.no_tun);
+        assert_eq!(sanitized_flags.dev_name, profile.interface_name());
+        assert!(!sanitized_flags.accept_dns);
+        assert!(sanitized_flags.enable_exit_node);
+        assert_eq!(
+            config
+                .get_routes()
+                .unwrap()
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            vec!["198.51.100.0/24"]
+        );
+        assert!(config.get_exit_nodes().is_empty());
+        assert!(config.get_socks5_portal().is_none());
+        assert!(config.get_port_forwards().is_empty());
+
+        let acl = config.get_acl().unwrap().acl_v1.unwrap();
+        assert_eq!(acl.chains.len(), 1);
+        assert_eq!(acl.chains[0].name, "web-inbound");
+        let group = acl.group.unwrap();
+        assert!(group.declares.iter().any(|g| g.group_name == EXIT_GROUP));
+        assert!(group.members.iter().any(|m| m == EXIT_GROUP));
+
+        // Conflicting static IPv4 overlapping a protected LAN must be rejected.
+        let conflict = TomlConfigLoader::default();
+        conflict.set_ipv4(Some("192.168.1.50/24".parse().unwrap()));
+        assert!(sanitize_remote_config(&conflict, &profile, &protected).is_err());
+    }
+
+    #[test]
+    fn single_managed_instance_guard_allows_update_and_rejects_second_network() {
+        let first = uuid::Uuid::new_v4();
+        let second = uuid::Uuid::new_v4();
+        assert!(check_single_managed_instance(&[], first).is_ok());
+        assert!(check_single_managed_instance(&[first], first).is_ok());
+        let err = check_single_managed_instance(&[first], second).unwrap_err();
+        assert!(err.contains("一个远端网络实例"));
+    }
+
+    #[test]
+    fn startup_observation_replays_journal_json_events() {
+        let mut obs = StartupObservation::default();
+        obs.observe_journal_json(r#"{"time":"2026-01-01T00:00:00Z","event":{"ConnectError":["tcp://192.0.2.1:11010","V4","SecretKeyError"]}}"#);
+        assert_eq!(
+            obs.connection_failure,
+            Some(ConnectionFailure::Authentication)
+        );
+        obs.observe_journal_json(r#"{"time":"2026-01-01T00:00:01Z","event":{"PeerConnAdded":{}}}"#);
+        assert!(obs.peer_connected);
+        assert!(obs.connection_failure.is_none());
+        obs.observe_journal_json(
+            r#"{"time":"2026-01-01T00:00:02Z","event":{"TunDeviceReady":"utun142"}}"#,
+        );
+        assert_eq!(obs.interface, "utun142");
+        assert!(!obs.tun_failed);
     }
 }

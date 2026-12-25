@@ -352,7 +352,7 @@ fn mesh_phase_info(
     let color = match phase {
         Connected => p.success,
         Starting => p.info,
-        NeedsLogin | NeedsApproval | Stopping => p.warning,
+        NeedsLogin | NeedsApproval | AwaitingConfig | Stopping => p.warning,
         Failed => p.danger,
         Disconnected => p.muted_fg,
     };

@@ -47,9 +47,12 @@ powershell -NoProfile -File scripts/build-windows.ps1 -Action test
 
 ### EasyTier 连接与高级设置
 
-EasyTier 需配置网络名称、网络密钥及入口节点地址；虚拟 IPv4 留空时由入口连接与对端发现自动分配，并支持可选的静态虚拟 IPv6（与虚拟 IPv4 并存）。若入口连通但未取得地址，请检查同网络设备是否在线，或填写网络内未占用的静态 IPv4，并核对入口协议、端口及网络名称（TCP 连通不代表握手完成）。默认配置不主动使用/发布出口，也不发布本机网段；远端子网与双栈出口转发同时支持 IPv4 与 IPv6。
+EasyTier 支持**本地配置**与**配置服务器（Web 托管）**两种配置来源：
 
-在「组网 → 添加网络」或已断开网络的「⋯ → 编辑」中点击右上角「高级设置」，可调整按网络生效的高级参数（对照 [EasyTier 官方配置表单](https://github.com/EasyTier/EasyTier/blob/0d9c52b169dc2112687ddefcf571cd01d383193c/easytier-web/frontend-lib/src/components/Config.vue) 与[参数说明](https://easytier.cn/en/guide/network/configurations.html)）：
+- **本地配置**：填写网络名称、网络密钥及入口节点地址；虚拟 IPv4 留空时由入口连接与对端发现自动分配，并支持可选的静态虚拟 IPv6（与虚拟 IPv4 并存）。若入口连通但未取得地址，请检查同网络设备是否在线，或填写网络内未占用的静态 IPv4，并核对入口协议、端口及网络名称（TCP 连通不代表握手完成）。默认配置不主动使用/发布出口，也不发布本机网段；远端子网与双栈出口转发同时支持 IPv4 与 IPv6。
+- **配置服务器（Web 托管）**：在编辑弹窗的「配置来源」选择「配置服务器」，分别填写「配置服务器前缀」（默认填入官方前缀 `udp://config-server.easytier.cn:22020`，支持自建 `udp://`、`tcp://`、`ws://`、`wss://` 前缀；留空使用官方默认前缀）、「用户名」（凭据加密保存，不写入明文日志或磁盘 `.toml`）及可选的固定「设备标识（Machine ID，留空自动生成独立 UUID）」。单个配置档仅托管一个远端网络实例；设备上线尚未分配网络时处于「等待下发配置」状态（官方服务器提供直达 Web 控制台的快捷入口）。为保持与 Tailscale 一致的宿主安全边界，远端下发配置始终使用受管虚拟网卡名、禁用无 TUN 与直接修改系统全局 DNS（下发 MagicDNS 时仍由 Xrose 限定后缀解析器接管），并仅允许本机「远端网段」白名单内的 CIDR 写入系统路由表（拦截未批准网段与默认路由接管）；配置服务器模式下可继续使用本机「远端网段」白名单、远端出口与双向端口转发。
+
+在本地配置模式的「组网 → 添加网络」或已断开网络的「⋯ → 编辑」中点击右上角「高级设置」，可调整按网络生效的高级参数（对照 [EasyTier 官方配置表单](https://github.com/EasyTier/EasyTier/blob/0d9c52b169dc2112687ddefcf571cd01d383193c/easytier-web/frontend-lib/src/components/Config.vue) 与[参数说明](https://easytier.cn/en/guide/network/configurations.html)）：
 
 | 类别 | 可选项 |
 | --- | --- |

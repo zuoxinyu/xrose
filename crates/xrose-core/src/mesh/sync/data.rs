@@ -113,6 +113,13 @@ fn portable_mesh(p: &MeshProfile) -> MeshProfile {
             value.network_secret = p.network_secret.clone();
             value.peers = p.peers.clone();
             value.easytier = super::super::EasyTierOptions {
+                config_server: super::super::EasyTierConfigServer {
+                    enabled: p.easytier.config_server.enabled,
+                    server_url: p.easytier.config_server.server_url.clone(),
+                    username: p.easytier.config_server.username.clone(),
+                    machine_id: String::new(),
+                    clear_username: false,
+                },
                 acl: Default::default(),
                 device: Default::default(),
                 listeners: Vec::new(),
@@ -640,6 +647,25 @@ impl Bundle {
                                 "不能通过共享配置更改已保存组网的控制端，请在本机修改",
                             ));
                         }
+                        if p.provider == MeshProvider::EasyTier
+                            && (old.easytier.config_server.enabled
+                                != value.easytier.config_server.enabled
+                                || (old.easytier.config_server.enabled
+                                    && old.easytier.config_server.effective_server_url()
+                                        != value.easytier.config_server.effective_server_url()))
+                        {
+                            return Err(Error::config(
+                                "不能通过共享配置更改已保存组网的配置服务器，请在本机修改",
+                            ));
+                        }
+                        value.easytier.config_server.machine_id =
+                            old.easytier.config_server.machine_id.clone();
+                        if value.easytier.config_server.enabled
+                            && value.easytier.config_server.machine_id.trim().is_empty()
+                        {
+                            value.easytier.config_server.machine_id =
+                                uuid::Uuid::new_v4().to_string();
+                        }
                         value.easytier.acl = old.easytier.acl.clone();
                         value.auto_reconnect = old.auto_reconnect;
                         value.easytier.device = old.easytier.device.clone();
@@ -677,6 +703,12 @@ impl Bundle {
                         *old = value;
                     } else {
                         value.hostname = super::super::local_device_name();
+                        if value.easytier.config_server.enabled
+                            && value.easytier.config_server.machine_id.trim().is_empty()
+                        {
+                            value.easytier.config_server.machine_id =
+                                uuid::Uuid::new_v4().to_string();
+                        }
                         if value.easytier.secure_mode.enabled
                             && value.easytier.secure_mode.private_key.0.trim().is_empty()
                         {
@@ -1062,5 +1094,77 @@ mod tests {
                 .iter()
                 .all(|r| r.difference == Difference::Identical)
         );
+    }
+
+    #[test]
+    fn easytier_config_server_sync_strips_machine_id_and_blocks_server_change() {
+        let source_mesh = MeshProfile {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: "Web 托管".into(),
+            provider: MeshProvider::EasyTier,
+            hostname: "source-host".into(),
+            easytier: crate::mesh::EasyTierOptions {
+                config_server: crate::mesh::EasyTierConfigServer {
+                    enabled: true,
+                    server_url: "udp://config.example.test:22020".into(),
+                    username: crate::mesh::MeshSecret("team-user".into()),
+                    machine_id: "source-machine-id".into(),
+                    clear_username: false,
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let bundle = Bundle::capture(
+            &AppModel::default(),
+            &[],
+            std::slice::from_ref(&source_mesh),
+            &[Category::Networks].into(),
+        );
+        let Item::Network(shared) = &bundle.items[0] else {
+            panic!("expected network item");
+        };
+        assert!(shared.easytier.config_server.enabled);
+        assert!(shared.easytier.config_server.machine_id.is_empty());
+
+        let mut model = AppModel::default();
+        let mut subs = Vec::new();
+        let mut local_meshes = Vec::new();
+        let keys: BTreeSet<String> = bundle.items.iter().map(Item::key).collect();
+        bundle
+            .merge(
+                &keys,
+                &mut model,
+                &mut subs,
+                &mut local_meshes,
+                &BTreeSet::new(),
+            )
+            .unwrap();
+        assert_eq!(local_meshes.len(), 1);
+        assert!(!local_meshes[0].easytier.config_server.machine_id.is_empty());
+        assert_ne!(
+            local_meshes[0].easytier.config_server.machine_id,
+            "source-machine-id"
+        );
+
+        // Attempting to change an existing profile's config server URL via sync must fail.
+        let mut hijacked = source_mesh.clone();
+        hijacked.easytier.config_server.server_url = "udp://other.example.test:22020".into();
+        let bad_bundle = Bundle::capture(
+            &AppModel::default(),
+            &[],
+            &[hijacked],
+            &[Category::Networks].into(),
+        );
+        let err = bad_bundle
+            .merge(
+                &keys,
+                &mut model,
+                &mut subs,
+                &mut local_meshes,
+                &BTreeSet::new(),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("配置服务器"));
     }
 }

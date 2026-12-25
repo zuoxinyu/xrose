@@ -9,11 +9,13 @@ mod easytier_exit;
 mod easytier_gateway;
 mod easytier_options;
 pub use easytier_options::{
-    EasyTierAcl, EasyTierAclAction, EasyTierAclChainType, EasyTierAclGroup, EasyTierAclGroupView,
-    EasyTierAclProtocol, EasyTierAclRule, EasyTierAclView, EasyTierCompression,
-    EasyTierDeviceOptions, EasyTierEncryption, EasyTierOptions, EasyTierOptionsView,
-    EasyTierSecureMode, EasyTierSecureModeView, EasyTierVpnPortal, P2pPolicy, TcpAcceleration,
-    derive_x25519_public_key, generate_x25519_private_key, validate_x25519_public_key,
+    DEFAULT_CONFIG_SERVER_URL, EasyTierAcl, EasyTierAclAction, EasyTierAclChainType,
+    EasyTierAclGroup, EasyTierAclGroupView, EasyTierAclProtocol, EasyTierAclRule, EasyTierAclView,
+    EasyTierCompression, EasyTierConfigServer, EasyTierConfigServerView, EasyTierDeviceOptions,
+    EasyTierEncryption, EasyTierOptions, EasyTierOptionsView, EasyTierSecureMode,
+    EasyTierSecureModeView, EasyTierVpnPortal, OFFICIAL_CONFIG_CONSOLE_URL, P2pPolicy,
+    TcpAcceleration, derive_x25519_public_key, generate_x25519_private_key,
+    validate_x25519_public_key,
 };
 mod forwards;
 pub(crate) mod http_rewrite;
@@ -282,65 +284,73 @@ impl MeshProfile {
         }
         if self.provider == MeshProvider::EasyTier {
             self.easytier.validate()?;
-            if self.network_name.trim().is_empty() || self.network_secret.0.is_empty() {
-                return Err(Error::config("请填写 EasyTier 网络名称和密钥"));
-            }
-            if self.peers.is_empty() {
-                return Err(Error::config("请填写至少一个 EasyTier 入口节点"));
-            }
-            for peer in &self.peers {
-                let u =
-                    url::Url::parse(peer).map_err(|_| Error::config("EasyTier 入口地址无效"))?;
-                if !["tcp", "udp", "quic", "ws", "wss", "wg", "faketcp"].contains(&u.scheme())
-                    || u.host_str().is_none()
-                    || !u.username().is_empty()
-                    || u.password().is_some()
-                    || u.query().is_some()
-                    || u.fragment().is_some()
-                {
+            if self.easytier.config_server.enabled {
+                if self.advertise_exit_node && self.exit_routing == ExitRoutingMode::Rules {
                     return Err(Error::config(
-                        "EasyTier 入口必须是 tcp/udp/quic/ws/wss/wg/faketcp 地址，且不能包含用户凭据",
+                        "配置服务器模式下暂不支持本机按规则分流出口，请在 Web 控制台管理出口设置",
                     ));
                 }
-            }
-            let mut reserved_ports = Vec::new();
-            for listener in &self.easytier.listeners {
-                let (u, is_tcp_based) = easytier_options::valid_listener_url(listener)?;
-                let port = u.port().unwrap_or(0);
-                let protocol = if is_tcp_based {
-                    ForwardProtocol::Tcp
-                } else {
-                    ForwardProtocol::Udp
-                };
-                reserved_ports.push((protocol, port));
-            }
-            if self.easytier.vpn_portal.enabled {
-                if let Ok(listen) = self
-                    .easytier
-                    .vpn_portal
-                    .wireguard_listen
-                    .trim()
-                    .parse::<std::net::SocketAddr>()
-                {
-                    reserved_ports.push((ForwardProtocol::Udp, listen.port()));
+            } else {
+                if self.network_name.trim().is_empty() || self.network_secret.0.is_empty() {
+                    return Err(Error::config("请填写 EasyTier 网络名称和密钥"));
                 }
-            }
-            for (protocol, port) in reserved_ports {
-                if (protocol == ForwardProtocol::Tcp
-                    && self.outbound_port != 0
-                    && port == self.outbound_port)
-                    || self
-                        .port_forwards
-                        .iter()
-                        .any(|rule| rule.protocol == protocol && rule.listen.port() == port)
-                    || self
-                        .service_forwards
-                        .iter()
-                        .any(|rule| rule.protocol == protocol && rule.port == port)
-                {
-                    return Err(Error::config(
-                        "EasyTier 监听或 VPN 门户端口与转发/出口端口冲突",
-                    ));
+                if self.peers.is_empty() {
+                    return Err(Error::config("请填写至少一个 EasyTier 入口节点"));
+                }
+                for peer in &self.peers {
+                    let u = url::Url::parse(peer)
+                        .map_err(|_| Error::config("EasyTier 入口地址无效"))?;
+                    if !["tcp", "udp", "quic", "ws", "wss", "wg", "faketcp"].contains(&u.scheme())
+                        || u.host_str().is_none()
+                        || !u.username().is_empty()
+                        || u.password().is_some()
+                        || u.query().is_some()
+                        || u.fragment().is_some()
+                    {
+                        return Err(Error::config(
+                            "EasyTier 入口必须是 tcp/udp/quic/ws/wss/wg/faketcp 地址，且不能包含用户凭据",
+                        ));
+                    }
+                }
+                let mut reserved_ports = Vec::new();
+                for listener in &self.easytier.listeners {
+                    let (u, is_tcp_based) = easytier_options::valid_listener_url(listener)?;
+                    let port = u.port().unwrap_or(0);
+                    let protocol = if is_tcp_based {
+                        ForwardProtocol::Tcp
+                    } else {
+                        ForwardProtocol::Udp
+                    };
+                    reserved_ports.push((protocol, port));
+                }
+                if self.easytier.vpn_portal.enabled {
+                    if let Ok(listen) = self
+                        .easytier
+                        .vpn_portal
+                        .wireguard_listen
+                        .trim()
+                        .parse::<std::net::SocketAddr>()
+                    {
+                        reserved_ports.push((ForwardProtocol::Udp, listen.port()));
+                    }
+                }
+                for (protocol, port) in reserved_ports {
+                    if (protocol == ForwardProtocol::Tcp
+                        && self.outbound_port != 0
+                        && port == self.outbound_port)
+                        || self
+                            .port_forwards
+                            .iter()
+                            .any(|rule| rule.protocol == protocol && rule.listen.port() == port)
+                        || self
+                            .service_forwards
+                            .iter()
+                            .any(|rule| rule.protocol == protocol && rule.port == port)
+                    {
+                        return Err(Error::config(
+                            "EasyTier 监听或 VPN 门户端口与转发/出口端口冲突",
+                        ));
+                    }
                 }
             }
         } else if self.provider == MeshProvider::Tailscale {
@@ -866,6 +876,7 @@ pub enum MeshPhase {
     Starting,
     NeedsLogin,
     NeedsApproval,
+    AwaitingConfig,
     Connected,
     Stopping,
     Failed,
@@ -1150,6 +1161,9 @@ pub struct MeshRuntimeView {
     pub interface: String,
     #[serde(default)]
     pub local_hostname: String,
+    /// Active remote network name when managed by an EasyTier config server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_name: Option<String>,
     pub addresses: Vec<String>,
     pub routes: Vec<String>,
     pub peers: Vec<MeshPeer>,
