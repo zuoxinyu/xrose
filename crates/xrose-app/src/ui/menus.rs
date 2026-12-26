@@ -131,6 +131,7 @@ pub(super) enum Command {
     EditService(String, ServiceForward),
     DeleteService(String, ServiceForward),
     LoginMesh(String),
+    OpenMeshConsole(String),
     LogoutMesh(String),
     MeshPermissions(String),
     ShareMesh(String),
@@ -237,6 +238,7 @@ impl Command {
             | Self::EditService(_, _)
             | Self::DeleteService(_, _)
             | Self::LoginMesh(_)
+            | Self::OpenMeshConsole(_)
             | Self::LogoutMesh(_)
             | Self::MeshPermissions(_)
             | Self::ShareMesh(_)
@@ -487,6 +489,21 @@ impl AppView {
                         tr(lang, "在浏览器登录", "Sign in with browser"),
                         true,
                         Command::LoginMesh(id.clone()),
+                    ));
+                }
+                if p.console_url().is_some() {
+                    let console_label = if p.provider == MeshProvider::Tailscale
+                        && !p.is_official_tailscale_control()
+                    {
+                        tr(lang, "打开控制服务器", "Open control server")
+                    } else {
+                        tr(lang, "打开控制台", "Open console")
+                    };
+                    menu = menu.item(item(
+                        &view,
+                        console_label,
+                        true,
+                        Command::OpenMeshConsole(id.clone()),
                     ));
                 }
                 let pairing_seconds = self
@@ -2338,6 +2355,18 @@ impl AppView {
                     .and_then(|n| n.login_url.as_deref())
                 {
                     self.service.open_url(url);
+                }
+            }
+            Command::OpenMeshConsole(id) => {
+                if let Some(url) = self
+                    .snapshot
+                    .mesh
+                    .profiles
+                    .iter()
+                    .find(|p| p.id == id)
+                    .and_then(|p| p.console_url())
+                {
+                    self.service.open_url(&url);
                 }
             }
             Command::EditMesh(id) => {

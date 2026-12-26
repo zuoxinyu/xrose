@@ -202,9 +202,7 @@ impl HeaderMeshState {
                 }
             });
 
-        let official_control = selected_profile.control_url.is_empty()
-            || selected_profile.control_url.trim_end_matches('/')
-                == "https://controlplane.tailscale.com";
+        let official_control = selected_profile.is_official_tailscale_control();
         let official_et_console = provider == MeshProvider::EasyTier
             && selected_profile.easytier.config_server.enabled
             && selected_profile.easytier.config_server.is_official_server();
@@ -214,7 +212,7 @@ impl HeaderMeshState {
         {
             Some((
                 tr(lang, "打开设备列表", "Open Machines"),
-                "https://login.tailscale.com/admin/machines".to_owned(),
+                xrose_core::mesh::TAILSCALE_ADMIN_CONSOLE_URL.to_owned(),
             ))
         } else if phase == MeshPhase::AwaitingConfig && official_et_console {
             Some((

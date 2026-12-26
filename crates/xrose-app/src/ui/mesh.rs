@@ -1584,11 +1584,12 @@ impl AppView {
                             &self.mesh_form.et_config_server_url,
                             FieldWidth::Full,
                         ))
-                        .child(dialog_control_row(
+                        .child(dialog_form_row(
                             &p,
                             username_label,
                             username_desc,
                             username_control,
+                            FieldWidth::Full.into(),
                         ))
                         .child(dialog_field_with_desc(
                             &p,
@@ -2993,9 +2994,7 @@ impl AppView {
             let needs_auth = display_phase == MeshPhase::NeedsLogin;
             let needs_approval = display_phase == MeshPhase::NeedsApproval;
             let awaiting_config = display_phase == MeshPhase::AwaitingConfig;
-            let official_control = profile.control_url.is_empty()
-                || profile.control_url.trim_end_matches('/')
-                    == "https://controlplane.tailscale.com";
+            let official_control = profile.is_official_tailscale_control();
             let official_et_console = provider == MeshProvider::EasyTier
                 && profile.easytier.config_server.enabled
                 && profile.easytier.config_server.is_official_server();
@@ -3003,7 +3002,7 @@ impl AppView {
                 if needs_approval && provider == MeshProvider::Tailscale && official_control {
                     Some((
                         tr(lang, "打开设备列表", "Open Machines"),
-                        "https://login.tailscale.com/admin/machines".to_owned(),
+                        xrose_core::mesh::TAILSCALE_ADMIN_CONSOLE_URL.to_owned(),
                     ))
                 } else if awaiting_config && official_et_console {
                     Some((

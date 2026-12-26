@@ -836,6 +836,9 @@ impl PortForward {
     }
 }
 
+pub const TAILSCALE_OFFICIAL_CONTROL_URL: &str = "https://controlplane.tailscale.com";
+pub const TAILSCALE_ADMIN_CONSOLE_URL: &str = "https://login.tailscale.com/admin/machines";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MeshProfileView {
     pub id: String,
@@ -867,6 +870,47 @@ pub struct MeshProfileView {
     pub service_forwards: Vec<ServiceForward>,
     /// Zero disables the loopback gateway and its generated outbound node.
     pub outbound_port: u16,
+}
+
+impl MeshProfileView {
+    /// Returns true when a Tailscale profile uses Tailscale's official control plane.
+    pub fn is_official_tailscale_control(&self) -> bool {
+        if self.provider != MeshProvider::Tailscale {
+            return false;
+        }
+        let trimmed = self.control_url.trim().trim_end_matches('/');
+        trimmed.is_empty() || trimmed.eq_ignore_ascii_case(TAILSCALE_OFFICIAL_CONTROL_URL)
+    }
+
+    /// Returns the web management console URL when one is unambiguously known:
+    /// - Tailscale official control plane -> `TAILSCALE_ADMIN_CONSOLE_URL`
+    /// - Tailscale custom HTTPS control server -> the validated `https://` control URL
+    /// - EasyTier official config server -> `OFFICIAL_CONFIG_CONSOLE_URL`
+    /// Local EasyTier profiles and self-hosted EasyTier config servers (`udp`/`tcp`/`ws`/`wss`)
+    /// do not expose a deterministic web UI URL, so this returns `None`.
+    pub fn console_url(&self) -> Option<String> {
+        match self.provider {
+            MeshProvider::Tailscale => {
+                if self.is_official_tailscale_control() {
+                    Some(TAILSCALE_ADMIN_CONSOLE_URL.to_owned())
+                } else {
+                    let trimmed = self.control_url.trim();
+                    let parsed = url::Url::parse(trimmed).ok()?;
+                    (parsed.scheme() == "https"
+                        && parsed.host_str().is_some()
+                        && parsed.username().is_empty()
+                        && parsed.password().is_none()
+                        && parsed.query().is_none()
+                        && parsed.fragment().is_none()
+                        && !trimmed.chars().any(char::is_control))
+                    .then(|| parsed.as_str().to_owned())
+                }
+            }
+            MeshProvider::EasyTier => (self.easytier.config_server.enabled
+                && self.easytier.config_server.is_official_server())
+            .then(|| OFFICIAL_CONFIG_CONSOLE_URL.to_owned()),
+        }
+    }
 }
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1872,5 +1916,90 @@ mod tests {
         });
         let decoded: PortForward = serde_json::from_value(legacy).unwrap();
         assert_eq!(decoded.http, None);
+    }
+
+    #[test]
+    fn mesh_profile_console_url_covers_tailscale_and_easytier_modes() {
+        let official_ts = MeshProfile {
+            provider: MeshProvider::Tailscale,
+            ..Default::default()
+        }
+        .summary();
+        assert!(official_ts.is_official_tailscale_control());
+        assert_eq!(
+            official_ts.console_url().as_deref(),
+            Some(TAILSCALE_ADMIN_CONSOLE_URL)
+        );
+
+        let explicit_official_ts = MeshProfile {
+            provider: MeshProvider::Tailscale,
+            control_url: "https://controlplane.tailscale.com/".into(),
+            ..Default::default()
+        }
+        .summary();
+        assert!(explicit_official_ts.is_official_tailscale_control());
+        assert_eq!(
+            explicit_official_ts.console_url().as_deref(),
+            Some(TAILSCALE_ADMIN_CONSOLE_URL)
+        );
+
+        let custom_ts = MeshProfile {
+            provider: MeshProvider::Tailscale,
+            control_url: "https://headscale.example.test".into(),
+            ..Default::default()
+        }
+        .summary();
+        assert!(!custom_ts.is_official_tailscale_control());
+        assert_eq!(
+            custom_ts.console_url().as_deref(),
+            Some("https://headscale.example.test/")
+        );
+
+        let invalid_ts = MeshProfile {
+            provider: MeshProvider::Tailscale,
+            control_url: "http://insecure.example.test".into(),
+            ..Default::default()
+        }
+        .summary();
+        assert_eq!(invalid_ts.console_url(), None);
+
+        let local_et = MeshProfile {
+            provider: MeshProvider::EasyTier,
+            ..Default::default()
+        }
+        .summary();
+        assert_eq!(local_et.console_url(), None);
+
+        let official_et = MeshProfile {
+            provider: MeshProvider::EasyTier,
+            easytier: EasyTierOptions {
+                config_server: EasyTierConfigServer {
+                    enabled: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+        .summary();
+        assert_eq!(
+            official_et.console_url().as_deref(),
+            Some(OFFICIAL_CONFIG_CONSOLE_URL)
+        );
+
+        let self_hosted_et = MeshProfile {
+            provider: MeshProvider::EasyTier,
+            easytier: EasyTierOptions {
+                config_server: EasyTierConfigServer {
+                    enabled: true,
+                    server_url: "udp://config.example.test:22020".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+        .summary();
+        assert_eq!(self_hosted_et.console_url(), None);
     }
 }
