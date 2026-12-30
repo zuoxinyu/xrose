@@ -259,6 +259,15 @@ impl MeshProfile {
             )
         }
     }
+    /// Keep the manual list editable while automatic discovery is selected.
+    pub(super) fn configured_remote_subnets(&self) -> &[String] {
+        if self.provider == MeshProvider::EasyTier && self.easytier.auto_remote_subnets {
+            &[]
+        } else {
+            &self.remote_subnets
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.auto_connect {
             return Err(Error::config(
@@ -412,7 +421,7 @@ impl MeshProfile {
                 ));
             }
         }
-        for net in &self.remote_subnets {
+        for net in self.configured_remote_subnets() {
             let _ = coexist::safe_network(net)?;
         }
         for net in &self.advertised_subnets {

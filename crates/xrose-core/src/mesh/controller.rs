@@ -436,10 +436,13 @@ impl MeshController {
                     allowed_ips.insert(net.trunc().to_string());
                 }
             }
-            for peer in &active.peers {
-                for subnet in &peer.subnets {
-                    if let Ok(net) = subnet.parse::<ipnet::Ipv4Net>() {
-                        allowed_ips.insert(net.trunc().to_string());
+            // In automatic mode only trust routes that passed worker checks.
+            if !profile.easytier.auto_remote_subnets {
+                for peer in &active.peers {
+                    for subnet in &peer.subnets {
+                        if let Ok(net) = subnet.parse::<ipnet::Ipv4Net>() {
+                            allowed_ips.insert(net.trunc().to_string());
+                        }
                     }
                 }
             }
@@ -450,7 +453,7 @@ impl MeshController {
         for subnet in profile
             .advertised_subnets
             .iter()
-            .chain(&profile.remote_subnets)
+            .chain(profile.configured_remote_subnets())
         {
             if let Ok(net) = subnet.parse::<ipnet::Ipv4Net>() {
                 allowed_ips.insert(net.trunc().to_string());
@@ -840,7 +843,7 @@ impl MeshController {
     }
     pub(crate) async fn start_profile(
         &self,
-        profile: MeshProfile,
+        mut profile: MeshProfile,
         _network: &crate::updates::UpdateNetwork,
         expected_exit: Option<&str>,
     ) -> Result<()> {
@@ -871,6 +874,10 @@ impl MeshController {
         let exit_node = profile.exit_node.clone();
         let exit_bridge = self.exit_bridges.read().get(&id).cloned();
         let credential = || MeshSecret(uuid::Uuid::new_v4().simple().to_string());
+        // Never forward inactive manual entries to older helpers.
+        if provider == MeshProvider::EasyTier && profile.easytier.auto_remote_subnets {
+            profile.remote_subnets.clear();
+        }
         self.send(MeshCommand::Start {
             exit_bridge,
             profile,

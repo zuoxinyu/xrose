@@ -463,7 +463,7 @@ pub fn dispatch(request: &MeshRequest) -> Result<MeshReply> {
             )?;
             #[cfg(not(windows))]
             let baseline = super::platform::baseline()?;
-            let mut wanted = profile.remote_subnets.clone();
+            let mut wanted = profile.configured_remote_subnets().to_vec();
             let easytier_remote_managed = profile.provider == MeshProvider::EasyTier
                 && profile.easytier.config_server.enabled;
             if !easytier_remote_managed && !profile.ipv4.is_empty() {

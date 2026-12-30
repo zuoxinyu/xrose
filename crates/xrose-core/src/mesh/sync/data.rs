@@ -104,7 +104,7 @@ fn portable_mesh(p: &MeshProfile) -> MeshProfile {
         provider: p.provider,
         // The device hostname is local and must not be sent with portable settings.
         hostname: "xrose".into(),
-        remote_subnets: p.remote_subnets.clone(),
+        remote_subnets: p.configured_remote_subnets().to_vec(),
         ..Default::default()
     };
     match p.provider {
@@ -666,6 +666,11 @@ impl Bundle {
                             value.easytier.config_server.machine_id =
                                 uuid::Uuid::new_v4().to_string();
                         }
+                        if value.provider == MeshProvider::EasyTier
+                            && value.easytier.auto_remote_subnets
+                        {
+                            value.remote_subnets.clone_from(&old.remote_subnets);
+                        }
                         value.easytier.acl = old.easytier.acl.clone();
                         value.auto_reconnect = old.auto_reconnect;
                         value.easytier.device = old.easytier.device.clone();
@@ -908,6 +913,9 @@ mod tests {
         local.easytier.listeners = vec!["tcp://0.0.0.0:11011".into()];
         local.ipv6 = "fd00:126::2/64".into();
         source.easytier.latency_first = true;
+        source.easytier.auto_remote_subnets = true;
+        source.remote_subnets = vec!["192.0.2.0/24".into()];
+        local.remote_subnets = vec!["198.51.100.0/24".into()];
         source.easytier.device.system_forwarding = true;
         source.easytier.listeners = vec!["tcp://0.0.0.0:11010".into()];
         source.easytier.vpn_portal.enabled = true;
@@ -920,6 +928,7 @@ mod tests {
             panic!("expected a network")
         };
         assert!(shared.easytier.latency_first && !shared.easytier.device.system_forwarding);
+        assert!(shared.easytier.auto_remote_subnets && shared.remote_subnets.is_empty());
         assert!(shared.easytier.listeners.is_empty());
         assert!(!shared.easytier.vpn_portal.enabled);
         assert!(shared.easytier.secure_mode.enabled);
@@ -938,6 +947,9 @@ mod tests {
             )
             .unwrap();
         assert!(local[0].easytier.latency_first);
+        assert!(local[0].easytier.auto_remote_subnets);
+        assert_eq!(local[0].remote_subnets, ["198.51.100.0/24"]);
+        assert!(local[0].configured_remote_subnets().is_empty());
         assert_eq!(local[0].service_forwards, local_services);
         assert_eq!(local[0].hostname, "custom-receiver");
         assert_eq!(local[0].easytier.listeners, ["tcp://0.0.0.0:11011"]);

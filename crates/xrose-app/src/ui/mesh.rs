@@ -358,6 +358,7 @@ impl MeshForm {
             p2p_only: profile.easytier.p2p_only,
             request_p2p: profile.easytier.request_p2p,
             latency_first: profile.easytier.latency_first,
+            auto_remote_subnets: profile.easytier.auto_remote_subnets,
             ipv6_transport: profile.easytier.ipv6_transport,
             tcp_acceleration: profile.easytier.tcp_acceleration,
             data_compression: profile.easytier.data_compression,
@@ -1690,13 +1691,39 @@ impl AppView {
                     &p,
                     self.tr("路由与转发", "Routing & forwarding"),
                 ))
-                .child(dialog_field_with_desc(
-                    &p,
-                    self.tr("远端网段（可选）", "Remote subnets (optional)"),
-                    remote_subnets_desc,
-                    &self.mesh_form.subnets,
-                    FieldWidth::Full,
-                ))
+                .when(self.mesh_form.provider == MeshProvider::EasyTier, |form| {
+                    form.child(dialog_control_row(
+                        &p,
+                        self.tr("远端子网来源", "Remote subnet source"),
+                        if self.mesh_form.easytier.auto_remote_subnets {
+                            self.tr(
+                                "自动跟随在线设备发布的 IPv4 子网，跳过默认路由和冲突网段。",
+                                "Follow IPv4 subnets advertised by online peers. Default and conflicting routes are skipped.",
+                            )
+                        } else { "".into() },
+                        ChoiceGroup::new(
+                            "mesh-et-remote-subnet-source",
+                            vec![self.tr("使用配置", "Configured"), self.tr("自动", "Automatic")],
+                            usize::from(self.mesh_form.easytier.auto_remote_subnets),
+                        )
+                        .small()
+                        .disabled(busy)
+                        .on_change(cx.listener(|this, index: &usize, _, cx| {
+                            this.mesh_form.easytier.auto_remote_subnets = *index == 1;
+                            this.mesh_form.error = None;
+                            cx.notify();
+                        })),
+                    ))
+                })
+                .when(self.mesh_form.provider != MeshProvider::EasyTier || !self.mesh_form.easytier.auto_remote_subnets, |form| {
+                    form.child(dialog_field_with_desc(
+                        &p,
+                        self.tr("远端网段（可选）", "Remote subnets (optional)"),
+                        remote_subnets_desc,
+                        &self.mesh_form.subnets,
+                        FieldWidth::Full,
+                    ))
+                })
                 .when(!et_config_server, |d| {
                     d.child(dialog_field_with_desc(
                         &p,

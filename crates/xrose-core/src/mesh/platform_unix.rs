@@ -1,5 +1,5 @@
 //! Read-only route discovery and journaled split DNS on Unix platforms.
-use super::NetworkBaseline;
+use super::{super::coexist::MeshRoute, NetworkBaseline};
 use crate::{Error, Result};
 use std::{path::Path, process::Command};
 
@@ -24,7 +24,7 @@ pub fn baseline_with_proxy_tun(addresses: &[String]) -> Result<NetworkBaseline> 
     };
     let links: Vec<serde_json::Value> =
         serde_json::from_str(&run("ip", &["-j", "address", "show"])?)?;
-    for link in links {
+    for link in &links {
         if link["ifname"] == "lo" {
             continue;
         }
@@ -37,6 +37,11 @@ pub fn baseline_with_proxy_tun(addresses: &[String]) -> Result<NetworkBaseline> 
                 }
             }
         }
+    }
+    if let Some(interface) = linux_tailscale_interface(&links) {
+        let routes: Vec<serde_json::Value> =
+            serde_json::from_str(&run("ip", &["-j", "-4", "route", "show", "table", "all"])?)?;
+        result.mesh_routes = linux_mesh_routes(&routes, interface);
     }
     for family in ["-4", "-6"] {
         let routes: Vec<serde_json::Value> =
@@ -51,6 +56,75 @@ pub fn baseline_with_proxy_tun(addresses: &[String]) -> Result<NetworkBaseline> 
     Ok(result)
 }
 
+// The embedded Tailscale TUN has a dedicated address. Match the actual
+// interface rather than treating every VPN or proxy TUN as another mesh.
+#[cfg(any(target_os = "linux", test))]
+fn linux_tailscale_interface(links: &[serde_json::Value]) -> Option<&str> {
+    links.iter().find_map(|link| {
+        let name = link["ifname"].as_str()?;
+        let addresses = link["addr_info"].as_array()?;
+        addresses
+            .iter()
+            .any(|addr| is_tailscale_address(addr["local"].as_str().unwrap_or_default()))
+            .then_some(name)
+    })
+}
+
+fn is_tailscale_address(ip: &str) -> bool {
+    super::super::TAILSCALE_TUN_ADDRESS
+        .split_once('/')
+        .is_some_and(|(local, _)| local == ip)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_mesh_routes(routes: &[serde_json::Value], interface: &str) -> Vec<MeshRoute> {
+    routes
+        .iter()
+        .filter(|route| route["dev"] == interface)
+        .filter_map(|route| {
+            let dst = route["dst"].as_str()?;
+            let cidr = if dst.contains('/') {
+                dst.to_owned()
+            } else {
+                format!("{dst}/32")
+            };
+            mesh_route(interface, &cidr)
+        })
+        .collect()
+}
+
+fn mesh_route(interface: &str, cidr: &str) -> Option<MeshRoute> {
+    let net = cidr.parse::<ipnet::Ipv4Net>().ok()?;
+    (net.prefix_len() != 0).then(|| MeshRoute {
+        interface: interface.to_owned(),
+        cidr: net.trunc().to_string(),
+    })
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn mac_tailscale_interface(interfaces: &str) -> Option<&str> {
+    let mut current = None;
+    for line in interfaces.lines() {
+        if !line.starts_with(char::is_whitespace) {
+            current = line.split_once(':').map(|(name, _)| name);
+        } else {
+            let mut fields = line.split_whitespace();
+            if fields.next() == Some("inet") && fields.next().is_some_and(is_tailscale_address) {
+                return current;
+            }
+        }
+    }
+    None
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn mac_mesh_route(fields: &[&str], interface: &str) -> Option<MeshRoute> {
+    if *fields.get(3)? != interface {
+        return None;
+    }
+    mesh_route(interface, &mac_route(fields[0])?)
+}
+
 #[cfg(target_os = "macos")]
 pub fn baseline_with_proxy_tun(addresses: &[String]) -> Result<NetworkBaseline> {
     let mut result = NetworkBaseline {
@@ -58,6 +132,7 @@ pub fn baseline_with_proxy_tun(addresses: &[String]) -> Result<NetworkBaseline> 
         ..Default::default()
     };
     let interfaces = run("/sbin/ifconfig", &["-a"])?;
+    let tailscale = mac_tailscale_interface(&interfaces);
     for line in interfaces.lines() {
         let fields: Vec<_> = line.split_whitespace().collect();
         if let Some(address) = mac_ipv4_address(line) {
@@ -78,6 +153,12 @@ pub fn baseline_with_proxy_tun(addresses: &[String]) -> Result<NetworkBaseline> 
         let routes = run("/usr/sbin/netstat", &["-rn", "-f", family])?;
         for line in routes.lines() {
             let fields: Vec<_> = line.split_whitespace().collect();
+            if family == "inet"
+                && let Some(interface) = tailscale
+                && let Some(route) = mac_mesh_route(&fields, interface)
+            {
+                result.mesh_routes.push(route);
+            }
             if fields.first() == Some(&"default") && fields.len() >= 4 {
                 // Scoped defaults of unrelated VPN interfaces are not global defaults.
                 if !fields[2].contains('I') {
@@ -302,6 +383,41 @@ pub fn cleanup_dns(root: &Path, id: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn linux_collects_tailscale_subnets_across_policy_tables() {
+        let links = [
+            serde_json::json!({"ifname":"tun0","addr_info":[{"local":"192.0.2.1"}]}),
+            serde_json::json!({"ifname":"xmts0001","addr_info":[{"local":"10.255.253.1"}]}),
+        ];
+        let iface = linux_tailscale_interface(&links).unwrap();
+        assert_eq!(iface, "xmts0001");
+        let routes = [
+            serde_json::json!({"dev":iface,"dst":"100.64.0.0/10","table":2022}),
+            serde_json::json!({"dev":iface,"dst":"198.51.100.0/24"}),
+            serde_json::json!({"dev":iface,"dst":"203.0.113.7"}),
+            serde_json::json!({"dev":iface,"dst":"default"}),
+            serde_json::json!({"dev":"tun0","dst":"192.0.2.0/24"}),
+        ];
+        let found = linux_mesh_routes(&routes, iface);
+        assert_eq!(
+            found.iter().map(|r| r.cidr.as_str()).collect::<Vec<_>>(),
+            ["100.64.0.0/10", "198.51.100.0/24", "203.0.113.7/32"]
+        );
+    }
+
+    #[test]
+    fn mac_collects_only_the_embedded_tailscale_tunnel_routes() {
+        let interfaces = "utun3: flags=0\n\tinet 192.0.2.1 --> 192.0.2.1 netmask 0xffffffff\n\
+                          utun142: flags=0\n\tinet 10.255.253.1 --> 10.255.253.1 netmask 0xfffffffc";
+        let iface = mac_tailscale_interface(interfaces).unwrap();
+        assert_eq!(iface, "utun142");
+        let route = |dst, dev| mac_mesh_route(&[dst, "link#7", "UCS", dev], iface);
+        assert_eq!(route("100.64/10", iface).unwrap().cidr, "100.64.0.0/10");
+        assert_eq!(route("198.51.100", iface).unwrap().cidr, "198.51.100.0/24");
+        assert!(route("default", iface).is_none());
+        assert!(route("192.0.2", "utun3").is_none());
+    }
+
     #[test]
     fn discovers_both_broadcast_and_point_to_point_ipv4_addresses() {
         assert_eq!(

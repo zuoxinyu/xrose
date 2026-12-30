@@ -180,8 +180,15 @@ pub fn main() -> Result<()> {
                     .filter(|route| route.cidr.parse::<ipnet::IpNet>().is_ok_and(|n| !n.addr().is_multicast() && n.addr()!=std::net::IpAddr::V4(std::net::Ipv4Addr::BROADCAST) && !is_link_local(n.addr())))
                     .map(|route|route.cidr.clone()).collect::<Vec<_>>();
                 super::coexist::check_networks(&state.routes,&other_routes)?;
+                if let Backend::EasyTier(et) = &mut backend {
+                    let protected = boot.baseline.protected.iter().chain(&current.protected).chain(&other_routes);
+                    et.reconcile_subnets(&mut state.view, protected).await;
+                }
                 if !state.interface.is_empty(){
-                    let installed=current.installed_routes(&state.interface)?;
+                    let mut installed=current.installed_routes(&state.interface)?;
+                    if let Backend::EasyTier(et) = &mut backend {
+                        et.filter_withdrawals(&mut installed);
+                    }
                     for route in installed {
                         let Ok(net)=route.parse::<ipnet::IpNet>() else{continue;};
                         if net.prefix_len()==0{return Err(Error::other("组网尝试接管默认路由，已停止"));}
@@ -195,7 +202,7 @@ pub fn main() -> Result<()> {
                             let allowed_nets: Vec<ipnet::IpNet> = state
                                 .routes
                                 .iter()
-                                .chain(boot.profile.remote_subnets.iter())
+                                .chain(boot.profile.configured_remote_subnets())
                                 .filter_map(|v| v.parse().ok())
                                 .collect();
                             let allowed = allowed_nets
