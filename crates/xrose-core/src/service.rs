@@ -679,6 +679,40 @@ impl ConnectionState {
     }
 }
 
+struct ServiceRuntime(Option<Runtime>);
+
+impl ServiceRuntime {
+    fn new() -> Result<Self> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .thread_name("xrose-worker")
+            .build()
+            .map_err(|e| Error::other(format!("无法创建异步运行时：{e}")))?;
+        Ok(Self(Some(runtime)))
+    }
+}
+
+impl std::ops::Deref for ServiceRuntime {
+    type Target = Runtime;
+
+    fn deref(&self) -> &Runtime {
+        self.0.as_ref().expect("service runtime is live")
+    }
+}
+
+impl Drop for ServiceRuntime {
+    fn drop(&mut self) {
+        // A task may release the last AppService, even on this runtime's own
+        // worker. Only wait for shutdown when outside a Tokio context.
+        if tokio::runtime::Handle::try_current().is_ok()
+            && let Some(runtime) = self.0.take()
+        {
+            runtime.shutdown_background();
+        }
+    }
+}
+
 struct Inner {
     local_binaries: Arc<RwLock<BTreeMap<String, crate::core::binary::LocalBinaryStatus>>>,
     mesh_sync: mesh_sync::SyncState,
@@ -698,7 +732,7 @@ struct Inner {
     mesh_proxy_suspended: AtomicBool,
     mesh_takeover_requested: AtomicBool,
     exit_policy_revision: AtomicU64,
-    rt: Runtime,
+    rt: ServiceRuntime,
     shutdown: Once,
     shutting_down: AtomicBool,
     subs: RwLock<Vec<Subscription>>,
@@ -824,12 +858,7 @@ impl AppService {
         if std::env::var_os("XROSE_DEBUG").is_some() {
             eprintln!("[debug] proxy backend detected");
         }
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .thread_name("xrose-worker")
-            .build()
-            .map_err(|e| Error::other(format!("无法创建异步运行时：{e}")))?;
+        let rt = ServiceRuntime::new()?;
 
         let mesh = crate::mesh::controller::MeshController::new(paths.clone(), store.clone())?;
         let mesh_peer_prefs = mesh_tools::load_peer_prefs(&store);
@@ -11985,5 +12014,36 @@ proxy-groups:
                 .p50_ms
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn service_runtime_can_be_dropped_by_its_own_worker() {
+        let runtime = ServiceRuntime::new().unwrap();
+        let handle = runtime.handle().clone();
+        let task = handle.spawn(async move { drop(runtime) });
+        tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .expect("runtime shutdown stalled")
+            .expect("worker panicked during shutdown");
+    }
+
+    #[tokio::test]
+    async fn service_runtime_dropped_in_another_runtime_cancels_pending_tasks() {
+        let runtime = ServiceRuntime::new().unwrap();
+        let pending = runtime.spawn(std::future::pending::<()>());
+        drop(runtime);
+        let error = tokio::time::timeout(std::time::Duration::from_secs(5), pending)
+            .await
+            .expect("task still running after shutdown")
+            .unwrap_err();
+        assert!(error.is_cancelled());
+    }
+
+    #[test]
+    fn service_runtime_waits_for_task_cleanup_outside_tokio() {
+        let runtime = ServiceRuntime::new().unwrap();
+        let pending = runtime.spawn(std::future::pending::<()>());
+        drop(runtime);
+        assert!(pending.is_finished());
     }
 }
