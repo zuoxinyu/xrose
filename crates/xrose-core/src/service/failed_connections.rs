@@ -227,74 +227,72 @@ impl AppService {
                 ));
             }
         }
-        let (work_mode, outbound_label, applied_entries, rules_saved, prepared_mesh) = {
-            let _write_lock = crate::mcp::owner::DirectoryWriteLock::acquire(&self.inner.paths)?;
-            let mut model = self.inner.model.write();
-            let mut next = model.clone();
-            let prepared_mesh = if action.kind == RouteActionKind::Mesh {
-                self.prepare_mesh_route_for_model(&mut next, None, &mut action)?
-            } else {
-                action.mesh_exit = None;
-                None
-            };
-            let outbound_label = match action.kind {
-                RouteActionKind::Proxy => {
-                    if let Some(group_id) = &action.group {
-                        let Some(group) = next.group(group_id).filter(|g| g.enabled) else {
-                            return Err(Error::config("所选出站组已不存在或已停用，请重新选择"));
-                        };
-                        group.name.clone()
+        let (work_mode, outbound_label, applied_entries, rules_saved, prepared_mesh) = self
+            .edit_model(
+                &[ConfigSubdomain::Routing, ConfigSubdomain::Nodes],
+                |next| {
+                    let prepared_mesh = if action.kind == RouteActionKind::Mesh {
+                        self.prepare_mesh_route_for_model(next, None, &mut action)?
                     } else {
-                        "默认出站组".to_owned()
+                        action.mesh_exit = None;
+                        None
+                    };
+                    let outbound_label = match action.kind {
+                        RouteActionKind::Proxy => {
+                            if let Some(group_id) = &action.group {
+                                let Some(group) = next.group(group_id).filter(|g| g.enabled) else {
+                                    return Err(Error::config(
+                                        "所选出站组已不存在或已停用，请重新选择",
+                                    ));
+                                };
+                                group.name.clone()
+                            } else {
+                                "默认出站组".to_owned()
+                            }
+                        }
+                        RouteActionKind::Mesh => action
+                            .mesh_exit
+                            .as_ref()
+                            .map(|t| t.name.clone())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| "组网出口".to_owned()),
+                        RouteActionKind::Direct => "直连".to_owned(),
+                        RouteActionKind::Block => "阻止".to_owned(),
+                    };
+                    let mut applied_entries = Vec::with_capacity(specs.len());
+                    let mut inserted_rules = Vec::with_capacity(specs.len());
+                    for (expr, matchers) in specs {
+                        let rule = RouteRule::new(
+                            rule_name_for_expression(&expr),
+                            matchers.clone(),
+                            action.clone(),
+                        );
+                        inserted_rules.push(rule);
+                        applied_entries.push((
+                            matchers,
+                            AppliedRuleSummary {
+                                expression: expr,
+                                action: action.clone(),
+                                outbound_label: outbound_label.clone(),
+                            },
+                        ));
                     }
-                }
-                RouteActionKind::Mesh => action
-                    .mesh_exit
-                    .as_ref()
-                    .map(|t| t.name.clone())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "组网出口".to_owned()),
-                RouteActionKind::Direct => "直连".to_owned(),
-                RouteActionKind::Block => "阻止".to_owned(),
-            };
-            let mut applied_entries = Vec::with_capacity(specs.len());
-            let mut inserted_rules = Vec::with_capacity(specs.len());
-            for (expr, matchers) in specs {
-                let rule = RouteRule::new(
-                    rule_name_for_expression(&expr),
-                    matchers.clone(),
-                    action.clone(),
-                );
-                inserted_rules.push(rule);
-                applied_entries.push((
-                    matchers,
-                    AppliedRuleSummary {
-                        expression: expr,
-                        action: action.clone(),
-                        outbound_label: outbound_label.clone(),
-                    },
-                ));
-            }
-            let rules_saved = inserted_rules.len();
-            next.routing.upsert_diagnostic_rules(inserted_rules);
-            next.updated_at = now_unix();
-            let profile = self.inner.store.save_active_profile(&next)?;
-            {
-                let mut rev = self.inner.revisions.write();
-                rev.profile_id = Some(profile.clone());
-                rev.bump(&[ConfigSubdomain::Routing, ConfigSubdomain::Nodes]);
-            }
-            *self.inner.active_profile.write() = Some(profile);
-            let mode = next.work_mode;
-            *model = next;
-            (
-                mode,
-                outbound_label,
-                applied_entries,
-                rules_saved,
-                prepared_mesh,
-            )
-        };
+                    let rules_saved = inserted_rules.len();
+                    next.routing.upsert_diagnostic_rules(inserted_rules);
+                    next.updated_at = now_unix();
+                    let mode = next.work_mode;
+                    Ok((
+                        true,
+                        (
+                            mode,
+                            outbound_label,
+                            applied_entries,
+                            rules_saved,
+                            prepared_mesh,
+                        ),
+                    ))
+                },
+            )?;
 
         let records_marked = {
             let mut tracker = self.inner.failed_connections.lock();

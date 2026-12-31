@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use super::{AppService, ToastLevel};
+use super::{AppService, ConfigSubdomain, ToastLevel};
 use crate::config_import::{
     self, ConfigImportSummary, ConfigImportView, ImportMode, ImportOptions, ImportResult,
     PreparedConfigImport,
@@ -87,49 +87,52 @@ impl AppService {
             return Err(Error::config("当前配置已切换，请重新预览后导入"));
         }
         let profile_id = active_profile.ok_or_else(|| Error::config("未找到当前配置档，请重试"))?;
-        let _write_lock = crate::mcp::owner::DirectoryWriteLock::acquire(&self.inner.paths)?;
 
-        let mut model_guard = self.inner.model.write();
-        let mut subs_guard = self.inner.subs.write();
+        let (result, removed_node_ids, model_changed, subs_changed) =
+            self.commit_persisted_model(|current_model| {
+                let mut subs_guard = self.inner.subs.write();
 
-        let mut next_model = model_guard.clone();
-        let mut next_subs = subs_guard.clone();
-        let result = prepared.apply(&mut next_model, &mut next_subs, options)?;
+                let mut next_model = current_model.clone();
+                let mut next_subs = subs_guard.clone();
+                let result = prepared.apply(&mut next_model, &mut next_subs, options)?;
 
-        let model_changed = next_model != *model_guard;
-        let subs_changed = next_subs != *subs_guard;
-        let replace_subs = options.mode == ImportMode::Replace
-            && options
-                .sections
-                .contains(&config_import::ImportSection::Subscriptions);
+                let model_changed = next_model != *current_model;
+                let subs_changed = next_subs != *subs_guard;
+                let replace_subs = options.mode == ImportMode::Replace
+                    && options
+                        .sections
+                        .contains(&config_import::ImportSection::Subscriptions);
 
-        if model_changed || subs_changed {
-            self.inner.store.commit_config_import(
-                &profile_id,
-                model_changed.then_some(&next_model),
-                subs_changed.then_some((&next_subs, replace_subs)),
-            )?;
-        }
+                if model_changed || subs_changed {
+                    self.inner.store.commit_config_import(
+                        &profile_id,
+                        model_changed.then_some(&next_model),
+                        subs_changed.then_some((&next_subs, replace_subs)),
+                    )?;
+                }
 
-        let removed_node_ids: Vec<String> = if model_changed {
-            let next_ids: BTreeSet<&str> = next_model.nodes.iter().map(|n| n.id.as_str()).collect();
-            model_guard
-                .nodes
-                .iter()
-                .filter(|n| !next_ids.contains(n.id.as_str()))
-                .map(|n| n.id.clone())
-                .collect()
-        } else {
-            Vec::new()
-        };
+                let removed_node_ids: Vec<String> = if model_changed {
+                    let next_ids: BTreeSet<&str> =
+                        next_model.nodes.iter().map(|n| n.id.as_str()).collect();
+                    current_model
+                        .nodes
+                        .iter()
+                        .filter(|n| !next_ids.contains(n.id.as_str()))
+                        .map(|n| n.id.clone())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
 
-        *model_guard = next_model;
-        *subs_guard = next_subs;
-        drop(subs_guard);
-        if model_changed {
-            self.inner.revisions.write().bump_all_profile();
-        }
-        drop(model_guard);
+                *subs_guard = next_subs;
+                drop(subs_guard);
+
+                let next = model_changed.then(|| (next_model, ConfigSubdomain::ALL.to_vec()));
+                Ok((
+                    next,
+                    (result, removed_node_ids, model_changed, subs_changed),
+                ))
+            })?;
         if subs_changed {
             self.bump_subscriptions_revision();
         }

@@ -105,11 +105,12 @@ mod tests {
         let (service, _dir) = make_service();
         let hk = vless("HK-Entry", "203.0.113.10");
         let us = vless("US-Exit", "203.0.113.20");
-        {
-            let mut model = service.inner.model.write();
-            model.add_nodes([hk.clone(), us.clone()]);
-        }
-        service.persist_model().unwrap();
+        service
+            .save_model_change(|model| {
+                model.add_nodes([hk.clone(), us.clone()]);
+                Ok(true)
+            })
+            .unwrap();
 
         let chain = service
             .save_proxy_chain(

@@ -1,5 +1,5 @@
 //! Configurations are shared by explicit, expiring offers and committed after review.
-use super::{AppService, ToastLevel, mesh_discovery::Target};
+use super::{AppService, ConfigSubdomain, ToastLevel, mesh_discovery::Target};
 use crate::{
     Error, Result,
     mesh::{
@@ -393,57 +393,54 @@ impl AppService {
             .filter(|n| !matches!(n.phase, MeshPhase::Disconnected | MeshPhase::Failed))
             .map(|n| n.profile_id)
             .collect();
-        let _write_lock = crate::mcp::owner::DirectoryWriteLock::acquire(&self.inner.paths)?;
-        if self.inner.active_profile.read().as_ref() != Some(&plan.active)
-            || !self
-                .inner
-                .mesh_sync
-                .pending
-                .lock()
-                .as_ref()
-                .is_some_and(|p| Arc::ptr_eq(p, &plan))
-        {
-            return Err(Error::config("预览已失效，请重新接收配置"));
-        }
-        let mut model = self.inner.model.write();
-        let mut subs = self.inner.subs.write();
-        let mut mesh = self.inner.mesh.profiles.write();
-        let current = Bundle::local(&model, &subs, &mesh);
-        if current != plan.baseline {
-            return Err(Error::config("本机配置已更改，请重新接收并核对差异"));
-        }
-        if plan
-            .view
-            .rows
-            .iter()
-            .any(|r| keys.contains(&r.key) && r.difference == Difference::Identical)
-        {
-            return Err(Error::config("相同项目无需合并"));
-        }
-        let (mut m, mut s, mut n) = (model.clone(), subs.clone(), mesh.clone());
-        plan.incoming
-            .merge(keys, &mut m, &mut s, &mut n, &active_mesh)?;
-        let changed = m != *model;
-        if changed {
-            m.updated_at = crate::util::now_unix();
-        }
-        let subs_changed = s != *subs;
-        let mesh_changed = n != *mesh;
-        self.inner.store.commit_mesh_sync(
-            &plan.active,
-            changed.then_some(&m),
-            (&subs, &s),
-            (&mesh, &n),
-        )?;
-        *model = m;
-        *subs = s;
-        *mesh = n;
-        drop(mesh);
-        drop(subs);
-        if changed {
-            self.inner.revisions.write().bump_all_profile();
-        }
-        drop(model);
+        let (changed, subs_changed, mesh_changed) = self.commit_persisted_model(|model| {
+            if self.inner.active_profile.read().as_ref() != Some(&plan.active)
+                || !self
+                    .inner
+                    .mesh_sync
+                    .pending
+                    .lock()
+                    .as_ref()
+                    .is_some_and(|p| Arc::ptr_eq(p, &plan))
+            {
+                return Err(Error::config("预览已失效，请重新接收配置"));
+            }
+            let mut subs = self.inner.subs.write();
+            let mut mesh = self.inner.mesh.profiles.write();
+            let current = Bundle::local(model, &subs, &mesh);
+            if current != plan.baseline {
+                return Err(Error::config("本机配置已更改，请重新接收并核对差异"));
+            }
+            if plan
+                .view
+                .rows
+                .iter()
+                .any(|r| keys.contains(&r.key) && r.difference == Difference::Identical)
+            {
+                return Err(Error::config("相同项目无需合并"));
+            }
+            let (mut m, mut s, mut n) = (model.clone(), subs.clone(), mesh.clone());
+            plan.incoming
+                .merge(keys, &mut m, &mut s, &mut n, &active_mesh)?;
+            let changed = m != *model;
+            if changed {
+                m.updated_at = crate::util::now_unix();
+            }
+            let subs_changed = s != *subs;
+            let mesh_changed = n != *mesh;
+            self.inner.store.commit_mesh_sync(
+                &plan.active,
+                changed.then_some(&m),
+                (&subs, &s),
+                (&mesh, &n),
+            )?;
+            *subs = s;
+            *mesh = n;
+            drop(mesh);
+            drop(subs);
+            let next = changed.then(|| (m, ConfigSubdomain::ALL.to_vec()));
+            Ok((next, (changed, subs_changed, mesh_changed)))
+        })?;
         if subs_changed {
             self.bump_subscriptions_revision();
         }
@@ -571,7 +568,9 @@ mod tests {
             Bundle::capture(&changed, &[], &[], &[Category::Nodes].into()),
         );
         assert_eq!(diff.rows[0].difference, Difference::Conflict);
-        service.inner.model.write().node_mut(&node.id).unwrap().name = "concurrent".into();
+        service.with_model_for_test(|model| {
+            model.node_mut(&node.id).unwrap().name = "concurrent".into();
+        });
         assert!(
             service
                 .commit_mesh_review(&diff.id, &[diff.rows[0].key.clone()].into())

@@ -3,12 +3,12 @@
 //! All mutations to `Inner::model` must go through this module so disk
 //! persistence succeeds before the updated model and revisions are published.
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::model::AppModel;
 use crate::settings::Settings;
 use crate::util::now_unix;
 
-use super::{AppService, ConfigSubdomain, ProfileRevisions};
+use super::{AppService, ConfigSubdomain, ProfileRevisions, ToastLevel};
 
 impl AppService {
     /// Applies `change` to a copy, persists the active profile, then publishes.
@@ -59,6 +59,21 @@ impl AppService {
         }
         drop(current);
         Ok(value)
+    }
+
+    /// Profile switch/create: caller has already persisted `model` and the
+    /// active-profile row.
+    pub(crate) fn publish_profile(&self, id: String, model: AppModel) {
+        *self.inner.model.write() = model;
+        self.inner
+            .revisions
+            .write()
+            .switch_profile(Some(id.clone()));
+        *self.inner.active_profile.write() = Some(id);
+    }
+
+    pub(crate) fn toast_save_error(&self, err: &Error) {
+        self.toast(ToastLevel::Error, format!("保存配置失败：{err}"));
     }
 
     /// Publish only after durable storage succeeds; failed edits keep the old snapshot.

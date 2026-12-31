@@ -1608,36 +1608,6 @@ impl AppService {
         self.inner.revisions.write().bump_mesh();
     }
 
-    pub(crate) fn persist_model_domains(&self, domains: &[ConfigSubdomain]) -> Result<()> {
-        let _write_lock = crate::mcp::owner::DirectoryWriteLock::acquire(&self.inner.paths)?;
-        let model = {
-            let mut guard = self.inner.model.write();
-            guard.ensure_stable_ids();
-            guard.clone()
-        };
-        match self.inner.store.save_active_profile(&model) {
-            Ok(id) => {
-                {
-                    let mut rev = self.inner.revisions.write();
-                    rev.profile_id = Some(id.clone());
-                    if !domains.is_empty() {
-                        rev.bump(domains);
-                    }
-                }
-                *self.inner.active_profile.write() = Some(id);
-                Ok(())
-            }
-            Err(err) => {
-                self.toast(ToastLevel::Error, format!("保存配置失败：{err}"));
-                Err(err)
-            }
-        }
-    }
-
-    fn persist_model(&self) -> Result<()> {
-        self.persist_model_domains(&ConfigSubdomain::ALL)
-    }
-
     pub fn move_rule_to(
         &self,
         id: &str,
@@ -1664,12 +1634,25 @@ impl AppService {
         Ok(changed)
     }
 
-    fn sync_model_settings(&self) -> bool {
-        let settings = self.inner.settings.read().clone();
-        let mut model = self.inner.model.write();
-        let before = model.inbounds.clone();
-        settings.sync_inbounds(&mut model);
-        model.inbounds != before
+    fn sync_model_settings(&self, always_save: bool) -> Result<bool> {
+        let settings = self.settings();
+        let changed = self.edit_model(
+            if always_save {
+                &[]
+            } else {
+                &[ConfigSubdomain::Inbounds]
+            },
+            |model| {
+                let before = model.inbounds.clone();
+                settings.sync_inbounds(model);
+                let changed = model.inbounds != before;
+                Ok((changed || always_save, changed))
+            },
+        )?;
+        if always_save && changed {
+            self.bump_revisions(&[ConfigSubdomain::Inbounds]);
+        }
+        Ok(changed)
     }
 
     pub(crate) fn save_settings(&self, settings: &Settings) -> Result<()> {
@@ -1750,18 +1733,15 @@ impl AppService {
         };
         let mut model = profile.model;
         self.inner.mesh.sync_outbounds(&mut model);
-        *self.inner.model.write() = model;
-        self.inner
-            .revisions
-            .write()
-            .switch_profile(Some(id.to_string()));
-        *self.inner.active_profile.write() = Some(id.to_string());
         self.inner.store.set_active_profile(id)?;
+        self.publish_profile(id.to_string(), model);
         self.inner.validation.write().take();
         self.inner.compiled.write().take();
         self.inner.compiled_json.write().take();
         *self.inner.reload.lock() = Default::default();
-        self.sync_model_settings();
+        if let Err(err) = self.sync_model_settings(false) {
+            self.toast_save_error(&err);
+        }
         self.refresh_doctor();
         self.refresh_profiles();
         self.finish_idle_mode_switch();
@@ -1794,13 +1774,10 @@ impl AppService {
         self.inner.mesh.sync_outbounds(&mut model);
         let id = self.inner.store.save_profile(&model)?;
         self.inner.store.set_active_profile(&id)?;
-        *self.inner.model.write() = model;
-        self.inner
-            .revisions
-            .write()
-            .switch_profile(Some(id.clone()));
-        *self.inner.active_profile.write() = Some(id);
-        self.sync_model_settings();
+        self.publish_profile(id, model);
+        if let Err(err) = self.sync_model_settings(false) {
+            self.toast_save_error(&err);
+        }
         self.refresh_profiles();
         self.finish_idle_mode_switch();
         self.schedule_exit_gateway_refresh();
@@ -1833,12 +1810,14 @@ impl AppService {
 
     pub fn rename_profile(&self, name: impl Into<String>) {
         let name = name.into();
-        {
-            let mut model = self.inner.model.write();
+        if let Err(err) = self.save_model_change_domains(&[], |model| {
             model.name = name;
             model.updated_at = now_unix();
+            Ok(true)
+        }) {
+            self.toast_save_error(&err);
+            return;
         }
-        let _ = self.persist_model_domains(&[]);
         self.refresh_profiles();
     }
 
@@ -3242,34 +3221,25 @@ impl AppService {
             return Err(Error::config("请在组网配置中编辑出口节点"));
         }
         // An existing node remains editable when the selected core cannot run its protocol.
-        let _write_lock = crate::mcp::owner::DirectoryWriteLock::acquire(&self.inner.paths)?;
-        let mut model = self.inner.model.write();
-        let original = model
-            .node(node_id)
-            .ok_or_else(|| Error::other("节点不存在，请刷新后重试"))?;
-        let node = draft.apply_to(original, CoreKind::SingBox)?;
-        let fingerprint = node.fingerprint();
-        if model
-            .nodes
-            .iter()
-            .any(|n| n.id != node_id && n.fingerprint() == fingerprint)
-        {
-            return Err(Error::other(
-                "已存在相同节点（协议 / 地址 / 端口 / 凭据一致）",
-            ));
-        }
-        let mut next = model.clone();
-        *next.node_mut(node_id).expect("node was found above") = node;
-        next.updated_at = now_unix();
-        let profile_id = self.inner.store.save_active_profile(&next)?;
-        *model = next;
-        {
-            let mut rev = self.inner.revisions.write();
-            rev.profile_id = Some(profile_id.clone());
-            rev.bump(&[ConfigSubdomain::Nodes]);
-        }
-        *self.inner.active_profile.write() = Some(profile_id);
-        drop(model);
+        self.edit_model(&[ConfigSubdomain::Nodes], |model| {
+            let original = model
+                .node(node_id)
+                .ok_or_else(|| Error::other("节点不存在，请刷新后重试"))?;
+            let node = draft.apply_to(original, CoreKind::SingBox)?;
+            let fingerprint = node.fingerprint();
+            if model
+                .nodes
+                .iter()
+                .any(|n| n.id != node_id && n.fingerprint() == fingerprint)
+            {
+                return Err(Error::other(
+                    "已存在相同节点（协议 / 地址 / 端口 / 凭据一致）",
+                ));
+            }
+            *model.node_mut(node_id).expect("node was found above") = node;
+            model.updated_at = now_unix();
+            Ok((true, ()))
+        })?;
         self.inner.latency.write().remove(node_id);
         if let Err(err) = self.inner.store.remove_latency(node_id) {
             self.toast(ToastLevel::Warning, format!("清除节点测速缓存失败：{err}"));
@@ -3281,15 +3251,11 @@ impl AppService {
     }
 
     pub fn move_node_to(&self, node_id: &str, target_id: &str) {
-        let moved = self.inner.model.write().move_node_to(node_id, target_id);
-        if moved {
-            if let Err(err) =
-                self.persist_model_domains(&[ConfigSubdomain::Nodes, ConfigSubdomain::Groups])
-            {
-                self.toast(ToastLevel::Error, format!("保存节点顺序失败：{err}"));
-                return;
-            }
-            self.mark_dirty();
+        if let Err(err) = self.commit_model_change_domains(
+            &[ConfigSubdomain::Nodes, ConfigSubdomain::Groups],
+            |model| Ok(model.move_node_to(node_id, target_id)),
+        ) {
+            self.toast(ToastLevel::Error, format!("保存节点顺序失败：{err}"));
         }
     }
 
@@ -3337,78 +3303,61 @@ impl AppService {
             return;
         }
         let settings = self.settings();
-        let (node, group_tag, mode_changed, filtered_entry_changed) = {
-            let Ok(_write_lock) = crate::mcp::owner::DirectoryWriteLock::acquire(&self.inner.paths)
-            else {
-                return;
-            };
-            let mut current = self.inner.model.write();
-            let Some(group) = current.group(group_id).filter(|g| {
-                g.enabled && g.manually_selectable() && g.members.iter().any(|id| id == node_id)
-            }) else {
-                return;
-            };
-            let Some(node) = current
-                .node(node_id)
-                .filter(|n| current.node_usable_with(n, settings.core))
-            else {
-                return;
-            };
-            let mode_changed = current.work_mode != WorkMode::Proxy;
-            let filtered_entry_changed = settings.core == CoreKind::SingBox
-                && current
-                    .nodes
-                    .iter()
-                    .any(|n| n.enabled && current.needs_filtered_chain_entry(n, group));
-            let live_mismatch = settings.core == CoreKind::SingBox
-                && self.is_running()
-                && self
-                    .inner
-                    .proxies
-                    .read()
-                    .get(&group.tag())
-                    .and_then(|p| p.now.as_deref())
-                    .is_some_and(|now| now != node.outbound_tag());
-            let selection = (
-                node.clone(),
-                group.tag(),
-                mode_changed,
-                filtered_entry_changed,
-            );
-            let mut next = current.clone();
-            let selection_changed = next.select_node(group_id, node_id);
-            if !selection_changed && !mode_changed {
-                if !live_mismatch {
-                    return;
+        let (node, group_tag, mode_changed, filtered_entry_changed) =
+            match self.edit_model(&[ConfigSubdomain::NodeSelection], |next| {
+                let Some(group) = next.group(group_id).filter(|g| {
+                    g.enabled && g.manually_selectable() && g.members.iter().any(|id| id == node_id)
+                }) else {
+                    return Ok((false, None));
+                };
+                let Some(node) = next
+                    .node(node_id)
+                    .filter(|n| next.node_usable_with(n, settings.core))
+                else {
+                    return Ok((false, None));
+                };
+                let mode_changed = next.work_mode != WorkMode::Proxy;
+                let filtered_entry_changed = settings.core == CoreKind::SingBox
+                    && next
+                        .nodes
+                        .iter()
+                        .any(|n| n.enabled && next.needs_filtered_chain_entry(n, group));
+                let live_mismatch = settings.core == CoreKind::SingBox
+                    && self.is_running()
+                    && self
+                        .inner
+                        .proxies
+                        .read()
+                        .get(&group.tag())
+                        .and_then(|p| p.now.as_deref())
+                        .is_some_and(|now| now != node.outbound_tag());
+                let selection = (
+                    node.clone(),
+                    group.tag(),
+                    mode_changed,
+                    filtered_entry_changed,
+                );
+                let selection_changed = next.select_node(group_id, node_id);
+                if !selection_changed && !mode_changed {
+                    if !live_mismatch {
+                        return Ok((false, None));
+                    }
+                    return Ok((false, Some(selection)));
                 }
-            } else {
                 next.work_mode = WorkMode::Proxy;
                 next.updated_at = now_unix();
-                match self.inner.store.save_active_profile(&next) {
-                    Ok(profile) => {
-                        *current = next;
-                        {
-                            let mut rev = self.inner.revisions.write();
-                            rev.profile_id = Some(profile.clone());
-                            if mode_changed {
-                                rev.bump(&[
-                                    ConfigSubdomain::NodeSelection,
-                                    ConfigSubdomain::WorkMode,
-                                ]);
-                            } else {
-                                rev.bump(&[ConfigSubdomain::NodeSelection]);
-                            }
-                        }
-                        *self.inner.active_profile.write() = Some(profile);
-                    }
-                    Err(error) => {
-                        self.toast(ToastLevel::Error, format!("保存节点选择失败：{error}"));
-                        return;
-                    }
+                Ok((true, Some(selection)))
+            }) {
+                Ok(Some(selection)) => selection,
+                Ok(None) => return,
+                Err(error) => {
+                    self.toast(ToastLevel::Error, format!("保存节点选择失败：{error}"));
+                    return;
                 }
-            }
-            selection
-        };
+            };
+        if mode_changed {
+            self.bump_revisions(&[ConfigSubdomain::WorkMode]);
+        }
 
         if !self.is_running() {
             if mode_changed {
@@ -3513,26 +3462,38 @@ impl AppService {
     }
 
     pub fn delete_node(&self, node_id: &str) {
-        {
-            let mut model = self.inner.model.write();
-            let refs = model.node_chain_references(node_id);
-            if let Some(chain) = refs.first() {
-                self.toast(
-                    ToastLevel::Warning,
-                    format!(
-                        "该节点正被代理链“{}”引用，请先修改或删除对应代理链",
-                        chain.name
-                    ),
-                );
+        let mut blocked_chain = None;
+        match self.edit_model(
+            &[
+                ConfigSubdomain::Nodes,
+                ConfigSubdomain::Groups,
+                ConfigSubdomain::NodeSelection,
+            ],
+            |model| {
+                let refs = model.node_chain_references(node_id);
+                if let Some(chain) = refs.first() {
+                    blocked_chain = Some(chain.name.clone());
+                    return Ok((false, false));
+                }
+                let removed = model.remove_node(node_id);
+                Ok((removed, removed))
+            },
+        ) {
+            Ok(false) => {
+                if let Some(chain_name) = blocked_chain {
+                    self.toast(
+                        ToastLevel::Warning,
+                        format!("该节点正被代理链“{chain_name}”引用，请先修改或删除对应代理链"),
+                    );
+                }
                 return;
             }
-            model.remove_node(node_id);
+            Ok(true) => {}
+            Err(err) => {
+                self.toast_save_error(&err);
+                return;
+            }
         }
-        let _ = self.persist_model_domains(&[
-            ConfigSubdomain::Nodes,
-            ConfigSubdomain::Groups,
-            ConfigSubdomain::NodeSelection,
-        ]);
         self.inner.latency.write().remove(node_id);
         self.remove_health_targets(&[node_id.to_owned()]);
         self.refresh_doctor();
@@ -3544,24 +3505,38 @@ impl AppService {
             return;
         }
         let deleting: BTreeSet<&str> = node_ids.iter().map(String::as_str).collect();
-        let mut removed = Vec::new();
-        let mut skipped_by_chain = 0usize;
-        {
-            let mut model = self.inner.model.write();
-            for id in node_ids {
-                let referenced_by_kept_chain = model
-                    .node_chain_references(id)
-                    .iter()
-                    .any(|chain| !deleting.contains(chain.id.as_str()));
-                if referenced_by_kept_chain {
-                    skipped_by_chain += 1;
-                    continue;
+        let (removed, skipped_by_chain) = match self.edit_model(
+            &[
+                ConfigSubdomain::Nodes,
+                ConfigSubdomain::Groups,
+                ConfigSubdomain::NodeSelection,
+            ],
+            |model| {
+                let mut removed = Vec::new();
+                let mut skipped_by_chain = 0usize;
+                for id in node_ids {
+                    let referenced_by_kept_chain = model
+                        .node_chain_references(id)
+                        .iter()
+                        .any(|chain| !deleting.contains(chain.id.as_str()));
+                    if referenced_by_kept_chain {
+                        skipped_by_chain += 1;
+                        continue;
+                    }
+                    if model.remove_node(id) {
+                        removed.push(id.clone());
+                    }
                 }
-                if model.remove_node(id) {
-                    removed.push(id.clone());
-                }
+                let changed = !removed.is_empty();
+                Ok((changed, (removed, skipped_by_chain)))
+            },
+        ) {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                self.toast_save_error(&err);
+                return;
             }
-        }
+        };
         if skipped_by_chain > 0 {
             self.toast(
                 ToastLevel::Warning,
@@ -3573,11 +3548,6 @@ impl AppService {
         if removed.is_empty() {
             return;
         }
-        let _ = self.persist_model_domains(&[
-            ConfigSubdomain::Nodes,
-            ConfigSubdomain::Groups,
-            ConfigSubdomain::NodeSelection,
-        ]);
         {
             let mut lat = self.inner.latency.write();
             for id in &removed {
@@ -3590,19 +3560,21 @@ impl AppService {
     }
 
     pub fn select_group_kind(&self, group_id: &str, kind: crate::model::GroupKind) {
-        {
-            let mut model = self.inner.model.write();
-            let Some(group) = model.group_mut(group_id) else {
-                return;
-            };
-            group.kind = kind;
-            if group.switch_policy.mode == crate::model::SwitchMode::Off {
-                group.switch_policy.mode = crate::model::SwitchMode::GroupDefault;
-            }
+        if let Err(err) = self.commit_model_change_domains(
+            &[ConfigSubdomain::Groups, ConfigSubdomain::NodeSelection],
+            |model| {
+                let Some(group) = model.group_mut(group_id) else {
+                    return Ok(false);
+                };
+                group.kind = kind;
+                if group.switch_policy.mode == crate::model::SwitchMode::Off {
+                    group.switch_policy.mode = crate::model::SwitchMode::GroupDefault;
+                }
+                Ok(true)
+            },
+        ) {
+            self.toast_save_error(&err);
         }
-        let _ =
-            self.persist_model_domains(&[ConfigSubdomain::Groups, ConfigSubdomain::NodeSelection]);
-        self.mark_dirty();
     }
 
     pub fn export_links(&self, node_ids: &[String]) -> String {
@@ -4510,12 +4482,8 @@ impl AppService {
         }
         let seq = self.inner.apply_seq.fetch_add(1, Ordering::SeqCst) + 1;
         self.inner.last_start_failed.store(false, Ordering::Relaxed);
-        let inbounds_changed = self.sync_model_settings();
-        if let Err(err) = self.persist_model_domains(if inbounds_changed {
-            &[ConfigSubdomain::Inbounds]
-        } else {
-            &[]
-        }) {
+        if let Err(err) = self.sync_model_settings(true) {
+            self.toast_save_error(&err);
             self.inner.last_start_failed.store(true, Ordering::Relaxed);
             self.finish_apply_task(seq, false, false, false, false, Some(err.to_string()));
             return;
@@ -4865,12 +4833,8 @@ impl AppService {
         let Some(seq) = self.claim_config_apply(automatic) else {
             return;
         };
-        let inbounds_changed = self.sync_model_settings();
-        if let Err(err) = self.persist_model_domains(if inbounds_changed {
-            &[ConfigSubdomain::Inbounds]
-        } else {
-            &[]
-        }) {
+        if let Err(err) = self.sync_model_settings(true) {
+            self.toast_save_error(&err);
             self.finish_apply_task(seq, false, false, false, false, Some(err.to_string()));
             return;
         }
@@ -5058,7 +5022,10 @@ impl AppService {
         if self.is_busy("validate") {
             return;
         }
-        self.sync_model_settings();
+        if let Err(err) = self.sync_model_settings(false) {
+            self.toast_save_error(&err);
+            return;
+        }
         self.set_busy("validate", true);
         let service = self.clone();
         self.spawn(async move {
@@ -5206,8 +5173,9 @@ impl AppService {
             || new.tun_enabled != old.tun_enabled
             || new.tun_strict_route != old.tun_strict_route
         {
-            self.sync_model_settings();
-            let _ = self.persist_model();
+            if let Err(err) = self.sync_model_settings(false) {
+                self.toast_save_error(&err);
+            }
         }
         if new.autostart != old.autostart {
             let service = self.clone();
@@ -5315,13 +5283,13 @@ impl AppService {
     // ------------------------------------------------------------------
 
     pub fn set_route_preset(&self, preset: RoutePreset) {
-        {
-            let mut model = self.inner.model.write();
+        if let Err(err) = self.commit_model_change_domains(&[ConfigSubdomain::Routing], |model| {
             model.apply_preset(preset);
             model.updated_at = now_unix();
+            Ok(true)
+        }) {
+            self.toast_save_error(&err);
         }
-        let _ = self.persist_model_domains(&[ConfigSubdomain::Routing]);
-        self.mark_dirty();
     }
 
     /// Quick routing switch used by the tray, applying through a validated restart.
@@ -5419,15 +5387,15 @@ impl AppService {
     }
 
     pub fn delete_rule(&self, rule_id: &str) {
-        {
-            let mut model = self.inner.model.write();
+        if let Err(err) = self.commit_model_change_domains(&[ConfigSubdomain::Routing], |model| {
             model.routing.rules.retain(|r| r.id != rule_id);
             for group in &mut model.routing.rule_groups {
                 group.rules.retain(|r| r.id != rule_id);
             }
+            Ok(true)
+        }) {
+            self.toast_save_error(&err);
         }
-        let _ = self.persist_model_domains(&[ConfigSubdomain::Routing]);
-        self.mark_dirty();
     }
 
     pub fn set_rule_enabled(&self, rule_id: &str, enabled: bool) {
@@ -5469,27 +5437,27 @@ impl AppService {
         if name.is_empty() {
             return Err(Error::config("请填写规则分组名称"));
         }
-        let mut model = self.inner.model.write();
-        let group_id = if let Some(id) = id {
-            let group = model
-                .routing
-                .rule_groups
-                .iter_mut()
-                .find(|g| g.id == id)
-                .ok_or_else(|| Error::config("规则分组不存在"))?;
-            group.name = name.into();
-            id.to_string()
-        } else {
-            let group = crate::model::RouteRuleGroup {
-                name: name.into(),
-                ..Default::default()
+        let group_id = self.edit_model(&[ConfigSubdomain::Routing], |model| {
+            let group_id = if let Some(id) = id {
+                let group = model
+                    .routing
+                    .rule_groups
+                    .iter_mut()
+                    .find(|g| g.id == id)
+                    .ok_or_else(|| Error::config("规则分组不存在"))?;
+                group.name = name.into();
+                id.to_string()
+            } else {
+                let group = crate::model::RouteRuleGroup {
+                    name: name.into(),
+                    ..Default::default()
+                };
+                let id = group.id.clone();
+                model.routing.rule_groups.push(group);
+                id
             };
-            let id = group.id.clone();
-            model.routing.rule_groups.push(group);
-            id
-        };
-        drop(model);
-        self.persist_model_domains(&[ConfigSubdomain::Routing])?;
+            Ok((true, group_id))
+        })?;
         self.mark_dirty();
         Ok(group_id)
     }
@@ -5567,8 +5535,10 @@ impl AppService {
 
     /// Removing a group preserves its rules and individual enabled states.
     pub fn delete_rule_group(&self, id: &str) {
-        let mut model = self.inner.model.write();
-        if let Some(index) = model.routing.rule_groups.iter().position(|g| g.id == id) {
+        if let Err(err) = self.commit_model_change_domains(&[ConfigSubdomain::Routing], |model| {
+            let Some(index) = model.routing.rule_groups.iter().position(|g| g.id == id) else {
+                return Ok(false);
+            };
             let group = model.routing.rule_groups.remove(index);
             model
                 .routing
@@ -5578,10 +5548,10 @@ impl AppService {
                     rule.preset_managed = Some(false);
                     rule
                 }));
+            Ok(true)
+        }) {
+            self.toast_save_error(&err);
         }
-        drop(model);
-        let _ = self.persist_model_domains(&[ConfigSubdomain::Routing]);
-        self.mark_dirty();
     }
 
     pub fn move_rule(&self, id: &str, group_id: Option<&str>, offset: isize) {
@@ -5610,71 +5580,71 @@ impl AppService {
     }
 
     pub fn assign_rule_group(&self, id: &str, group_id: Option<&str>) {
-        let mut model = self.inner.model.write();
-        if group_id.is_some_and(|id| !model.routing.rule_groups.iter().any(|g| g.id == id)) {
-            return;
-        }
-        let mut rule = None;
-        if let Some(index) = model.routing.rules.iter().position(|r| r.id == id) {
-            rule = Some(model.routing.rules.remove(index));
-        } else {
-            for group in &mut model.routing.rule_groups {
-                if let Some(index) = group.rules.iter().position(|r| r.id == id) {
-                    rule = Some(group.rules.remove(index));
-                    break;
+        if let Err(err) = self.commit_model_change_domains(&[ConfigSubdomain::Routing], |model| {
+            if group_id.is_some_and(|id| !model.routing.rule_groups.iter().any(|g| g.id == id)) {
+                return Ok(false);
+            }
+            let mut rule = None;
+            if let Some(index) = model.routing.rules.iter().position(|r| r.id == id) {
+                rule = Some(model.routing.rules.remove(index));
+            } else {
+                for group in &mut model.routing.rule_groups {
+                    if let Some(index) = group.rules.iter().position(|r| r.id == id) {
+                        rule = Some(group.rules.remove(index));
+                        break;
+                    }
                 }
             }
-        }
-        if let Some(mut rule) = rule {
-            if let Some(id) = group_id {
-                rule.preset_managed = Some(false);
-                model
-                    .routing
-                    .rule_groups
-                    .iter_mut()
-                    .find(|g| g.id == id)
-                    .unwrap()
-                    .rules
-                    .push(rule);
-            } else {
-                model.routing.rules.push(rule);
+            if let Some(mut rule) = rule {
+                if let Some(id) = group_id {
+                    rule.preset_managed = Some(false);
+                    model
+                        .routing
+                        .rule_groups
+                        .iter_mut()
+                        .find(|g| g.id == id)
+                        .unwrap()
+                        .rules
+                        .push(rule);
+                } else {
+                    model.routing.rules.push(rule);
+                }
             }
+            Ok(true)
+        }) {
+            self.toast_save_error(&err);
         }
-        drop(model);
-        let _ = self.persist_model_domains(&[ConfigSubdomain::Routing]);
-        self.mark_dirty();
     }
 
     pub fn set_domain_strategy(&self, strategy: crate::model::DomainStrategy) {
-        {
-            let mut model = self.inner.model.write();
+        if let Err(err) = self.commit_model_change_domains(&[ConfigSubdomain::Routing], |model| {
             model.routing.domain_strategy = strategy;
+            Ok(true)
+        }) {
+            self.toast_save_error(&err);
         }
-        let _ = self.persist_model_domains(&[ConfigSubdomain::Routing]);
-        self.mark_dirty();
     }
 
     pub fn set_dns_preset(&self, preset: DnsPreset) {
-        {
-            let mut model = self.inner.model.write();
+        if let Err(err) = self.commit_model_change_domains(&[ConfigSubdomain::Dns], |model| {
             dns::apply_preset(&mut model.dns, preset);
+            Ok(true)
+        }) {
+            self.toast_save_error(&err);
         }
-        let _ = self.persist_model_domains(&[ConfigSubdomain::Dns]);
-        self.mark_dirty();
     }
 
     pub fn set_dns_enabled(&self, enabled: bool) {
-        {
-            let mut model = self.inner.model.write();
+        if let Err(err) = self.commit_model_change_domains(&[ConfigSubdomain::Dns], |model| {
             model.dns.enabled = enabled;
+            Ok(true)
+        }) {
+            self.toast_save_error(&err);
         }
-        let _ = self.persist_model_domains(&[ConfigSubdomain::Dns]);
-        self.mark_dirty();
     }
 
     pub fn set_fake_ip(&self, enabled: bool) {
-        {
-            let mut model = self.inner.model.write();
+        match self.commit_model_change_domains(&[ConfigSubdomain::Dns], |model| {
             model.dns.fake_ip = enabled;
             if enabled && !model.dns.servers.iter().any(|s| s.is_fakeip()) {
                 model.dns.servers.insert(
@@ -5693,17 +5663,17 @@ impl AppService {
                     },
                 );
             }
+            Ok(true)
+        }) {
+            Ok(_) => self.refresh_doctor(),
+            Err(err) => self.toast_save_error(&err),
         }
-        let _ = self.persist_model_domains(&[ConfigSubdomain::Dns]);
-        self.refresh_doctor();
-        self.mark_dirty();
     }
 
     pub fn upsert_dns_server(&self, mut server: crate::model::DnsServer) {
         server.ensure_id();
         server.preset_managed = Some(false);
-        {
-            let mut model = self.inner.model.write();
+        if let Err(err) = self.commit_model_change_domains(&[ConfigSubdomain::Dns], |model| {
             if let Some(existing) = model.dns.servers.iter_mut().find(|s| s.tag == server.tag) {
                 server.id = existing.id.clone();
                 *existing = server;
@@ -5716,9 +5686,10 @@ impl AppService {
                     .unwrap_or(model.dns.servers.len());
                 model.dns.servers.insert(insert_at, server);
             }
+            Ok(true)
+        }) {
+            self.toast_save_error(&err);
         }
-        let _ = self.persist_model_domains(&[ConfigSubdomain::Dns]);
-        self.mark_dirty();
     }
 
     pub fn delete_dns_server(&self, tag: &str) -> Result<()> {
@@ -5739,21 +5710,22 @@ impl AppService {
     }
 
     pub fn set_final_dns(&self, tag: impl Into<String>) {
-        {
-            let mut model = self.inner.model.write();
-            model.dns.final_server = Some(tag.into());
+        let tag = tag.into();
+        if let Err(err) = self.commit_model_change_domains(&[ConfigSubdomain::Dns], |model| {
+            model.dns.final_server = Some(tag);
+            Ok(true)
+        }) {
+            self.toast_save_error(&err);
         }
-        let _ = self.persist_model_domains(&[ConfigSubdomain::Dns]);
-        self.mark_dirty();
     }
 
     pub fn set_hosts(&self, hosts: BTreeMap<String, Vec<String>>) {
-        {
-            let mut model = self.inner.model.write();
+        if let Err(err) = self.commit_model_change_domains(&[ConfigSubdomain::Dns], |model| {
             model.dns.hosts = hosts;
+            Ok(true)
+        }) {
+            self.toast_save_error(&err);
         }
-        let _ = self.persist_model_domains(&[ConfigSubdomain::Dns]);
-        self.mark_dirty();
     }
 
     pub fn set_fake_ip_filter(&self, filters: Vec<String>) -> Result<()> {
@@ -6843,41 +6815,33 @@ impl AppService {
                 "不能阻止 Xrose 或提权助手联网，否则会导致代理与组网异常",
             ));
         }
-        let prepared_mesh = {
-            let _write_lock = crate::mcp::owner::DirectoryWriteLock::acquire(&self.inner.paths)?;
-            let mut model = self.inner.model.write();
-            let mut next = model.clone();
-            let prepared = if action.kind == crate::model::RouteActionKind::Proxy {
-                if let Some(group) = &action.group {
-                    if !next.group(group).is_some_and(|group| group.enabled) {
-                        return Err(Error::config("所选出站组已不存在或已停用，请重新选择"));
+        let prepared_mesh = self.edit_model(
+            &[ConfigSubdomain::Routing, ConfigSubdomain::Nodes],
+            |next| {
+                let prepared = if action.kind == crate::model::RouteActionKind::Proxy {
+                    if let Some(group) = &action.group {
+                        if !next.group(group).is_some_and(|group| group.enabled) {
+                            return Err(Error::config("所选出站组已不存在或已停用，请重新选择"));
+                        }
                     }
-                }
-                action.mesh_exit = None;
-                None
-            } else if action.kind == crate::model::RouteActionKind::Mesh {
-                self.prepare_mesh_route_for_model(&mut next, None, &mut action)?
-            } else {
-                action.group = None;
-                action.mesh_exit = None;
-                None
-            };
-            next.routing.upsert_diagnostic_rules(vec![RouteRule::new(
-                format!("诊断 · {}", target.value(kind)),
-                matchers,
-                action,
-            )]);
-            next.updated_at = now_unix();
-            let profile = self.inner.store.save_active_profile(&next)?;
-            {
-                let mut rev = self.inner.revisions.write();
-                rev.profile_id = Some(profile.clone());
-                rev.bump(&[ConfigSubdomain::Routing, ConfigSubdomain::Nodes]);
-            }
-            *self.inner.active_profile.write() = Some(profile);
-            *model = next;
-            prepared
-        };
+                    action.mesh_exit = None;
+                    None
+                } else if action.kind == crate::model::RouteActionKind::Mesh {
+                    self.prepare_mesh_route_for_model(next, None, &mut action)?
+                } else {
+                    action.group = None;
+                    action.mesh_exit = None;
+                    None
+                };
+                next.routing.upsert_diagnostic_rules(vec![RouteRule::new(
+                    format!("诊断 · {}", target.value(kind)),
+                    matchers,
+                    action,
+                )]);
+                next.updated_at = now_unix();
+                Ok((true, prepared))
+            },
+        )?;
         self.mark_dirty();
         self.apply_prepared_mesh_route(prepared_mesh, true);
         Ok(())
@@ -7050,14 +7014,18 @@ impl AppService {
         if !auto_reconnect {
             self.inner.mesh_reconnect.lock().forget(&id);
         }
-        self.inner
-            .mesh
-            .sync_outbounds(&mut self.inner.model.write());
-        self.persist_model_domains(&[
-            ConfigSubdomain::Nodes,
-            ConfigSubdomain::Groups,
-            ConfigSubdomain::NodeSelection,
-        ])?;
+        self.commit_model_change_domains(
+            &[
+                ConfigSubdomain::Nodes,
+                ConfigSubdomain::Groups,
+                ConfigSubdomain::NodeSelection,
+            ],
+            |model| {
+                let before = model.clone();
+                self.inner.mesh.sync_outbounds(model);
+                Ok(*model != before)
+            },
+        )?;
         self.bump_mesh_revision();
         self.mark_dirty();
         if let Some(enabled) = connect_on_startup {
@@ -7081,10 +7049,14 @@ impl AppService {
         }
         self.inner.mesh_reconnect.lock().forget(id);
         self.inner.mesh_connection_errors.write().remove(id);
-        self.inner
-            .model
-            .write()
-            .remove_node(&format!("mesh-exit-{id}"));
+        self.commit_model_change_domains(
+            &[
+                ConfigSubdomain::Nodes,
+                ConfigSubdomain::Groups,
+                ConfigSubdomain::NodeSelection,
+            ],
+            |model| Ok(model.remove_node(&format!("mesh-exit-{id}"))),
+        )?;
         let peer_prefix = format!("mesh-http:{id}:");
         let mut stale_health = vec![format!("mesh-exit-{id}")];
         stale_health.extend(
@@ -7096,11 +7068,6 @@ impl AppService {
                 .cloned(),
         );
         self.remove_health_targets(&stale_health);
-        self.persist_model_domains(&[
-            ConfigSubdomain::Nodes,
-            ConfigSubdomain::Groups,
-            ConfigSubdomain::NodeSelection,
-        ])?;
         self.bump_mesh_revision();
         self.mark_dirty();
         let mut settings = self.settings();
@@ -7679,7 +7646,8 @@ impl AppService {
             let mesh = tokio::task::spawn_blocking(move || mesh_service.inner.mesh.shutdown());
             let proxy = tokio::task::spawn_blocking(move || proxy_service.close_system_proxy());
             let persist = tokio::task::spawn_blocking(move || {
-                let _ = persist_service.persist_model();
+                let model = persist_service.inner.model.read().clone();
+                let _ = persist_service.inner.store.save_active_profile(&model);
             });
             let gateways = gateways_service.stop_exit_gateways();
             let core_and_stats = async move {
@@ -8337,7 +8305,9 @@ ZmFrZQ==
     #[test]
     fn failed_start_preflight_clears_busy_and_is_retryable_without_downloading() {
         let (service, _dir) = service();
-        service.inner.model.write().work_mode = WorkMode::Proxy;
+        service.with_model_for_test(|model| {
+            model.work_mode = WorkMode::Proxy;
+        });
         for _ in 0..2 {
             service.start_core();
             service.inner.rt.block_on(async {
@@ -8639,13 +8609,9 @@ ZmFrZQ==
         rule.action = RouteAction::proxy_via("missing-group");
         assert!(service.upsert_rule_in_group(rule.clone(), None).is_err());
         let group_id = service.model().default_group_id().unwrap();
-        service
-            .inner
-            .model
-            .write()
-            .group_mut(&group_id)
-            .unwrap()
-            .enabled = false;
+        service.with_model_for_test(|model| {
+            model.group_mut(&group_id).unwrap().enabled = false;
+        });
         rule.action = RouteAction::proxy_via(&group_id);
         assert!(service.upsert_rule_in_group(rule.clone(), None).is_err());
         assert_eq!(service.model().routing, saved);
@@ -8904,7 +8870,9 @@ ZmFrZQ==
         settings.tun_enabled = true;
         settings.system_proxy = false;
         service.update_settings(settings);
-        service.inner.model.write().work_mode = WorkMode::Proxy;
+        service.with_model_for_test(|model| {
+            model.work_mode = WorkMode::Proxy;
+        });
         // An empty proxy profile fails before binary download or helper access.
         service.run_startup_actions();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -9016,14 +8984,13 @@ ZmFrZQ==
                 ..Default::default()
             })
             .unwrap();
-        {
-            let mut model = service.inner.model.write();
+        service.with_model_for_test(|model| {
             let node = model.node_mut(&id).unwrap();
             node.source = crate::model::NodeSource::Subscription;
             node.subscription_id = Some("fixture-sub".into());
             node.sort = 7;
             node.enabled = false;
-        }
+        });
         let before = service.model();
         let mut draft = NodeDraft::from(before.node(&id).unwrap());
         draft.name = "edited".into();
@@ -9156,13 +9123,9 @@ ZmFrZQ==
         assert_eq!(stored.model.routing.custom_rule_set_template, template);
         let mut explicit = crate::adapters::default_rule_set("geosite-gfw").unwrap();
         explicit.url = "https://other.example/explicit.srs".into();
-        service
-            .inner
-            .model
-            .write()
-            .routing
-            .rule_sets
-            .push(explicit.clone());
+        service.with_model_for_test(|model| {
+            model.routing.rule_sets.push(explicit.clone());
+        });
         service.set_rule_set_source(Custom, None).unwrap();
         assert_eq!(url("geosite-gfw"), explicit.url);
         assert!(!service.snapshot().config_dirty);
@@ -9259,11 +9222,9 @@ ZmFrZQ==
         let mut disabled = Node::new("disabled", crate::model::Protocol::Http, "127.0.0.1", 1);
         disabled.enabled = false;
         let ids = vec![first.id.clone(), second.id.clone(), disabled.id.clone()];
-        service
-            .inner
-            .model
-            .write()
-            .add_nodes(vec![first, second, disabled]);
+        service.with_model_for_test(|model| {
+            model.add_nodes(vec![first, second, disabled]);
+        });
         let before = service.model();
         service.test_latency(LatencyScope::Nodes(ids.clone()));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -9321,8 +9282,7 @@ ZmFrZQ==
             crate::mesh::MeshProvider::Tailscale,
         ] {
             let (service, _dir) = service();
-            {
-                let mut model = service.inner.model.write();
+            service.with_model_for_test(|model| {
                 model.work_mode = WorkMode::Mesh;
                 model.mesh_mode.target = Some(crate::model::MeshExitTarget {
                     profile_id: "fixture".into(),
@@ -9332,7 +9292,7 @@ ZmFrZQ==
                     address: "192.0.2.10".into(),
                     gateway_id: "mesh-exit-fixture".into(),
                 });
-            }
+            });
             let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
             listener.set_nonblocking(true).unwrap();
             service
@@ -9365,7 +9325,9 @@ ZmFrZQ==
         let group =
             crate::model::OutboundGroup::new("Fixture outbound", crate::model::GroupKind::Selector);
         let id = group.id.clone();
-        service.inner.model.write().groups.push(group);
+        service.with_model_for_test(|model| {
+            model.groups.push(group);
+        });
         let target = DiagnosticTarget {
             domain: "fixture.example".into(),
             ..Default::default()
@@ -9385,26 +9347,22 @@ ZmFrZQ==
         );
         assert_eq!(saved.model.routing.rule_groups[0].rules[0].action, action);
         let count = service.model().routing.effective_rules().count();
-        service
-            .inner
-            .model
-            .write()
-            .groups
-            .iter_mut()
-            .find(|g| g.id == id)
-            .unwrap()
-            .enabled = false;
+        service.with_model_for_test(|model| {
+            model
+                .groups
+                .iter_mut()
+                .find(|g| g.id == id)
+                .unwrap()
+                .enabled = false;
+        });
         assert!(
             service
                 .add_diagnostic_rule(&target, DiagnosticRuleKind::Domain, action.clone())
                 .is_err()
         );
-        service
-            .inner
-            .model
-            .write()
-            .groups
-            .retain(|group| group.id != id);
+        service.with_model_for_test(|model| {
+            model.groups.retain(|group| group.id != id);
+        });
         assert!(
             service
                 .add_diagnostic_rule(&target, DiagnosticRuleKind::Domain, action)
@@ -9417,12 +9375,14 @@ ZmFrZQ==
     fn log_sharing_preserves_metadata_and_keeps_raw_and_redacted_exports_separate() {
         let (service, _dir) = service();
         service.logs().clear();
-        service.inner.model.write().nodes.push(Node::new(
-            "Fixture",
-            crate::model::Protocol::Vless,
-            "edge.example",
-            443,
-        ));
+        service.with_model_for_test(|model| {
+            model.nodes.push(Node::new(
+                "Fixture",
+                crate::model::Protocol::Vless,
+                "edge.example",
+                443,
+            ));
+        });
         service
             .logs()
             .push(LogStream::Stdout, LogLevel::Warn, "dial edge.example:443");
@@ -10831,7 +10791,9 @@ proxy-groups:
         let (service, _dir) = service();
         assert!(service.select_proxy_mode().is_err());
         let node = Node::new("Example", Protocol::Socks, "example.org", 1080);
-        service.inner.model.write().add_nodes([node.clone()]);
+        service.with_model_for_test(|model| {
+            model.add_nodes([node.clone()]);
+        });
         let initial = service.model();
         service.select_proxy_mode().unwrap();
         assert_eq!(service.snapshot().selected_node(None).unwrap().id, node.id);
@@ -10881,7 +10843,7 @@ proxy-groups:
         group.id = "auto".into();
         group.members = vec![a.id.clone(), b.id.clone()];
         model.groups.push(group);
-        *service.inner.model.write() = model;
+        service.replace_model_for_test(model);
         let policy = NodeSwitchPolicy {
             mode: SwitchMode::Throughput,
             fallback: FallbackScope::SameSubscription,
@@ -10996,7 +10958,9 @@ proxy-groups:
             "pending.example",
             443,
         ));
-        service.inner.model.write().nodes = nodes;
+        service.with_model_for_test(|model| {
+            model.nodes = nodes;
+        });
         let pending_key = location::cache_key("pending.example", language);
         service.inner.node_locations.write().insert(
             pending_key.clone(),
@@ -11509,7 +11473,7 @@ proxy-groups:
         let (service, _dir) = service();
         let mut model = service.model();
         model.routing.preset = RoutePreset::Custom;
-        *service.inner.model.write() = model.clone();
+        service.replace_model_for_test(model.clone());
         service.switch_route_preset(RoutePreset::Custom);
         assert_eq!(
             service.model().routing.rules.len(),
@@ -11699,7 +11663,7 @@ proxy-groups:
         let node = Node::new("Demo", Protocol::Vless, "example.com", 443);
         let node_id = node.id.clone();
         model.add_nodes([node]);
-        *service.inner.model.write() = model;
+        service.replace_model_for_test(model);
 
         service.inner.reload.lock().dirty = false;
 

@@ -759,7 +759,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let service = AppService::with_paths(AppPaths::from_root(dir.path())).unwrap();
         let mut node = Node::new("Fixture proxy", Protocol::Socks, "192.0.2.10", 1080);
-        service.inner.model.write().add_nodes([node.clone()]);
+        service.with_model_for_test(|model| {
+            model.add_nodes([node.clone()]);
+        });
         let before = service.model();
         assert_eq!(
             service
@@ -774,7 +776,9 @@ mod tests {
             ProbeRoute::Hops(vec![node.clone()])
         );
         let second_node = Node::new("Exit proxy", Protocol::Socks, "192.0.2.20", 1080);
-        service.inner.model.write().add_nodes([second_node.clone()]);
+        service.with_model_for_test(|model| {
+            model.add_nodes([second_node.clone()]);
+        });
         let chain = service
             .save_proxy_chain(
                 None,
@@ -804,7 +808,9 @@ mod tests {
         assert!(service.http_probe_route(&first, CoreKind::SingBox).is_err());
         assert_eq!(service.model().nodes[0].id, before.nodes[0].id);
         node.enabled = false;
-        service.inner.model.write().nodes[0] = node.clone();
+        service.with_model_for_test(|model| {
+            model.nodes[0] = node.clone();
+        });
         assert!(
             service
                 .http_probe_route(&HttpTestTarget::Node(node.id), CoreKind::SingBox)
