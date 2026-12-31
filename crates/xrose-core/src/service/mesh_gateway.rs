@@ -258,8 +258,7 @@ impl AppService {
                 let profiles: Vec<_> = service
                     .inner
                     .mesh
-                    .profiles
-                    .read()
+                    .profiles()
                     .iter()
                     .filter(|p| p.advertise_exit_node && p.exit_routing == ExitRoutingMode::Rules)
                     .filter(|p| {

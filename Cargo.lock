@@ -12922,6 +12922,7 @@ version = "0.6.2"
 dependencies = [
  "aho-corasick",
  "anyhow",
+ "arc-swap",
  "async-socks5",
  "async-trait",
  "base64 0.23.1",

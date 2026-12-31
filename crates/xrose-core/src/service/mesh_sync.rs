@@ -110,13 +110,13 @@ impl AppService {
     fn sync_capture(&self, cats: &BTreeSet<Category>) -> Bundle {
         let model = self.inner.model.read();
         let subs = self.inner.subs.read();
-        let mesh = self.inner.mesh.profiles.read();
+        let mesh = self.inner.mesh.profiles();
         Bundle::capture(&model, &subs, &mesh, cats)
     }
     fn sync_baseline(&self) -> Bundle {
         let model = self.inner.model.read();
         let subs = self.inner.subs.read();
-        let mesh = self.inner.mesh.profiles.read();
+        let mesh = self.inner.mesh.profiles();
         Bundle::local(&model, &subs, &mesh)
     }
     pub fn prepare_mesh_share(&self, profile: String) {
@@ -406,39 +406,42 @@ impl AppService {
                 return Err(Error::config("预览已失效，请重新接收配置"));
             }
             let mut subs = self.inner.subs.write();
-            let mut mesh = self.inner.mesh.profiles.write();
-            let current = Bundle::local(model, &subs, &mesh);
-            if current != plan.baseline {
-                return Err(Error::config("本机配置已更改，请重新接收并核对差异"));
-            }
-            if plan
-                .view
-                .rows
-                .iter()
-                .any(|r| keys.contains(&r.key) && r.difference == Difference::Identical)
-            {
-                return Err(Error::config("相同项目无需合并"));
-            }
-            let (mut m, mut s, mut n) = (model.clone(), subs.clone(), mesh.clone());
-            plan.incoming
-                .merge(keys, &mut m, &mut s, &mut n, &active_mesh)?;
-            let changed = m != *model;
-            if changed {
-                m.updated_at = crate::util::now_unix();
-            }
-            let subs_changed = s != *subs;
-            let mesh_changed = n != *mesh;
-            self.inner.store.commit_mesh_sync(
-                &plan.active,
-                changed.then_some(&m),
-                (&subs, &s),
-                (&mesh, &n),
-            )?;
-            *subs = s;
-            *mesh = n;
-            drop(mesh);
+            let (next_model, subs_changed, mesh_changed) =
+                self.inner.mesh.with_profiles_write(|mesh| {
+                    let current = Bundle::local(model, &subs, mesh);
+                    if current != plan.baseline {
+                        return Err(Error::config("本机配置已更改，请重新接收并核对差异"));
+                    }
+                    if plan
+                        .view
+                        .rows
+                        .iter()
+                        .any(|r| keys.contains(&r.key) && r.difference == Difference::Identical)
+                    {
+                        return Err(Error::config("相同项目无需合并"));
+                    }
+                    let (mut m, mut s, mut n) = (model.clone(), subs.clone(), mesh.clone());
+                    plan.incoming
+                        .merge(keys, &mut m, &mut s, &mut n, &active_mesh)?;
+                    let changed = m != *model;
+                    if changed {
+                        m.updated_at = crate::util::now_unix();
+                    }
+                    let subs_changed = s != *subs;
+                    let mesh_changed = n != *mesh;
+                    self.inner.store.commit_mesh_sync(
+                        &plan.active,
+                        changed.then_some(&m),
+                        (&subs, &s),
+                        (mesh, &n),
+                    )?;
+                    *subs = s;
+                    *mesh = n;
+                    Ok((changed.then_some(m), subs_changed, mesh_changed))
+                })?;
             drop(subs);
-            let next = changed.then(|| (m, ConfigSubdomain::ALL.to_vec()));
+            let changed = next_model.is_some();
+            let next = next_model.map(|m| (m, ConfigSubdomain::ALL.to_vec()));
             Ok((next, (changed, subs_changed, mesh_changed)))
         })?;
         if subs_changed {

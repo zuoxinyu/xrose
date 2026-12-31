@@ -44,6 +44,7 @@ chrono = { version = "0.4", features = ["serde"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 parking_lot = "0.13"
+arc-swap = "1"
 directories = "6"
 rusqlite = { version = "0.44", features = ["bundled"] }
 psl = "2"

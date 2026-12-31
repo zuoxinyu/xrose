@@ -1058,7 +1058,7 @@ impl AppService {
     }
 
     pub fn mesh_profiles(&self) -> Vec<crate::mesh::MeshProfile> {
-        self.inner.mesh.profiles.read().clone()
+        (*self.inner.mesh.profiles()).clone()
     }
 
     pub fn mcp(&self) -> &Arc<crate::mcp::McpEngine> {

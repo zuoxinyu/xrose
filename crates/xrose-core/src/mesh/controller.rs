@@ -166,7 +166,8 @@ pub struct MeshController {
     paths: AppPaths,
     store: Arc<Store>,
     session: MeshSecret,
-    pub(crate) profiles: RwLock<Vec<MeshProfile>>,
+    profiles: arc_swap::ArcSwap<Vec<MeshProfile>>,
+    profiles_writer: Mutex<()>,
     discovery: RwLock<DiscoveryBindings>,
     ipc_lock: tokio::sync::Mutex<()>,
     pub(crate) sync_port: std::sync::atomic::AtomicU16,
@@ -192,7 +193,8 @@ impl MeshController {
                 uuid::Uuid::new_v4().simple(),
                 uuid::Uuid::new_v4().simple()
             )),
-            profiles: RwLock::new(profiles),
+            profiles: arc_swap::ArcSwap::from_pointee(profiles),
+            profiles_writer: Mutex::new(()),
             networks: RwLock::new(Vec::new()),
             helper_executable: Default::default(),
             exit_bridges: Default::default(),
@@ -220,11 +222,26 @@ impl MeshController {
         }
     }
 
+    pub(crate) fn profiles(&self) -> Arc<Vec<MeshProfile>> {
+        self.profiles.load_full()
+    }
+
+    pub(crate) fn with_profiles_write<T>(
+        &self,
+        f: impl FnOnce(&mut Vec<MeshProfile>) -> Result<T>,
+    ) -> Result<T> {
+        let _guard = self.profiles_writer.lock();
+        let mut next = (**self.profiles.load()).clone();
+        let value = f(&mut next)?;
+        self.profiles.store(Arc::new(next));
+        Ok(value)
+    }
+
     pub fn snapshot(&self) -> MeshSnapshot {
         MeshSnapshot {
             profiles: self
                 .profiles
-                .read()
+                .load()
                 .iter()
                 .map(MeshProfile::summary)
                 .collect(),
@@ -252,7 +269,7 @@ impl MeshController {
         {
             rules.path(std::path::Path::new(raw), "$XROSE_TAILDROP_DEFAULT");
         }
-        for profile in self.profiles.read().iter() {
+        for profile in self.profiles.load().iter() {
             rules.mesh_profile(profile);
         }
         for network in self.networks.read().iter() {
@@ -289,7 +306,8 @@ impl MeshController {
         }) {
             return Err(Error::other("请先断开组网，再编辑连接配置"));
         }
-        let mut profiles = self.profiles.write();
+        let _guard = self.profiles_writer.lock();
+        let mut profiles = (**self.profiles.load()).clone();
         if let Some(old) = profiles.iter().find(|p| p.id == profile.id) {
             if profile.network_secret.0.is_empty() {
                 profile.network_secret = old.network_secret.clone();
@@ -364,6 +382,7 @@ impl MeshController {
         let id = profile.id.clone();
         profiles.retain(|p| p.id != id);
         profiles.push(profile);
+        self.profiles.store(Arc::new(profiles));
         Ok(id)
     }
 
@@ -372,7 +391,8 @@ impl MeshController {
     /// active worker immediately afterwards.
     pub(crate) fn save_exit_binding(&self, mut profile: MeshProfile) -> Result<()> {
         profile.validate()?;
-        let mut profiles = self.profiles.write();
+        let _guard = self.profiles_writer.lock();
+        let mut profiles = (**self.profiles.load()).clone();
         let index = profiles
             .iter()
             .position(|p| p.id == profile.id)
@@ -396,6 +416,7 @@ impl MeshController {
         }
         self.store.save_mesh_profile(&profile)?;
         profiles[index] = profile;
+        self.profiles.store(Arc::new(profiles));
         Ok(())
     }
 
@@ -473,7 +494,7 @@ impl MeshController {
     }
 
     pub fn outbound_node(&self, id: &str) -> Option<crate::model::Node> {
-        let profiles = self.profiles.read();
+        let profiles = self.profiles.load();
         let profile = profiles
             .iter()
             .find(|p| p.id == id && p.outbound_port != 0)?;
@@ -484,7 +505,7 @@ impl MeshController {
     pub fn sync_outbounds(&self, model: &mut crate::model::AppModel) {
         let ids: Vec<_> = self
             .profiles
-            .read()
+            .load()
             .iter()
             .filter(|p| p.outbound_port != 0)
             .map(|p| p.id.clone())
@@ -515,7 +536,8 @@ impl MeshController {
         group_id: &str,
         active_profile_id: &str,
     ) -> Result<crate::model::AppModel> {
-        let mut profiles = self.profiles.write();
+        let _guard = self.profiles_writer.lock();
+        let mut profiles = (**self.profiles.load()).clone();
         let saved = profiles
             .iter_mut()
             .find(|p| p.id == profile.id)
@@ -533,6 +555,7 @@ impl MeshController {
         self.store
             .save_mesh_exit_selection(&profile, &next, active_profile_id)?;
         *saved = profile;
+        self.profiles.store(Arc::new(profiles));
         Ok(next)
     }
     pub(crate) fn commit_system_exit(
@@ -542,7 +565,8 @@ impl MeshController {
         target: crate::model::MeshExitTarget,
         active_profile_id: &str,
     ) -> Result<crate::model::AppModel> {
-        let mut profiles = self.profiles.write();
+        let _guard = self.profiles_writer.lock();
+        let mut profiles = (**self.profiles.load()).clone();
         let saved = profiles
             .iter_mut()
             .find(|p| p.id == profile.id)
@@ -557,6 +581,7 @@ impl MeshController {
         self.store
             .save_mesh_exit_selection(&profile, &next, active_profile_id)?;
         *saved = profile;
+        self.profiles.store(Arc::new(profiles));
         Ok(next)
     }
 
@@ -570,9 +595,11 @@ impl MeshController {
         }) {
             return Err(Error::other("请先断开组网，再删除配置"));
         }
-        let mut profiles = self.profiles.write();
+        let _guard = self.profiles_writer.lock();
+        let mut profiles = (**self.profiles.load()).clone();
         self.store.delete_mesh_profile(id)?;
         profiles.retain(|p| p.id != id);
+        self.profiles.store(Arc::new(profiles));
         Ok(())
     }
     pub(crate) fn forward_edit(
@@ -633,7 +660,8 @@ impl MeshController {
             }
         }
         let saved = (|| -> Result<()> {
-            let mut profiles = self.profiles.write();
+            let _guard = self.profiles_writer.lock();
+            let mut profiles = (**self.profiles.load()).clone();
             let profile = profiles
                 .iter_mut()
                 .find(|p| p.id == id && super::ForwardRules::from_profile(p) == *old)
@@ -642,6 +670,7 @@ impl MeshController {
             next.assign(&mut updated);
             self.store.save_mesh_profile(&updated)?;
             *profile = updated;
+            self.profiles.store(Arc::new(profiles));
             Ok(())
         })();
         if live && let Err(e) = saved {
@@ -807,7 +836,7 @@ impl MeshController {
     }
     pub(crate) fn profile(&self, id: &str) -> Result<MeshProfile> {
         self.profiles
-            .read()
+            .load()
             .iter()
             .find(|p| p.id == id)
             .cloned()
