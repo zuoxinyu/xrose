@@ -8241,6 +8241,38 @@ fn rules_semantically_equal(a: &[crate::model::RouteRule], b: &[crate::model::Ro
 #[cfg(test)]
 mod tests {
     #[test]
+    #[ignore = "phase 2: snapshot must not wait for config writes"]
+    fn snapshot_does_not_wait_for_config_write_blocked_in_storage() {
+        let (service, _dir) = service();
+        let conn = service.inner.store.lock_connection_for_test();
+        let writer = {
+            let s = service.clone();
+            std::thread::spawn(move || {
+                s.commit_model_change(|m| {
+                    m.name = "blocked-write".into();
+                    Ok(true)
+                })
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = {
+            let s = service.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(s.snapshot().model.name.clone());
+            })
+        };
+        let result = rx.recv_timeout(std::time::Duration::from_secs(2));
+        drop(conn);
+        writer.join().unwrap().unwrap();
+        reader.join().unwrap();
+        assert!(
+            result.is_ok(),
+            "snapshot() waited for a config write blocked in storage"
+        );
+    }
+
+    #[test]
     fn direct_import_reports_failed_storage_and_leaves_the_node_retryable() {
         let (service, _dir) = service();
         let db = rusqlite::Connection::open(service.paths().database()).unwrap();

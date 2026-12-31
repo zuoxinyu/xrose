@@ -112,6 +112,11 @@ impl Store {
         Ok(Arc::new(store))
     }
 
+    #[cfg(test)]
+    pub(crate) fn lock_connection_for_test(&self) -> parking_lot::MutexGuard<'_, Connection> {
+        self.conn.lock()
+    }
+
     fn backup_before_migration(&self, conn: &Connection, version: i64) -> Result<()> {
         std::fs::create_dir_all(&self.backup_dir).map_err(|e| io_context(&self.backup_dir, e))?;
         let target = self.backup_dir.join(format!(
