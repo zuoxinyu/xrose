@@ -4136,6 +4136,15 @@ impl AppService {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_probe_budget_cache_for_test(&self, year: i32, ordinal: u32, used_bytes: u64) {
+        self.inner.probe_budget.store(Arc::new(ProbeBudgetCache {
+            year,
+            ordinal,
+            used_bytes,
+        }));
+    }
+
     pub fn probe_budget_exhausted(&self) -> bool {
         let limit_mb = self.settings().daily_probe_budget_mb;
         if limit_mb == 0 {
@@ -12134,5 +12143,165 @@ proxy-groups:
         let pending = runtime.spawn(std::future::pending::<()>());
         drop(runtime);
         assert!(pending.is_finished());
+    }
+
+    #[test]
+    fn snapshot_reuses_arc_shards_across_reads() {
+        let (service, _dir) = service();
+        let a = service.snapshot();
+        let b = service.snapshot();
+        assert!(Arc::ptr_eq(&a.settings, &b.settings));
+        assert!(Arc::ptr_eq(&a.model, &b.model));
+        assert!(Arc::ptr_eq(&a.subscriptions, &b.subscriptions));
+        assert!(Arc::ptr_eq(&a.profiles, &b.profiles));
+        assert!(Arc::ptr_eq(&a.config, &b.config));
+        assert!(Arc::ptr_eq(&a.process, &b.process));
+        assert!(Arc::ptr_eq(&a.runtime, &b.runtime));
+        assert!(Arc::ptr_eq(&a.mesh, &b.mesh));
+        assert!(Arc::ptr_eq(&a.traffic_statistics, &b.traffic_statistics));
+        assert!(Arc::ptr_eq(&a.latency, &b.latency));
+        assert!(Arc::ptr_eq(&a.node_health, &b.node_health));
+        assert!(Arc::ptr_eq(&a.downloads, &b.downloads));
+        assert!(Arc::ptr_eq(&a.node_locations, &b.node_locations));
+        assert!(Arc::ptr_eq(&a.binaries, &b.binaries));
+        assert!(Arc::ptr_eq(&a.local_binaries, &b.local_binaries));
+        assert!(Arc::ptr_eq(&a.toasts, &b.toasts));
+        assert!(Arc::ptr_eq(&a.busy, &b.busy));
+        assert!(Arc::ptr_eq(&a.tasks, &b.tasks));
+        assert!(Arc::ptr_eq(&a.platform, &b.platform));
+        assert!(Arc::ptr_eq(&a.doctor, &b.doctor));
+        assert!(Arc::ptr_eq(&a.updates, &b.updates));
+        assert!(Arc::ptr_eq(&a.rule_set_updates, &b.rule_set_updates));
+        assert!(Arc::ptr_eq(&a.recording, &b.recording));
+        assert!(Arc::ptr_eq(&a.failed_connections, &b.failed_connections));
+        assert!(Arc::ptr_eq(&a.mcp_grants, &b.mcp_grants));
+        assert!(Arc::ptr_eq(&a.mcp_audit, &b.mcp_audit));
+    }
+
+    #[test]
+    fn snapshot_uses_cached_binary_manifest_without_disk_reads() {
+        let (service, dir) = service();
+        let dummy = dir.path().join("dummy-sing-box");
+        std::fs::write(&dummy, b"stub").unwrap();
+        service.adopt_binary(CoreKind::SingBox, "1.12.0", &dummy);
+        assert_eq!(service.snapshot().binaries.len(), 1);
+
+        std::fs::remove_file(service.paths().binaries_manifest()).unwrap();
+        assert_eq!(service.snapshot().binaries.len(), 1);
+
+        service.remove_binary(CoreKind::SingBox, "1.12.0");
+        assert!(service.snapshot().binaries.is_empty());
+    }
+
+    #[test]
+    fn cross_day_probe_budget_rollover_does_not_touch_sqlite() {
+        let (service, _dir) = service();
+        service.set_probe_budget_cache_for_test(2000, 1, 524_288);
+        let _conn = service.inner.store.lock_connection_for_test();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = service.clone();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(reader.snapshot().probe_budget_used_bytes);
+        });
+
+        let used = rx
+            .recv_timeout(std::time::Duration::from_millis(500))
+            .expect("snapshot blocked on SQLite during cross-day probe budget rollover");
+        assert_eq!(used, 0);
+        drop(_conn);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn privacy_mode_toggle_republishes_masked_shards_without_mutating_model() {
+        use crate::runtime::health::{
+            ReachabilityCheckStatus, ReachabilityReport, ServiceCheckResult,
+        };
+        use crate::runtime::reachability::ReachabilityOutcome;
+        use crate::settings::HttpLatencyMode;
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let (service, _dir) = service();
+        let mut gw = crate::model::Node::new(
+            "SavedGateway",
+            crate::model::Protocol::Socks,
+            "127.0.0.1",
+            1080,
+        );
+        gw.id = "mesh-exit-p1".into();
+        service
+            .commit_model_change(|model| {
+                model.nodes.push(gw);
+                Ok(true)
+            })
+            .unwrap();
+
+        let mut report = ReachabilityReport {
+            checked_at: now_unix(),
+            egress_region: Some("JP".into()),
+            ..Default::default()
+        };
+        report.netflix =
+            ServiceCheckResult::new(ReachabilityCheckStatus::Pass).with_region(Some("JP".into()));
+        service.record_reachability_outcome(
+            "mesh-exit-p1",
+            &ReachabilityOutcome {
+                egress_ip: Some("198.51.100.42".into()),
+                report,
+                bytes_used: 0,
+                trace_rtt_ms: None,
+                latency_ms: Some(120),
+                latency_mode: HttpLatencyMode::Unified,
+                from_cache: false,
+                diagnostic: None,
+                reached_target: true,
+            },
+        );
+        *service.inner.nat_probe.write() = Some(crate::system::nat::NatProbe {
+            responding_servers: 2,
+            classification: "FullCone".into(),
+            mapped_addresses: vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9))],
+        });
+        service.publish_nat_probe();
+
+        service.edit_settings(|s| s.privacy_mode = true);
+        let masked = service.snapshot();
+        assert_eq!(
+            masked.model.node("mesh-exit-p1").unwrap().name,
+            "SavedGateway"
+        );
+        let masked_health = masked.node_health.get("mesh-exit-p1").unwrap();
+        let masked_reach = masked_health.reachability.as_ref().unwrap();
+        assert!(masked_reach.egress_region.is_none());
+        assert!(masked_reach.netflix.region.is_none());
+        assert!(
+            masked
+                .nat_probe
+                .as_ref()
+                .unwrap()
+                .mapped_addresses
+                .is_empty()
+        );
+
+        service.edit_settings(|s| s.privacy_mode = false);
+        let unmasked = service.snapshot();
+        assert_eq!(
+            unmasked.model.node("mesh-exit-p1").unwrap().name,
+            "SavedGateway"
+        );
+        let unmasked_reach = unmasked
+            .node_health
+            .get("mesh-exit-p1")
+            .unwrap()
+            .reachability
+            .as_ref()
+            .unwrap();
+        assert_eq!(unmasked_reach.egress_region.as_deref(), Some("JP"));
+        assert_eq!(unmasked_reach.netflix.region.as_deref(), Some("JP"));
+        assert_eq!(
+            unmasked.nat_probe.as_ref().unwrap().mapped_addresses,
+            vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9))]
+        );
     }
 }
