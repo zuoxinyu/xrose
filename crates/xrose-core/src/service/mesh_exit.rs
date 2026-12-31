@@ -202,20 +202,18 @@ impl AppService {
                 Err(error) => {
                     let _ = mesh.disconnect(provider).await;
                     let _ = mesh.save_exit_binding(prepared.old_profile.clone());
-                    {
-                        let mut model = service.inner.model.write();
+                    let _ = service.save_model_change_domains(&[ConfigSubdomain::Nodes], |model| {
                         let gateway_id = format!("mesh-exit-{}", prepared.old_profile.id);
                         if prepared.old_profile.outbound_port == 0 {
                             model.remove_node(&gateway_id);
                         } else {
                             crate::mesh::controller::upsert_outbound_without_groups(
-                                &mut model,
+                                model,
                                 crate::mesh::controller::outbound_node(&prepared.old_profile),
                             );
                         }
-                    }
-                    let _ = service.persist_model_domains(&[ConfigSubdomain::Nodes]);
-                    service.bump_revisions(&[ConfigSubdomain::Nodes]);
+                        Ok(true)
+                    });
                     service.bump_mesh_revision();
                     let _ = mesh
                         .start_profile(prepared.old_profile.clone(), &network, None)
@@ -298,7 +296,20 @@ impl AppService {
             mesh.start_profile(next.clone(), &network, Some(peer_id))
                 .await?;
             self.reconcile_mesh().await?;
-            mesh.commit_exit(next, &mut self.inner.model.write(), group_id, active)
+            self.commit_persisted_model(|current| {
+                let committed = mesh.commit_exit(next, current, group_id, active)?;
+                Ok((
+                    Some((
+                        committed,
+                        vec![
+                            ConfigSubdomain::Nodes,
+                            ConfigSubdomain::Groups,
+                            ConfigSubdomain::NodeSelection,
+                        ],
+                    )),
+                    (),
+                ))
+            })
         }
         .await;
         if let Err(error) = result {
@@ -318,11 +329,6 @@ impl AppService {
         }
         self.inner.latency.write().remove(&node_id);
         self.inner.downloads.write().remove(&node_id);
-        self.bump_revisions(&[
-            ConfigSubdomain::Nodes,
-            ConfigSubdomain::Groups,
-            ConfigSubdomain::NodeSelection,
-        ]);
         self.bump_mesh_revision();
         self.refresh_doctor();
         self.mark_dirty();
@@ -399,7 +405,9 @@ mod tests {
         let service = AppService::with_paths(AppPaths::from_root(dir.path())).unwrap();
         let mut node = Node::new("HK", Protocol::Socks, "hk.example.com", 1080);
         node.id = "n-hk".into();
-        service.inner.model.write().add_nodes([node]);
+        service.with_model_for_test(|model| {
+            model.add_nodes([node]);
+        });
 
         let ts_profile = MeshProfile {
             id: "11111111-1111-4111-8111-111111111111".into(),

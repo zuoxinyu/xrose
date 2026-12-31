@@ -56,14 +56,15 @@ fn system_exit_commit_preserves_split_target_and_proxy_group_selection() {
     let active = service.inner.active_profile.read().clone().unwrap();
     let target = target(&profile);
     service
-        .inner
-        .mesh
-        .commit_system_exit(
-            profile.clone(),
-            &mut service.inner.model.write(),
-            target.clone(),
-            &active,
-        )
+        .commit_persisted_model(|current| {
+            let committed = service.inner.mesh.commit_system_exit(
+                profile.clone(),
+                current,
+                target.clone(),
+                &active,
+            )?;
+            Ok((Some((committed, Vec::new())), ()))
+        })
         .unwrap();
     let selected = service.model();
     assert_eq!(selected.work_mode, WorkMode::Mesh);
@@ -90,14 +91,15 @@ fn system_exit_commit_preserves_split_target_and_proxy_group_selection() {
     replacement.address = "100.64.0.30".into();
     assert!(
         service
-            .inner
-            .mesh
-            .commit_system_exit(
-                profile.clone(),
-                &mut service.inner.model.write(),
-                replacement,
-                &active
-            )
+            .commit_persisted_model(|current| {
+                let committed = service.inner.mesh.commit_system_exit(
+                    profile.clone(),
+                    current,
+                    replacement,
+                    &active,
+                )?;
+                Ok((Some((committed, Vec::new())), ()))
+            })
             .is_err()
     );
     assert_eq!(service.model(), selected);

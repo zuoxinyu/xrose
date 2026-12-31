@@ -511,16 +511,16 @@ impl MeshController {
     pub(crate) fn commit_exit(
         &self,
         profile: MeshProfile,
-        model: &mut crate::model::AppModel,
+        current: &crate::model::AppModel,
         group_id: &str,
         active_profile_id: &str,
-    ) -> Result<()> {
+    ) -> Result<crate::model::AppModel> {
         let mut profiles = self.profiles.write();
-        let current = profiles
+        let saved = profiles
             .iter_mut()
             .find(|p| p.id == profile.id)
             .ok_or_else(|| Error::config("组网配置不存在"))?;
-        let mut next = model.clone();
+        let mut next = current.clone();
         let node = outbound_node(&profile);
         let node_id = node.id.clone();
         upsert_outbound(&mut next, node);
@@ -532,23 +532,22 @@ impl MeshController {
         next.updated_at = crate::util::now_unix();
         self.store
             .save_mesh_exit_selection(&profile, &next, active_profile_id)?;
-        *model = next;
-        *current = profile;
-        Ok(())
+        *saved = profile;
+        Ok(next)
     }
     pub(crate) fn commit_system_exit(
         &self,
         profile: MeshProfile,
-        model: &mut crate::model::AppModel,
+        current: &crate::model::AppModel,
         target: crate::model::MeshExitTarget,
         active_profile_id: &str,
-    ) -> Result<()> {
+    ) -> Result<crate::model::AppModel> {
         let mut profiles = self.profiles.write();
-        let current = profiles
+        let saved = profiles
             .iter_mut()
             .find(|p| p.id == profile.id)
             .ok_or_else(|| Error::config("组网配置不存在"))?;
-        let mut next = model.clone();
+        let mut next = current.clone();
         let groups = next.groups.clone();
         upsert_outbound(&mut next, outbound_node(&profile));
         next.groups = groups;
@@ -557,9 +556,8 @@ impl MeshController {
         next.updated_at = crate::util::now_unix();
         self.store
             .save_mesh_exit_selection(&profile, &next, active_profile_id)?;
-        *model = next;
-        *current = profile;
-        Ok(())
+        *saved = profile;
+        Ok(next)
     }
 
     pub fn delete(&self, id: &str) -> Result<()> {
@@ -1350,22 +1348,22 @@ mod tests {
         for (group, profile) in [("auto", active.as_str()), ("proxy", "stale-profile")] {
             assert!(
                 controller
-                    .commit_exit(next.clone(), &mut model, group, profile)
+                    .commit_exit(next.clone(), &model, group, profile)
                     .is_err()
             );
             assert_eq!(model.nodes.len(), 1);
             assert_eq!(store.mesh_profiles().unwrap()[0], old);
         }
         let gateway = format!("mesh-exit-{id}");
-        controller
-            .commit_exit(next.clone(), &mut model, "proxy", &active)
+        model = controller
+            .commit_exit(next.clone(), &model, "proxy", &active)
             .unwrap();
         let next = MeshProfile {
             exit_node: "100.64.0.3".into(),
             ..next
         };
-        controller
-            .commit_exit(next.clone(), &mut model, "proxy", &active)
+        model = controller
+            .commit_exit(next.clone(), &model, "proxy", &active)
             .unwrap();
         assert_eq!(model.nodes.len(), 2);
         assert_eq!(store.mesh_profiles().unwrap()[0], next);

@@ -235,14 +235,27 @@ impl AppService {
                     "活动配置已变更，已取消本次出口切换，请重新选择",
                 ));
             }
-            let (edited_during_switch, committed) = {
-                let mut model = self.inner.model.write();
-                let edited = *model != old_model;
-                self.inner
-                    .mesh
-                    .commit_system_exit(backing.clone(), &mut model, target, &active)?;
-                (edited, model.clone())
-            };
+            let (edited_during_switch, committed) = self.commit_persisted_model(|current| {
+                let edited = *current != old_model;
+                let committed = self.inner.mesh.commit_system_exit(
+                    backing.clone(),
+                    current,
+                    target,
+                    &active,
+                )?;
+                Ok((
+                    Some((
+                        committed.clone(),
+                        vec![
+                            ConfigSubdomain::WorkMode,
+                            ConfigSubdomain::Nodes,
+                            ConfigSubdomain::Groups,
+                            ConfigSubdomain::NodeSelection,
+                        ],
+                    )),
+                    (edited, committed),
+                ))
+            })?;
             self.inner.mesh_reconnect.lock().remember(
                 backing.provider,
                 profile_id,
@@ -252,12 +265,6 @@ impl AppService {
             self.inner
                 .mesh_takeover_requested
                 .store(true, std::sync::atomic::Ordering::Release);
-            self.bump_revisions(&[
-                ConfigSubdomain::WorkMode,
-                ConfigSubdomain::Nodes,
-                ConfigSubdomain::Groups,
-                ConfigSubdomain::NodeSelection,
-            ]);
             self.bump_mesh_revision();
             self.finish_config_apply(&committed, &applied_settings);
             if edited_during_switch {

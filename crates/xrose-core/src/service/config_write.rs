@@ -41,6 +41,26 @@ impl AppService {
         Ok(value)
     }
 
+    /// Joint transactions whose durable write covers more than the profile row
+    /// (mesh profiles, subscriptions). `commit` must persist everything it changes
+    /// and return the next model; it is published only when `commit` succeeds.
+    pub(crate) fn commit_persisted_model<T>(
+        &self,
+        commit: impl FnOnce(&AppModel) -> Result<(Option<(AppModel, Vec<ConfigSubdomain>)>, T)>,
+    ) -> Result<T> {
+        let _write_lock = crate::mcp::owner::DirectoryWriteLock::acquire(&self.inner.paths)?;
+        let mut current = self.inner.model.write();
+        let (next, value) = commit(&current)?;
+        if let Some((next_model, domains)) = next {
+            *current = next_model;
+            if !domains.is_empty() {
+                self.inner.revisions.write().bump(&domains);
+            }
+        }
+        drop(current);
+        Ok(value)
+    }
+
     /// Publish only after durable storage succeeds; failed edits keep the old snapshot.
     pub(super) fn commit_model_change(
         &self,
