@@ -1,6 +1,6 @@
 # 实施计划：配置状态与 AppService 拆分
 
-> 状态：阶段 0–1 实施中 · 统计数据取自 v0.6.2 · 现有分层见[架构说明](ARCHITECTURE.md)
+> 状态：阶段 0–1 已完成 · 统计数据取自 v0.6.2 · 现有分层见[架构说明](ARCHITECTURE.md)
 
 **`AppModel` 的结构不拆，改变它的持有和发布方式；`AppService` 按状态归属拆成组件。** 目标是让读取配置和生成界面快照不再等待任何写入，让互斥关系由类型和模块私有性保证，并为后续数据面后端留出接口。
 
@@ -9,7 +9,7 @@
 | 问题 | 数据（生产代码 / 含测试） |
 | --- | --- |
 | 配置状态分散 | `model`、`settings`、`revisions`、`active_profile`、`subs`、`profiles` 共 6 把锁，一次保存依次获取其中 3–4 把 |
-| 写路径不统一 | `commit_model_change*` / `save_model_change*` 44 处（含测试 8 处）；原地修改后调用 `persist_model*` 25 处，原地写 `model` 的生产代码约 30 处（部分不调用 `persist_model*`） |
+| 写路径不统一（阶段 1 已收口） | 原有 `commit_model_change*` / `save_model_change*` 44 处（含测试 8 处）；原地修改后调用 `persist_model*` 25 处，原地写 `model` 的生产代码约 30 处（现已统一收口至 `service/config_write.rs`，`persist_model*` 已删除） |
 | 读路径整体克隆 | `.model()` 231 处，`.settings()` 130 处（含各类接收者调用） |
 | 互斥依赖字符串 | `set_busy` 115 处，直接 `busy.write()` 50 处，核心 `is_busy` 109 处（含测试），界面引用约 98 处 |
 | 操作锁重复 | `CoreManager`、`MeshController` 与统计模块各有 `operation` 异步锁，与 `busy` 键并存 |
