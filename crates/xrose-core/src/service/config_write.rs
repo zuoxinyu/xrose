@@ -213,3 +213,126 @@ impl AppService {
         f(&mut model);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::paths::AppPaths;
+
+    fn test_service() -> (AppService, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let service = AppService::with_paths(AppPaths::from_root(dir.path())).unwrap();
+        (service, dir)
+    }
+
+    fn install_reject_profile_update_trigger(service: &AppService) {
+        let db = rusqlite::Connection::open(service.paths().database()).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER reject BEFORE UPDATE ON profiles BEGIN SELECT RAISE(ABORT, 'fixture'); END;",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn edit_model_failure_preserves_model_and_revisions() {
+        let (service, _dir) = test_service();
+        service
+            .edit_model(&[ConfigSubdomain::Routing], |model| {
+                model.name = "baseline".into();
+                Ok((true, ()))
+            })
+            .unwrap();
+        let model_before = service.model();
+        let rev_before = service.revisions();
+
+        install_reject_profile_update_trigger(&service);
+        let result = service.edit_model(&[ConfigSubdomain::Routing], |model| {
+            model.name = "should-not-publish".into();
+            Ok((true, ()))
+        });
+
+        assert!(result.is_err());
+        assert_eq!(service.model(), model_before);
+        assert_eq!(service.revisions(), rev_before);
+    }
+
+    #[test]
+    fn edit_model_error_or_unchanged_leaves_model_and_revisions_intact() {
+        let (service, _dir) = test_service();
+        let model_before = service.model();
+        let rev_before = service.revisions();
+
+        let err_result: Result<()> = service.edit_model(&[ConfigSubdomain::Dns], |model| {
+            model.dns.enabled = !model.dns.enabled;
+            Err(Error::config("fixture error"))
+        });
+        assert!(err_result.is_err());
+        assert_eq!(service.model(), model_before);
+        assert_eq!(service.revisions(), rev_before);
+
+        let unchanged = service
+            .edit_model(&[ConfigSubdomain::Dns], |model| {
+                model.dns.enabled = !model.dns.enabled;
+                Ok((false, 42usize))
+            })
+            .unwrap();
+        assert_eq!(unchanged, 42);
+        assert_eq!(service.model(), model_before);
+        assert_eq!(service.revisions(), rev_before);
+    }
+
+    #[test]
+    fn edit_model_bumps_only_specified_domains_and_persists() {
+        let (service, _dir) = test_service();
+        let rev_before = service.revisions();
+        let next_enabled = !service.model().dns.enabled;
+
+        service
+            .edit_model(&[ConfigSubdomain::Dns], |model| {
+                model.dns.enabled = next_enabled;
+                Ok((true, ()))
+            })
+            .unwrap();
+
+        let rev_after = service.revisions();
+        assert_eq!(rev_after.dns, rev_before.dns + 1);
+        assert_eq!(rev_after.global, rev_before.global + 1);
+        assert_eq!(rev_after.nodes, rev_before.nodes);
+        assert_eq!(rev_after.groups, rev_before.groups);
+        assert_eq!(rev_after.routing, rev_before.routing);
+        assert_eq!(rev_after.inbounds, rev_before.inbounds);
+        assert_eq!(rev_after.node_selection, rev_before.node_selection);
+        assert_eq!(rev_after.work_mode, rev_before.work_mode);
+        assert_eq!(rev_after.settings, rev_before.settings);
+
+        let active_id = rev_after.profile_id.expect("active profile id");
+        let stored = service
+            .inner
+            .store
+            .load_profile(&active_id)
+            .unwrap()
+            .unwrap()
+            .model;
+        assert_eq!(stored.dns.enabled, next_enabled);
+        assert_eq!(service.model().dns.enabled, next_enabled);
+    }
+
+    #[test]
+    fn set_dns_enabled_failure_keeps_memory_unchanged() {
+        let (service, _dir) = test_service();
+        service
+            .edit_model(&[], |model| {
+                model.name = "dns-baseline".into();
+                Ok((true, ()))
+            })
+            .unwrap();
+        let before = service.model().dns.enabled;
+        let rev_before = service.revisions();
+
+        install_reject_profile_update_trigger(&service);
+        service.set_dns_enabled(!before);
+
+        assert_eq!(service.model().dns.enabled, before);
+        assert_eq!(service.revisions(), rev_before);
+    }
+}
