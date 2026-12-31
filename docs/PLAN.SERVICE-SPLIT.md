@@ -1,6 +1,6 @@
 # 实施计划：配置状态与 AppService 拆分
 
-> 状态：阶段 0–2 已完成 · 统计数据取自 v0.6.2 · 现有分层见[架构说明](ARCHITECTURE.md)
+> 状态：阶段 0–3 已完成 · 统计数据取自 v0.6.2 · 现有分层见[架构说明](ARCHITECTURE.md)
 
 **`AppModel` 的结构不拆，改变它的持有和发布方式；`AppService` 按状态归属拆成组件。** 目标是让读取配置和生成界面快照不再等待任何写入，让互斥关系由类型和模块私有性保证，并为后续数据面后端留出接口。
 
@@ -42,10 +42,11 @@ pub fn set_dns_enabled(&self, enabled: bool) {
 
 统一写入口先获取目录文件锁 `DirectoryWriteLock`，再获取 `model` 写锁。`save_model_change_domains` 与各自定义事务在持有写锁期间写入 SQLite；`persist_model_domains` 在写入 SQLite 前已释放写锁。主窗口的定时刷新在后台线程读取快照，托盘浮窗的定时刷新和操作后的即时刷新则在界面线程同步调用 `snapshot()`，会等待持有写锁的写入。
 
-此外，`snapshot()` 自身还包含磁盘 I/O：
+此外，`snapshot()` 原先还包含磁盘 I/O（阶段 3 已消除，`UiSnapshot` 已改为发布式 `Arc` 分片，仅加载指针与原子标志）：
 
-- 每次调用经 `binaries().list()` 读取并解析清单文件（`core/binary.rs` 中的 `load`）
-- 跨天后的首次调用经 `current_probe_budget_used` 查询 SQLite，与写入争用同一个连接锁
+- 原每次调用经 `binaries().list()` 读取并解析清单文件（现已在 `BinaryManager` 中内存缓存，安装 / 删除 / 登记时刷新）
+- 原跨天后的首次调用经 `current_probe_budget_used` 查询 SQLite（现通过无锁 `ArcSwap<ProbeBudgetCache>` 按日历日判断，跨天直接返回 0）
+- `UiSnapshot.logs` 已移出快照，`mcp/resources.rs` 直接读取 `logs()`
 
 ## 2. 目标结构
 
