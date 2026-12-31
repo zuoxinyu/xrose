@@ -417,6 +417,8 @@ impl AppService {
             .save_mesh_peer_prefs(&next)
             .map_err(|_| Error::other("连接偏好未保存，请检查数据目录权限后重试"))?;
         *map = next;
+        drop(map);
+        self.publish_mesh_view();
         Ok(())
     }
 
@@ -551,6 +553,7 @@ impl AppService {
         self.spawn(async move {
             let status = crate::tailremote::query_status(&service.inner.paths).await;
             *service.inner.tailremote.write() = status;
+            service.publish_mesh_view();
             service.set_busy("tailremote", false);
         });
     }
@@ -581,6 +584,7 @@ impl AppService {
                 Ok(()) => {
                     let status = crate::tailremote::query_status(&service.inner.paths).await;
                     *service.inner.tailremote.write() = status;
+                    service.publish_mesh_view();
                     handle.complete("TailRemote 安装完成", None);
                     service.notify(ToastLevel::Success, "TailRemote 组件已安装并校验");
                 }
@@ -616,6 +620,7 @@ impl AppService {
                 Ok(()) => {
                     *service.inner.tailremote.write() =
                         crate::tailremote::query_status(&service.inner.paths).await;
+                    service.publish_mesh_view();
                     service.toast(ToastLevel::Success, "已卸载托管的 TailRemote 组件");
                 }
                 Err(_) => service.toast(ToastLevel::Error, "无法卸载 TailRemote，请关闭组件后重试"),
@@ -633,6 +638,7 @@ impl AppService {
             match crate::tailremote::start_host(&service.inner.paths).await {
                 Ok(status) => {
                     *service.inner.tailremote.write() = status;
+                    service.publish_mesh_view();
                     service.toast(
                         ToastLevel::Info,
                         "已发送主机启动请求，请在 TailRemote 中检查运行状态",
@@ -653,6 +659,7 @@ impl AppService {
             match crate::tailremote::stop_host(&service.inner.paths).await {
                 Ok(status) => {
                     *service.inner.tailremote.write() = status;
+                    service.publish_mesh_view();
                     service.toast(
                         ToastLevel::Info,
                         "已发送主机停止请求，请在 TailRemote 中检查会话状态",

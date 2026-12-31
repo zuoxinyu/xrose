@@ -2347,7 +2347,7 @@ impl AppView {
                         active,
                         mesh_busy,
                         forward_busy,
-                        tailremote_installed: self.snapshot.tailremote.installed,
+                        tailremote_installed: self.snapshot.mesh.tailremote.installed,
                         dns_suffix,
                         magic_dns_suffixes: &suffixes,
                         probe,
@@ -2958,7 +2958,8 @@ impl AppView {
             );
             let connection_error = self
                 .snapshot
-                .mesh_connection_errors
+                .mesh
+                .connection_errors
                 .get(&id)
                 .cloned()
                 .or_else(|| state.error.clone());
@@ -2967,7 +2968,7 @@ impl AppView {
             } else {
                 state.phase
             };
-            let retrying = self.snapshot.mesh_reconnecting.contains(&id);
+            let retrying = self.snapshot.mesh.reconnecting.contains(&id);
             let label = match display_phase {
                 _ if retrying => tr(lang, "等待重连", "Waiting to reconnect"),
                 MeshPhase::Disconnected => tr(lang, "未连接", "Disconnected"),
@@ -3046,7 +3047,8 @@ impl AppView {
                 };
             let pairing_seconds = self
                 .snapshot
-                .mesh_trust
+                .mesh
+                .trust
                 .windows
                 .get(&id)
                 .copied()

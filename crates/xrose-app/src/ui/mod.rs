@@ -1716,15 +1716,22 @@ impl AppView {
                 })
                 .unwrap_or_else(|| self.tr("选择组网出口", "Select mesh exit").to_string())
         } else {
-            node.map(|n| nodes::display_node_name(n, self.hide_ips, &suffixes))
-                .unwrap_or_else(|| {
-                    if direct {
-                        self.tr("本机直连", "Direct")
-                    } else {
-                        self.tr("选择节点", "Select node")
-                    }
-                    .to_string()
-                })
+            node.map(|n| {
+                nodes::display_node_name(
+                    n,
+                    self.hide_ips,
+                    &suffixes,
+                    &self.snapshot.mesh.exit_node_names,
+                )
+            })
+            .unwrap_or_else(|| {
+                if direct {
+                    self.tr("本机直连", "Direct")
+                } else {
+                    self.tr("选择节点", "Select node")
+                }
+                .to_string()
+            })
         };
         let state_label = match (self.snapshot.process.phase, core_busy) {
             (xrose_core::core::ProcessPhase::Starting, _) => self.tr("启动中", "Starting"),

@@ -2173,7 +2173,7 @@ impl AppView {
                     .nodes
                     .iter()
                     .find(|n| n.outbound_tag() == *tag)
-                    .map(|n| n.name.clone())
+                    .map(|n| self.snapshot.node_display_name(n).to_string())
                     .or_else(|| {
                         self.snapshot
                             .model
@@ -2717,7 +2717,7 @@ impl AppView {
                     "Test through the mesh; local proxy routing is paused. Inspect remote routing on the exit device. ICMP is unavailable.",
                 )))
             })
-            .child(self.trace_graph(trace.as_ref(), cx))
+            .child(self.trace_graph(trace.as_deref(), cx))
             .when_some(trace.as_ref(), |d, trace| {
                 let failed = trace.steps.iter().find(|s| s.status == TraceStatus::Error);
                 let remote_warned = trace

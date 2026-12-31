@@ -48,6 +48,7 @@ impl AppService {
         }
         monitor.stop();
         self.inner.vpn_endpoints.write().clear();
+        self.publish_runtime_view();
         monitor.target = desired.clone();
 
         let Some((pid, helper_session, restarts, port, secret)) = desired else {
@@ -110,6 +111,7 @@ impl AppService {
                                     }
                                 }
                                 *inner.vpn_endpoints.write() = map;
+                                service.publish_runtime_view();
                             }
                         }
                         Err(_) => {}
@@ -127,6 +129,7 @@ impl AppService {
                     || state.restarts != restarts
                 {
                     inner.vpn_endpoints.write().clear();
+                    AppService { inner }.publish_runtime_view();
                 }
             }
         });

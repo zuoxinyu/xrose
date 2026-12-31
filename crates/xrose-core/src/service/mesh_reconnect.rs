@@ -289,6 +289,7 @@ impl AppService {
         self.logs()
             .push(LogStream::App, LogLevel::Info, "已取消指定组网的自动重连");
         self.inner.mesh_connection_errors.write().remove(id);
+        self.publish_mesh_view();
     }
 
     /// Called after polling, with the mesh operation lock held. Slow starts run off the monitor.
@@ -342,6 +343,7 @@ impl AppService {
                     .write()
                     .insert(id, error.to_string());
             }
+            service.publish_mesh_view();
             service.set_busy("mesh", false);
         });
     }

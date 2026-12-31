@@ -125,7 +125,7 @@ impl HeaderMeshState {
         });
         let retrying_id = provider_profiles
             .iter()
-            .find(|p| snapshot.mesh_reconnecting.contains(&p.id))
+            .find(|p| snapshot.mesh.reconnecting.contains(&p.id))
             .map(|p| p.id.as_str());
         let valid_override =
             selected_override.filter(|id| provider_profiles.iter().any(|p| p.id == *id));
@@ -155,9 +155,10 @@ impl HeaderMeshState {
         let raw_phase = matching_net
             .map(|n| n.phase)
             .unwrap_or(MeshPhase::Disconnected);
-        let retrying = snapshot.mesh_reconnecting.contains(&selected_profile.id);
+        let retrying = snapshot.mesh.reconnecting.contains(&selected_profile.id);
         let connection_error = snapshot
-            .mesh_connection_errors
+            .mesh
+            .connection_errors
             .get(&selected_profile.id)
             .cloned()
             .or_else(|| matching_net.and_then(|n| n.error.clone()));
@@ -1095,7 +1096,7 @@ mod tests {
     fn phases_and_compact_labels_map_to_expected_tones_and_actions() {
         let (_dir, service) = test_service();
         let mut snapshot = service.snapshot();
-        snapshot.mesh.profiles = vec![
+        std::sync::Arc::make_mut(&mut snapshot.mesh).profiles = vec![
             sample_profile("et-1", "Home-Lab", MeshProvider::EasyTier).summary(),
             sample_profile("ts-1", "Personal-Tailnet", MeshProvider::Tailscale).summary(),
         ];
@@ -1118,7 +1119,7 @@ mod tests {
         );
 
         // Starting
-        snapshot.mesh.networks = vec![MeshRuntimeView {
+        std::sync::Arc::make_mut(&mut snapshot.mesh).networks = vec![MeshRuntimeView {
             profile_id: "et-1".into(),
             provider: MeshProvider::EasyTier,
             phase: MeshPhase::Starting,
@@ -1138,7 +1139,7 @@ mod tests {
         );
 
         // Stopping
-        snapshot.mesh.networks[0].phase = MeshPhase::Stopping;
+        std::sync::Arc::make_mut(&mut snapshot.mesh).networks[0].phase = MeshPhase::Stopping;
         let et_stopping = HeaderMeshState::from_snapshot(
             &snapshot,
             MeshProvider::EasyTier,
@@ -1153,8 +1154,11 @@ mod tests {
         );
 
         // Retrying
-        snapshot.mesh.networks.clear();
-        snapshot.mesh_reconnecting.insert("et-1".into());
+        {
+            let mesh = std::sync::Arc::make_mut(&mut snapshot.mesh);
+            mesh.networks.clear();
+            mesh.reconnecting.insert("et-1".into());
+        }
         let et_retrying = HeaderMeshState::from_snapshot(
             &snapshot,
             MeshProvider::EasyTier,
@@ -1172,7 +1176,7 @@ mod tests {
         );
 
         // Tailscale NeedsLogin with login_url
-        snapshot.mesh.networks = vec![MeshRuntimeView {
+        std::sync::Arc::make_mut(&mut snapshot.mesh).networks = vec![MeshRuntimeView {
             profile_id: "ts-1".into(),
             provider: MeshProvider::Tailscale,
             phase: MeshPhase::NeedsLogin,
@@ -1196,8 +1200,11 @@ mod tests {
         assert_eq!(login_sum.label, "Tailscale · 待登录");
 
         // NeedsApproval on official control server
-        snapshot.mesh.networks[0].phase = MeshPhase::NeedsApproval;
-        snapshot.mesh.networks[0].login_url = None;
+        {
+            let mesh = std::sync::Arc::make_mut(&mut snapshot.mesh);
+            mesh.networks[0].phase = MeshPhase::NeedsApproval;
+            mesh.networks[0].login_url = None;
+        }
         let ts_approval = HeaderMeshState::from_snapshot(
             &snapshot,
             MeshProvider::Tailscale,
@@ -1215,15 +1222,18 @@ mod tests {
         assert_eq!(approval_sum.label, "Tailscale · Approval");
 
         // EasyTier AwaitingConfig on official vs self-hosted config server
-        snapshot.mesh_reconnecting.remove("et-1");
-        snapshot.mesh.profiles[0].easytier.config_server.enabled = true;
-        snapshot.mesh.profiles[0].easytier.config_server.server_url = String::new();
-        snapshot.mesh.networks = vec![MeshRuntimeView {
-            profile_id: "et-1".into(),
-            provider: MeshProvider::EasyTier,
-            phase: MeshPhase::AwaitingConfig,
-            ..Default::default()
-        }];
+        {
+            let mesh = std::sync::Arc::make_mut(&mut snapshot.mesh);
+            mesh.reconnecting.remove("et-1");
+            mesh.profiles[0].easytier.config_server.enabled = true;
+            mesh.profiles[0].easytier.config_server.server_url = String::new();
+            mesh.networks = vec![MeshRuntimeView {
+                profile_id: "et-1".into(),
+                provider: MeshProvider::EasyTier,
+                phase: MeshPhase::AwaitingConfig,
+                ..Default::default()
+            }];
+        }
         let et_await_official = HeaderMeshState::from_snapshot(
             &snapshot,
             MeshProvider::EasyTier,
@@ -1243,8 +1253,10 @@ mod tests {
         assert_eq!(await_sum.tone, HeaderMeshTone::Warning);
         assert_eq!(await_sum.label, "EasyTier · 待配置");
 
-        snapshot.mesh.profiles[0].easytier.config_server.server_url =
-            "udp://198.51.100.10:22020".into();
+        std::sync::Arc::make_mut(&mut snapshot.mesh).profiles[0]
+            .easytier
+            .config_server
+            .server_url = "udp://198.51.100.10:22020".into();
         let et_await_self_hosted = HeaderMeshState::from_snapshot(
             &snapshot,
             MeshProvider::EasyTier,
@@ -1254,18 +1266,16 @@ mod tests {
         )
         .unwrap();
         assert!(et_await_self_hosted.auth_action.is_none());
-        snapshot.mesh.profiles[0].easytier.config_server.enabled = false;
-        snapshot.mesh.profiles[0]
-            .easytier
-            .config_server
-            .server_url
-            .clear();
+        {
+            let mesh = std::sync::Arc::make_mut(&mut snapshot.mesh);
+            mesh.profiles[0].easytier.config_server.enabled = false;
+            mesh.profiles[0].easytier.config_server.server_url.clear();
 
-        // Failed via mesh_connection_errors
-        snapshot.mesh.networks.clear();
-        snapshot
-            .mesh_connection_errors
-            .insert("ts-1".into(), "control plane timeout".into());
+            // Failed via mesh.connection_errors
+            mesh.networks.clear();
+            mesh.connection_errors
+                .insert("ts-1".into(), "control plane timeout".into());
+        }
         let ts_failed = HeaderMeshState::from_snapshot(
             &snapshot,
             MeshProvider::Tailscale,
@@ -1287,28 +1297,31 @@ mod tests {
     fn privacy_mode_masks_ip_and_magic_dns_while_preserving_raw_ip() {
         let (_dir, service) = test_service();
         let mut snapshot = service.snapshot();
-        snapshot.mesh.profiles =
-            vec![sample_profile("ts-1", "Personal-Tailnet", MeshProvider::Tailscale).summary()];
-        snapshot.mesh.networks = vec![MeshRuntimeView {
-            profile_id: "ts-1".into(),
-            provider: MeshProvider::Tailscale,
-            phase: MeshPhase::Connected,
-            addresses: vec!["100.64.0.12/32".into()],
-            dns_suffix: Some("tail-demo.ts.net".into()),
-            peers: vec![
-                MeshPeer {
-                    id: "p1".into(),
-                    online: true,
-                    ..Default::default()
-                },
-                MeshPeer {
-                    id: "p2".into(),
-                    online: false,
-                    ..Default::default()
-                },
-            ],
-            ..Default::default()
-        }];
+        {
+            let mesh = std::sync::Arc::make_mut(&mut snapshot.mesh);
+            mesh.profiles =
+                vec![sample_profile("ts-1", "Personal-Tailnet", MeshProvider::Tailscale).summary()];
+            mesh.networks = vec![MeshRuntimeView {
+                profile_id: "ts-1".into(),
+                provider: MeshProvider::Tailscale,
+                phase: MeshPhase::Connected,
+                addresses: vec!["100.64.0.12/32".into()],
+                dns_suffix: Some("tail-demo.ts.net".into()),
+                peers: vec![
+                    MeshPeer {
+                        id: "p1".into(),
+                        online: true,
+                        ..Default::default()
+                    },
+                    MeshPeer {
+                        id: "p2".into(),
+                        online: false,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }];
+        }
 
         let visible = HeaderMeshState::from_snapshot(
             &snapshot,
@@ -1347,12 +1360,12 @@ mod tests {
     fn profile_selection_priority_and_exit_badge_behave_as_specified() {
         let (_dir, service) = test_service();
         let mut snapshot = service.snapshot();
-        snapshot.mesh.profiles = vec![
+        std::sync::Arc::make_mut(&mut snapshot.mesh).profiles = vec![
             sample_profile("et-1", "First", MeshProvider::EasyTier).summary(),
             sample_profile("et-2", "Startup", MeshProvider::EasyTier).summary(),
             sample_profile("et-3", "Override", MeshProvider::EasyTier).summary(),
         ];
-        snapshot.settings.startup_easytier = Some("et-2".into());
+        std::sync::Arc::make_mut(&mut snapshot.settings).startup_easytier = Some("et-2".into());
 
         // Startup preferred beats first profile
         let preferred = HeaderMeshState::from_snapshot(
@@ -1377,7 +1390,9 @@ mod tests {
         assert_eq!(overridden.selected_profile_id, "et-3");
 
         // Retrying beats UI override
-        snapshot.mesh_reconnecting.insert("et-2".into());
+        std::sync::Arc::make_mut(&mut snapshot.mesh)
+            .reconnecting
+            .insert("et-2".into());
         let retrying = HeaderMeshState::from_snapshot(
             &snapshot,
             MeshProvider::EasyTier,
@@ -1389,22 +1404,25 @@ mod tests {
         assert_eq!(retrying.selected_profile_id, "et-2");
 
         // Active runtime beats retrying and UI override, and active exit badge only shows when !compact
-        snapshot.mesh.networks = vec![MeshRuntimeView {
+        std::sync::Arc::make_mut(&mut snapshot.mesh).networks = vec![MeshRuntimeView {
             profile_id: "et-1".into(),
             provider: MeshProvider::EasyTier,
             phase: MeshPhase::Connected,
             addresses: vec!["10.126.126.2/24".into()],
             ..Default::default()
         }];
-        snapshot.model.work_mode = WorkMode::Mesh;
-        snapshot.model.mesh_mode.target = Some(MeshExitTarget {
-            profile_id: "et-1".into(),
-            provider: MeshProvider::EasyTier,
-            peer_id: "peer-1".into(),
-            name: "Home-Gateway".into(),
-            address: "10.126.126.1".into(),
-            gateway_id: "mesh-exit-et-1".into(),
-        });
+        {
+            let model = std::sync::Arc::make_mut(&mut snapshot.model);
+            model.work_mode = WorkMode::Mesh;
+            model.mesh_mode.target = Some(MeshExitTarget {
+                profile_id: "et-1".into(),
+                provider: MeshProvider::EasyTier,
+                peer_id: "peer-1".into(),
+                name: "Home-Gateway".into(),
+                address: "10.126.126.1".into(),
+                gateway_id: "mesh-exit-et-1".into(),
+            });
+        }
         let active = HeaderMeshState::from_snapshot(
             &snapshot,
             MeshProvider::EasyTier,

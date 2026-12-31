@@ -211,9 +211,21 @@ impl AppView {
             .model
             .nodes
             .iter()
-            .filter(|node| query.is_empty() || node.name.to_lowercase().contains(&query))
+            .filter(|node| {
+                query.is_empty()
+                    || self
+                        .snapshot
+                        .node_display_name(node)
+                        .to_lowercase()
+                        .contains(&query)
+            })
             .map(|node| {
-                let name = display_node_name(node, self.hide_ips, &suffixes);
+                let name = display_node_name(
+                    node,
+                    self.hide_ips,
+                    &suffixes,
+                    &self.snapshot.mesh.exit_node_names,
+                );
                 let usable = self
                     .snapshot
                     .model
@@ -381,7 +393,12 @@ impl AppView {
             return;
         };
         let suffixes = self.snapshot.mesh.magic_dns_suffixes();
-        let name = display_node_name(node, self.hide_ips, &suffixes);
+        let name = display_node_name(
+            node,
+            self.hide_ips,
+            &suffixes,
+            &self.snapshot.mesh.exit_node_names,
+        );
         let original: BTreeSet<_> = self
             .snapshot
             .model

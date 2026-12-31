@@ -525,9 +525,7 @@ impl AppService {
         {
             Ok(true) => {
                 self.bump_revisions(&[ConfigSubdomain::NodeSelection]);
-                self.inner.traffic.lock().reset();
-                self.inner.connections.write().clear();
-                *self.inner.proxies.write() = Default::default();
+                self.reset_runtime_telemetry();
                 let delta = scores
                     .map(|(old, new)| {
                         format!("（{} → {}）", old.round() as u32, new.round() as u32)

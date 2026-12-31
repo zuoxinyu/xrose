@@ -23,12 +23,13 @@ pub(super) struct InboxRow {
 
 pub(crate) fn inbox_count(snapshot: &UiSnapshot) -> usize {
     snapshot
-        .mesh_trust
+        .mesh
+        .trust
         .pending
         .iter()
         .filter(|p| p.remaining > 0)
         .count()
-        + usize::from(snapshot.mesh_sync.review.is_some())
+        + usize::from(snapshot.mesh.sync.review.is_some())
 }
 
 pub(super) fn remaining(lang: Language, seconds: u64) -> String {
@@ -217,7 +218,8 @@ impl AppView {
         let lang = self.lang();
         let mut rows: Vec<_> = self
             .snapshot
-            .mesh_trust
+            .mesh
+            .trust
             .pending
             .iter()
             .filter(|r| r.remaining > 0)
@@ -230,7 +232,7 @@ impl AppView {
                 }
             })
             .collect();
-        if let Some(review) = &self.snapshot.mesh_sync.review {
+        if let Some(review) = &self.snapshot.mesh.sync.review {
             rows.push(InboxRow {
                 target: InboxTarget::Preview(review.id.clone()),
                 title: tr(lang, "预览收到的配置", "Review received configuration"),
@@ -359,7 +361,7 @@ impl AppView {
         let lang = self.lang();
         let p = palette(cx);
         let hidden = self.hide_ips && !*request.revealed.read(cx);
-        let Some(req) = pending(&self.snapshot.mesh_trust, &request.id) else {
+        let Some(req) = pending(&self.snapshot.mesh.trust, &request.id) else {
             return dialogs::dialog_shell(
                 dialog,
                 tr(lang, "请求已结束", "Request ended"),
@@ -438,7 +440,7 @@ impl AppView {
         );
         if hidden {
             body = body.child(privacy_hint(lang, &p, &request.revealed, cx));
-        } else if self.snapshot.mesh_trust.error.is_some() {
+        } else if self.snapshot.mesh.trust.error.is_some() {
             body = body.child(div().text_color(p.danger_text).child(tr(
                 lang,
                 "设备信任不可用，请前往组网页恢复。",
@@ -720,7 +722,7 @@ impl AppView {
                     if !foreground(window) {return false;}
                     let _ = view.update(cx, |this,cx| {
                         this.refresh_snapshot();
-                        if (!this.hide_ips || *revealed.read(cx)) && xrose_core::mesh::inbox::controlled_available() && pending(&this.snapshot.mesh_trust,&id).is_some_and(|r| matches!(&r.kind, RequestKind::Files {entries, manual:true} if entries.len()==count)) {
+                        if (!this.hide_ips || *revealed.read(cx)) && xrose_core::mesh::inbox::controlled_available() && pending(&this.snapshot.mesh.trust,&id).is_some_and(|r| matches!(&r.kind, RequestKind::Files {entries, manual:true} if entries.len()==count)) {
                             this.service.answer_mesh_trust(&id,true,BTreeSet::from(["delete".to_owned()]),false);
                         }
                         this.sync(cx);
@@ -743,7 +745,7 @@ impl AppView {
             return;
         }
         self.refresh_snapshot();
-        let trust = &self.snapshot.mesh_trust;
+        let trust = &self.snapshot.mesh.trust;
         let id = &request.id;
         let actionable = pending(trust, id).is_some_and(|req| {
             !allow

@@ -13,9 +13,10 @@ use crate::model::{Matchers, RouteAction, RouteActionKind};
 impl AppService {
     pub(super) fn install_failed_connection_log_observer(&self) {
         let weak = Arc::downgrade(&self.inner);
-        self.logs().set_core_line_observer(move |_stream, line| {
+        self.logs().set_core_line_observer(move |stream, line| {
             let Some(inner) = weak.upgrade() else { return };
             let service = AppService { inner };
+            service.inner.core.observe_core_log_line(stream, line);
             let core = service
                 .process_state()
                 .core

@@ -1,6 +1,8 @@
 use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use arc_swap::ArcSwap;
 use base64::Engine;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -361,12 +363,16 @@ struct GrantState {
 pub struct GrantManager {
     paths: AppPaths,
     state: Mutex<GrantState>,
+    published_grants: ArcSwap<Vec<GrantRecord>>,
+    published_audit: ArcSwap<Vec<AuditEntry>>,
 }
 
 impl GrantManager {
     pub fn load(paths: AppPaths) -> Self {
         let grants = load_grants(&paths);
         let audit = load_audit(&paths);
+        let published_grants = ArcSwap::from_pointee(grants.clone());
+        let published_audit = ArcSwap::from_pointee(audit.clone());
         Self {
             paths,
             state: Mutex::new(GrantState {
@@ -375,6 +381,8 @@ impl GrantManager {
                 rates: HashMap::new(),
                 last_persisted_used: HashMap::new(),
             }),
+            published_grants,
+            published_audit,
         }
     }
 
@@ -382,16 +390,26 @@ impl GrantManager {
         let grants = load_grants(&self.paths);
         let audit = load_audit(&self.paths);
         let mut guard = self.state.lock();
-        guard.grants = grants;
-        guard.audit = VecDeque::from(audit);
+        guard.grants = grants.clone();
+        guard.audit = VecDeque::from(audit.clone());
+        self.published_grants.store(Arc::new(grants));
+        self.published_audit.store(Arc::new(audit));
+    }
+
+    pub fn list_grants_arc(&self) -> Arc<Vec<GrantRecord>> {
+        self.published_grants.load_full()
     }
 
     pub fn list_grants(&self) -> Vec<GrantRecord> {
-        self.state.lock().grants.clone()
+        (*self.list_grants_arc()).clone()
+    }
+
+    pub fn list_audit_arc(&self) -> Arc<Vec<AuditEntry>> {
+        self.published_audit.load_full()
     }
 
     pub fn list_audit(&self) -> Vec<AuditEntry> {
-        self.state.lock().audit.iter().cloned().collect()
+        (*self.list_audit_arc()).clone()
     }
 
     pub fn create_grant(
@@ -431,6 +449,7 @@ impl GrantManager {
         let mut guard = self.state.lock();
         guard.grants.push(record.clone());
         save_grants(&self.paths, &guard.grants)?;
+        self.published_grants.store(Arc::new(guard.grants.clone()));
         Ok(IssuedGrant { record, token })
     }
 
@@ -442,6 +461,7 @@ impl GrantManager {
         if grant.revoked_at.is_none() {
             grant.revoked_at = Some(now_unix());
             save_grants(&self.paths, &guard.grants)?;
+            self.published_grants.store(Arc::new(guard.grants.clone()));
         }
         Ok(true)
     }
@@ -454,6 +474,7 @@ impl GrantManager {
         let removed = guard.grants.len() != before;
         if removed {
             save_grants(&self.paths, &guard.grants)?;
+            self.published_grants.store(Arc::new(guard.grants.clone()));
         }
         Ok(removed)
     }
@@ -482,6 +503,7 @@ impl GrantManager {
             .check_and_record(bucket)?;
         guard.grants[idx].last_used_at = Some(now);
         let snapshot = guard.grants[idx].clone();
+        self.published_grants.store(Arc::new(guard.grants.clone()));
         let should_persist = guard
             .last_persisted_used
             .get(&grant_id)
@@ -523,6 +545,7 @@ impl GrantManager {
             guard.audit.pop_back();
         }
         let entries: Vec<AuditEntry> = guard.audit.iter().cloned().collect();
+        self.published_audit.store(Arc::new(entries.clone()));
         let _ = save_audit(&self.paths, &entries);
     }
 }

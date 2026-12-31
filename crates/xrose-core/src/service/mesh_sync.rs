@@ -149,6 +149,7 @@ impl AppService {
                 active,
                 bundle,
             }));
+            service.publish_mesh_view();
             service.set_busy("mesh-share", false);
         });
     }
@@ -158,6 +159,7 @@ impl AppService {
             .draft
             .lock()
             .take_if(|d| d.view.profile == profile);
+        self.publish_mesh_view();
     }
     pub fn offer_mesh_data(&self, profile: String, draft_id: String, keys: BTreeSet<String>) {
         self.offer_mesh_data_with_mode(profile, draft_id, keys, ShareMode::SharingCode);
@@ -231,6 +233,7 @@ impl AppService {
                 offer.generation = draft.generation;
                 service.close_mesh_share(&profile);
                 *service.inner.mesh_sync.offer.lock() = Some(Arc::new(offer));
+                service.publish_mesh_view();
                 Ok(())
             })();
             service.set_busy("mesh-share", false);
@@ -254,6 +257,7 @@ impl AppService {
             .offer
             .lock()
             .take_if(|o| o.profile == profile);
+        self.publish_mesh_view();
     }
     pub fn receive_mesh_data(&self, profile: String, peer: String, code: String) {
         if code.trim().is_empty() {
@@ -344,6 +348,8 @@ impl AppService {
             baseline,
             incoming,
         }));
+        drop(pending);
+        self.publish_mesh_view();
         Ok(())
     }
     pub fn cancel_mesh_review(&self, id: &str) {
@@ -352,6 +358,7 @@ impl AppService {
             .pending
             .lock()
             .take_if(|p| p.view.id == id);
+        self.publish_mesh_view();
     }
     pub fn merge_mesh_data(&self, id: String, keys: BTreeSet<String>) {
         if !self.inner.busy.write().insert("mesh-sync".into()) {
@@ -361,6 +368,7 @@ impl AppService {
         self.spawn(async move {
             let _guard = service.inner.mesh.operation.lock().await;
             let result = service.commit_mesh_review(&id, &keys);
+            service.publish_mesh_view();
             service.set_busy("mesh-sync", false);
             match result {
                 Ok(()) => service.toast(ToastLevel::Success, "已合并所选配置"),

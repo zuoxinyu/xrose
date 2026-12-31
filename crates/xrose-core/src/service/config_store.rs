@@ -22,7 +22,7 @@ use crate::util::now_unix;
 use super::{AppService, ConfigSubdomain, ProfileRevisions, ToastLevel};
 
 /// Immutable snapshot of all persisted user configuration and its revision counters.
-#[derive(Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ConfigState {
     pub profile_id: Option<String>,
     pub model: Arc<AppModel>,

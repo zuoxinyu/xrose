@@ -131,6 +131,7 @@ impl OperationsState {
 
 pub struct McpEngine {
     paths: AppPaths,
+    endpoint_arc: Arc<String>,
     pub grants: GrantManager,
     plans: Mutex<HashMap<(String, String), StoredPlan>>,
     operations: Mutex<OperationsState>,
@@ -139,14 +140,17 @@ pub struct McpEngine {
     #[cfg(test)]
     rollback_timeout_override: Mutex<Option<std::time::Duration>>,
     ipc_server: Mutex<Option<McpIpcServer>>,
-    conflict: Mutex<bool>,
+    running: std::sync::atomic::AtomicBool,
+    conflict: std::sync::atomic::AtomicBool,
 }
 
 impl McpEngine {
     pub fn new(paths: AppPaths) -> Self {
+        let endpoint_arc = Arc::new(endpoint_display(&paths));
         let grants = GrantManager::load(paths.clone());
         Self {
             paths,
+            endpoint_arc,
             grants,
             plans: Mutex::new(HashMap::new()),
             operations: Mutex::new(OperationsState::new()),
@@ -155,20 +159,25 @@ impl McpEngine {
             #[cfg(test)]
             rollback_timeout_override: Mutex::new(None),
             ipc_server: Mutex::new(None),
-            conflict: Mutex::new(false),
+            running: std::sync::atomic::AtomicBool::new(false),
+            conflict: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
     pub fn is_running(&self) -> bool {
-        self.ipc_server.lock().is_some()
+        self.running.load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub fn has_conflict(&self) -> bool {
-        *self.conflict.lock()
+        self.conflict.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn endpoint_arc(&self) -> Arc<String> {
+        self.endpoint_arc.clone()
     }
 
     pub fn endpoint(&self) -> String {
-        endpoint_display(&self.paths)
+        (*self.endpoint_arc).clone()
     }
 
     pub fn status(&self, settings: &Settings) -> McpOwnerStatus {
@@ -190,17 +199,20 @@ impl McpEngine {
     ) -> Result<()> {
         let mut server_slot = self.ipc_server.lock();
         if server_slot.is_some() {
-            *self.conflict.lock() = false;
+            self.conflict
+                .store(false, std::sync::atomic::Ordering::Release);
             return Ok(());
         }
         let live = count_live_instances(&self.paths);
         if live > 1 {
-            *self.conflict.lock() = true;
+            self.conflict
+                .store(true, std::sync::atomic::Ordering::Release);
             return Err(crate::Error::other(
                 "检测到同一数据目录存在多个运行中的 Xrose 实例，已暂停启动 MCP 服务",
             ));
         }
-        *self.conflict.lock() = false;
+        self.conflict
+            .store(false, std::sync::atomic::Ordering::Release);
 
         let engine = Arc::clone(self);
         let svc = service.clone();
@@ -210,6 +222,8 @@ impl McpEngine {
             async move { engine.dispatch_request(&svc, req).await }
         })?;
         *server_slot = Some(server);
+        self.running
+            .store(true, std::sync::atomic::Ordering::Release);
         Ok(())
     }
 
@@ -223,11 +237,22 @@ impl McpEngine {
         if let Some(server) = self.ipc_server.lock().take() {
             server.stop();
         }
-        *self.conflict.lock() = false;
+        self.running
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.conflict
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn list_grants_arc(&self) -> Arc<Vec<GrantRecord>> {
+        self.grants.list_grants_arc()
     }
 
     pub fn list_grants(&self) -> Vec<GrantRecord> {
         self.grants.list_grants()
+    }
+
+    pub fn list_audit_arc(&self) -> Arc<Vec<AuditEntry>> {
+        self.grants.list_audit_arc()
     }
 
     pub fn list_audit(&self) -> Vec<AuditEntry> {

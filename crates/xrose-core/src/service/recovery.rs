@@ -98,9 +98,7 @@ impl AppService {
         if !self.record_outcome(&outcome) || !outcome.started {
             return Err(Error::config("原代理配置校验失败"));
         }
-        self.inner.traffic.lock().reset();
-        self.inner.connections.write().clear();
-        *self.inner.proxies.write() = Default::default();
+        self.reset_runtime_telemetry();
         self.sync_vpn_monitor();
         self.reapply_system_proxy();
         Ok(())

@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use arc_swap::ArcSwap;
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -131,6 +132,7 @@ struct RunContext {
     spec: SpawnSpec,
     logs: LogBus,
     state: Arc<RwLock<ProcessState>>,
+    published_state: Arc<ArcSwap<ProcessState>>,
     stop: watch::Receiver<bool>,
     stop_requested: Arc<AtomicBool>,
     phase_tx: watch::Sender<u64>,
@@ -143,6 +145,7 @@ struct RunContext {
 /// the watchdog.
 pub struct ProcessSupervisor {
     state: Arc<RwLock<ProcessState>>,
+    published_state: Arc<ArcSwap<ProcessState>>,
     stop_tx: Mutex<Option<watch::Sender<bool>>>,
     stop_requested: Arc<AtomicBool>,
     closed: AtomicBool,
@@ -159,6 +162,7 @@ impl ProcessSupervisor {
         let (phase_tx, _) = watch::channel(0u64);
         Self {
             state: Arc::new(RwLock::new(ProcessState::default())),
+            published_state: Arc::new(ArcSwap::from_pointee(ProcessState::default())),
             stop_tx: Mutex::new(None),
             stop_requested: Arc::new(AtomicBool::new(false)),
             closed: AtomicBool::new(false),
@@ -171,8 +175,18 @@ impl ProcessSupervisor {
         }
     }
 
+    pub fn state_arc(&self) -> Arc<ProcessState> {
+        self.published_state.load_full()
+    }
+
     pub fn state(&self) -> ProcessState {
-        self.state.read().clone()
+        (*self.state_arc()).clone()
+    }
+
+    fn update_state(&self, f: impl FnOnce(&mut ProcessState)) {
+        let mut state = self.state.write();
+        f(&mut state);
+        self.published_state.store(Arc::new(state.clone()));
     }
 
     pub fn logs(&self) -> &LogBus {
@@ -197,8 +211,7 @@ impl ProcessSupervisor {
         *self.watchdog.lock() = watchdog;
         *self.spec.lock() = Some(spec.clone());
         self.tail.lock().clear();
-        {
-            let mut state = self.state.write();
+        self.update_state(|state| {
             state.phase = ProcessPhase::Starting;
             state.core = Some(spec.core);
             state.pid = None;
@@ -206,7 +219,7 @@ impl ProcessSupervisor {
             state.binary = Some(spec.program.display().to_string());
             state.restarts = 0;
             state.last_exit = None;
-        }
+        });
         self.logs.push(
             LogStream::App,
             LogLevel::Info,
@@ -221,6 +234,7 @@ impl ProcessSupervisor {
             spec,
             logs: self.logs.clone(),
             state: self.state.clone(),
+            published_state: self.published_state.clone(),
             stop: rx,
             stop_requested: self.stop_requested.clone(),
             phase_tx: self.phase_tx.clone(),
@@ -245,22 +259,22 @@ impl ProcessSupervisor {
 
     async fn stop_with_timeout(&self, timeout: Duration) -> Result<()> {
         let mut phase_rx = self.phase_tx.subscribe();
-        if !self.state.read().phase.is_alive() {
-            let mut state = self.state.write();
-            state.phase = ProcessPhase::Stopped;
-            state.pid = None;
+        if !self.state_arc().phase.is_alive() {
+            self.update_state(|state| {
+                state.phase = ProcessPhase::Stopped;
+                state.pid = None;
+            });
             return Ok(());
         }
         self.stop_requested.store(true, Ordering::SeqCst);
         if let Some(tx) = self.stop_tx.lock().as_ref() {
             let _ = tx.send(true);
         }
-        {
-            let mut state = self.state.write();
+        self.update_state(|state| {
             if state.phase.is_alive() {
                 state.phase = ProcessPhase::Stopping;
             }
-        }
+        });
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             if !self.state.read().phase.is_alive() {
@@ -320,8 +334,7 @@ async fn run_loop(mut ctx: RunContext) {
             }
         };
         let pid = child.id();
-        {
-            let mut state = ctx.state.write();
+        update_ctx_state(&ctx, |state| {
             state.phase = ProcessPhase::Running;
             state.pid = pid;
             state.helper_session = match &child {
@@ -330,7 +343,7 @@ async fn run_loop(mut ctx: RunContext) {
             };
             state.started_at = Some(now_unix());
             state.restarts = attempt;
-        }
+        });
         ctx.logs.push(
             LogStream::App,
             LogLevel::Info,
@@ -389,11 +402,10 @@ async fn run_loop(mut ctx: RunContext) {
             LogLevel::Warn,
             format!("core 退出：{}", info.reason),
         );
-        {
-            let mut state = ctx.state.write();
+        update_ctx_state(&ctx, |state| {
             state.pid = None;
             state.last_exit = Some(info.clone());
-        }
+        });
         let watchdog = *ctx.watchdog.lock();
         if watchdog.enabled && attempt < watchdog.max_retries {
             attempt += 1;
@@ -406,11 +418,10 @@ async fn run_loop(mut ctx: RunContext) {
                     backoff, attempt, watchdog.max_retries
                 ),
             );
-            {
-                let mut state = ctx.state.write();
+            update_ctx_state(&ctx, |state| {
                 state.phase = ProcessPhase::Starting;
                 state.restarts = attempt;
-            }
+            });
             tokio::select! {
                 _ = tokio::time::sleep(backoff) => {}
                 _ = ctx.stop.changed() => {
@@ -423,12 +434,11 @@ async fn run_loop(mut ctx: RunContext) {
             }
             continue;
         }
-        {
-            let mut state = ctx.state.write();
+        update_ctx_state(&ctx, |state| {
             state.phase = ProcessPhase::Failed;
             state.pid = None;
             state.last_exit = Some(info);
-        }
+        });
         ctx.phase_tx.send_modify(|seq| *seq += 1);
         return;
     }
@@ -539,22 +549,26 @@ where
     });
 }
 
+fn update_ctx_state(ctx: &RunContext, f: impl FnOnce(&mut ProcessState)) {
+    let mut state = ctx.state.write();
+    f(&mut state);
+    ctx.published_state.store(Arc::new(state.clone()));
+}
+
 fn mark_stopped(ctx: &RunContext) {
-    {
-        let mut state = ctx.state.write();
+    update_ctx_state(ctx, |state| {
         state.phase = ProcessPhase::Stopped;
         state.pid = None;
-    }
+    });
     ctx.phase_tx.send_modify(|seq| *seq += 1);
 }
 
 async fn fail_or_retry(ctx: &RunContext, info: ExitInfo, _attempt: &mut u32) -> Option<()> {
-    {
-        let mut state = ctx.state.write();
+    update_ctx_state(ctx, |state| {
         state.phase = ProcessPhase::Failed;
         state.pid = None;
         state.last_exit = Some(info);
-    }
+    });
     ctx.phase_tx.send_modify(|seq| *seq += 1);
     None
 }

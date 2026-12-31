@@ -85,7 +85,7 @@ fn mock_core_executable(fail_check: bool) -> std::path::PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let check_exit = if fail_check { 1 } else { 0 };
         let body = format!(
-            "#!/bin/sh\nif [ \"$1\" = \"version\" ]; then\n  echo \"sing-box version 1.12.0\"\n  exit 0\nfi\nif [ \"$1\" = \"check\" ]; then\n  exit {check_exit}\nfi\nsleep 30\n"
+            "#!/bin/sh\nif [ \"$1\" = \"version\" ]; then\n  echo \"sing-box version 1.12.0\"\n  exit 0\nfi\nif [ \"$1\" = \"check\" ]; then\n  exit {check_exit}\nfi\nsleep 300\n"
         );
         std::fs::write(&path, body).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -98,18 +98,18 @@ fn mock_core_executable(fail_check: bool) -> std::path::PathBuf {
         static BUILD_LOCK: Mutex<()> = Mutex::new(());
         let dir = MOCK_DIR.get_or_init(|| tempfile::tempdir().unwrap());
         let name = if fail_check {
-            "mock-fail-sing-box.exe"
+            "mock-fail-sing-box-v3.exe"
         } else {
-            "mock-sing-box-v2.exe"
+            "mock-sing-box-v3.exe"
         };
         let exe = dir.path().join(name);
         let _guard = BUILD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         if !exe.exists() {
             let tmp_exe = dir.path().join(format!("{name}.tmp-build.exe"));
             let src = dir.path().join(if fail_check {
-                "mock_fail_v2.rs"
+                "mock_fail_v3.rs"
             } else {
-                "mock_ok_v2.rs"
+                "mock_ok_v3.rs"
             });
             let check_body = if fail_check {
                 "eprintln!(\"invalid test config\"); std::process::exit(1);"
@@ -142,8 +142,14 @@ fn main() {{
                             .collect();
                         if let Ok(port) = digits.parse::<u16>() {{
                             if port > 0 {{
-                                if let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", port)) {{
-                                    listeners.push(listener);
+                                for _ in 0..40 {{
+                                    match std::net::TcpListener::bind(("127.0.0.1", port)) {{
+                                        Ok(listener) => {{
+                                            listeners.push(listener);
+                                            break;
+                                        }}
+                                        Err(_) => std::thread::sleep(std::time::Duration::from_millis(25)),
+                                    }}
                                 }}
                             }}
                         }}
@@ -153,7 +159,7 @@ fn main() {{
         }}
     }}
     let _keep = listeners;
-    std::thread::sleep(std::time::Duration::from_secs(30));
+    std::thread::sleep(std::time::Duration::from_secs(300));
 }}
 "#
                 ),

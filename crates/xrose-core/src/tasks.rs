@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
@@ -109,16 +110,48 @@ impl State {
             self.cancels.remove(&id);
         }
     }
+    fn snapshot_vec(&self) -> Vec<BackgroundTask> {
+        let mut active: Vec<BackgroundTask> = self
+            .tasks
+            .values()
+            .filter(|t| t.is_active())
+            .cloned()
+            .collect();
+        active.sort_by(|a, b| {
+            b.started_at
+                .cmp(&a.started_at)
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        let mut finished: Vec<BackgroundTask> = self
+            .tasks
+            .values()
+            .filter(|t| !t.is_active())
+            .cloned()
+            .collect();
+        finished.sort_by(|a, b| {
+            b.finished_at
+                .unwrap_or(b.updated_at)
+                .cmp(&a.finished_at.unwrap_or(a.updated_at))
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        active.extend(finished);
+        active
+    }
 }
 
 #[derive(Default)]
 pub struct TaskManager {
     state: Mutex<State>,
+    published: ArcSwap<Vec<BackgroundTask>>,
 }
 
 impl TaskManager {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    fn publish_locked(&self, state: &State) {
+        self.published.store(Arc::new(state.snapshot_vec()));
     }
 
     pub fn start(
@@ -153,6 +186,7 @@ impl TaskManager {
                     .cancels
                     .insert(id.clone(), CancelEntry::Token(cancel.clone()));
             }
+            self.publish_locked(&state);
             id
         };
         TaskHandle {
@@ -188,6 +222,7 @@ impl TaskManager {
             },
         );
         state.cancels.insert(id, CancelEntry::Callback(on_cancel));
+        self.publish_locked(&state);
     }
 
     pub fn upsert_external(
@@ -231,6 +266,7 @@ impl TaskManager {
             state.cancels.remove(&id);
             state.prune_finished();
         }
+        self.publish_locked(&state);
     }
 
     pub fn get(&self, id: &str) -> Option<BackgroundTask> {
@@ -255,7 +291,9 @@ impl TaskManager {
             if task.detail.is_empty() {
                 task.detail = "已取消".into();
             }
-            state.cancels.remove(id)
+            let entry = state.cancels.remove(id);
+            self.publish_locked(&state);
+            entry
         };
         if let Some(entry) = cancel_entry {
             match entry {
@@ -271,35 +309,15 @@ impl TaskManager {
         state.tasks.retain(|_, task| task.is_active());
         let active_ids: Vec<String> = state.tasks.keys().cloned().collect();
         state.cancels.retain(|id, _| active_ids.contains(id));
+        self.publish_locked(&state);
+    }
+
+    pub fn snapshot_arc(&self) -> Arc<Vec<BackgroundTask>> {
+        self.published.load_full()
     }
 
     pub fn snapshot(&self) -> Vec<BackgroundTask> {
-        let state = self.state.lock();
-        let mut active: Vec<BackgroundTask> = state
-            .tasks
-            .values()
-            .filter(|t| t.is_active())
-            .cloned()
-            .collect();
-        active.sort_by(|a, b| {
-            b.started_at
-                .cmp(&a.started_at)
-                .then_with(|| b.id.cmp(&a.id))
-        });
-        let mut finished: Vec<BackgroundTask> = state
-            .tasks
-            .values()
-            .filter(|t| !t.is_active())
-            .cloned()
-            .collect();
-        finished.sort_by(|a, b| {
-            b.finished_at
-                .unwrap_or(b.updated_at)
-                .cmp(&a.finished_at.unwrap_or(a.updated_at))
-                .then_with(|| b.id.cmp(&a.id))
-        });
-        active.extend(finished);
-        active
+        (*self.snapshot_arc()).clone()
     }
 
     fn update(&self, id: &str, f: impl FnOnce(&mut BackgroundTask)) {
@@ -307,6 +325,7 @@ impl TaskManager {
         if let Some(task) = state.tasks.get_mut(id) {
             f(task);
             task.updated_at = now_unix();
+            self.publish_locked(&state);
         }
     }
 
@@ -338,6 +357,7 @@ impl TaskManager {
         }
         state.cancels.remove(id);
         state.prune_finished();
+        self.publish_locked(&state);
     }
 }
 

@@ -225,6 +225,7 @@ impl AppService {
                     );
                 }
             }
+            service.publish_mesh_view();
             service.set_busy("mesh-exit", false);
             service.set_busy("mesh", false);
         });
@@ -246,6 +247,7 @@ impl AppService {
             let result = service
                 .switch_mesh_exit(&profile_id, &peer_id, &group_id, active_profile.as_deref())
                 .await;
+            service.publish_mesh_view();
             service.set_busy("core", false);
             service.set_busy("mesh-exit", false);
             service.set_busy("mesh", false);

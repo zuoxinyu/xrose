@@ -76,8 +76,8 @@ impl TrafficPopoverState {
             helper_available: snapshot.platform.helper_available,
             elevated: snapshot.platform.elevated,
             socks_port: snapshot.settings.mixed_port,
-            active_proxy_addresses: snapshot.active_proxy_addresses.clone(),
-            active_tun_interface: snapshot.active_tun_interface.clone(),
+            active_proxy_addresses: (*snapshot.active_proxy_addresses).clone(),
+            active_tun_interface: snapshot.active_tun_interface.as_deref().cloned(),
         }
     }
 

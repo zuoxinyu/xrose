@@ -22,6 +22,7 @@ pub mod mesh_trust;
 mod network_diagnostics;
 mod node_switch;
 mod outbound_groups;
+mod published;
 mod recovery;
 mod reload;
 mod routing_transfer;
@@ -71,6 +72,10 @@ use crate::trace::{self, TraceSession};
 use crate::traffic_statistics::CoreEpoch;
 use crate::updates::{self, AppUpdate, RuleSetUpdate, UpdateCandidate};
 use crate::util::now_unix;
+use published::{
+    PublishedArc, PublishedArcOption, PublishedCell, PublishedMapped, PublishedMappedOption,
+    PublishedOption,
+};
 
 // Pasted links have historically shared this synthetic source, not a node subscription.
 const PASTED_SOURCE: &str = "import";
@@ -470,81 +475,106 @@ pub struct RuntimeView {
     pub error: Option<String>,
 }
 
-/// Everything the UI needs for one frame. Cloned at ~3 Hz by the view.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct UiSnapshot {
+/// Published mesh UI view combining runtime status, peer metadata, and exit display names.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MeshView {
+    #[serde(flatten, default)]
+    pub snapshot: crate::mesh::MeshSnapshot,
     #[serde(default)]
-    pub mesh: crate::mesh::MeshSnapshot,
+    pub exit_node_names: BTreeMap<String, String>,
     #[serde(default)]
-    pub mesh_peer_prefs: BTreeMap<String, crate::mesh::MeshPeerPrefs>,
+    pub peer_prefs: BTreeMap<String, crate::mesh::MeshPeerPrefs>,
     #[serde(default)]
     pub tailremote: crate::tailremote::TailRemoteStatus,
     #[serde(default)]
-    pub mesh_reconnecting: BTreeSet<String>,
+    pub reconnecting: BTreeSet<String>,
     #[serde(default)]
-    pub mesh_connection_errors: BTreeMap<String, String>,
+    pub connection_errors: BTreeMap<String, String>,
     #[serde(default)]
-    pub mesh_sync: mesh_sync::SyncView,
+    pub sync: mesh_sync::SyncView,
     #[serde(skip)]
-    pub mesh_trust: mesh_trust::TrustView,
-    pub app_version: String,
-    pub settings: Settings,
-    pub model: AppModel,
-    pub process: ProcessState,
-    pub subscriptions: Vec<Subscription>,
-    pub profiles: Vec<ProfileMeta>,
+    pub trust: mesh_trust::TrustView,
+}
+
+impl std::ops::Deref for MeshView {
+    type Target = crate::mesh::MeshSnapshot;
+
+    fn deref(&self) -> &Self::Target {
+        &self.snapshot
+    }
+}
+
+impl std::ops::DerefMut for MeshView {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.snapshot
+    }
+}
+
+/// Everything the UI needs for one frame. Cloned cheaply via `Arc` shards.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UiSnapshot {
+    #[serde(default)]
+    pub mesh: Arc<MeshView>,
+    #[serde(skip)]
+    pub config: Arc<ConfigState>,
+    pub app_version: Arc<String>,
+    pub settings: Arc<Settings>,
+    pub model: Arc<AppModel>,
+    pub process: Arc<ProcessState>,
+    pub subscriptions: Arc<Vec<Subscription>>,
+    pub profiles: Arc<Vec<ProfileMeta>>,
     pub active_profile: Option<String>,
-    pub runtime: RuntimeView,
+    pub runtime: Arc<RuntimeView>,
     #[serde(default)]
     pub traffic_statistics: Arc<crate::traffic_statistics::TrafficStatisticsView>,
-    pub latency: BTreeMap<String, LatencyEntry>,
+    pub latency: Arc<BTreeMap<String, LatencyEntry>>,
     #[serde(default)]
     pub node_health: Arc<BTreeMap<String, crate::runtime::health::NodeHealthView>>,
     #[serde(default)]
     pub probe_budget_used_bytes: u64,
     #[serde(default)]
-    pub downloads: BTreeMap<String, crate::runtime::probe::DownloadResult>,
+    pub downloads: Arc<BTreeMap<String, crate::runtime::probe::DownloadResult>>,
     #[serde(default)]
-    pub node_locations: BTreeMap<String, NodeLocation>,
-    pub validation: Option<ValidationReport>,
-    pub compiled_warnings: Vec<String>,
-    pub compiled_json: Option<String>,
-    pub binaries: Vec<BinaryRecord>,
+    pub node_locations: Arc<BTreeMap<String, NodeLocation>>,
+    pub validation: Option<Arc<ValidationReport>>,
+    pub compiled_warnings: Arc<Vec<String>>,
+    pub compiled_json: Option<Arc<String>>,
+    pub binaries: Arc<Vec<BinaryRecord>>,
     #[serde(default)]
-    pub local_binaries: BTreeMap<String, crate::core::binary::LocalBinaryStatus>,
-    pub toasts: Vec<Toast>,
-    pub busy: Vec<String>,
+    pub local_binaries: Arc<BTreeMap<String, crate::core::binary::LocalBinaryStatus>>,
+    pub toasts: Arc<Vec<Toast>>,
+    pub busy: Arc<Vec<String>>,
     #[serde(default)]
-    pub tasks: Vec<crate::tasks::BackgroundTask>,
-    pub platform: PlatformInfo,
-    pub doctor: Vec<DoctorCheck>,
+    pub tasks: Arc<Vec<crate::tasks::BackgroundTask>>,
+    pub platform: Arc<PlatformInfo>,
+    pub doctor: Arc<Vec<DoctorCheck>>,
     #[serde(skip)]
     pub network_report: Option<Arc<system::net_diag::NetworkReport>>,
     #[serde(skip)]
     pub dns_comparison: Option<Arc<dns::probe::Comparison>>,
     #[serde(default)]
-    pub nat_probe: Option<system::nat::NatProbe>,
-    pub updates: UpdateStatus,
+    pub nat_probe: Option<Arc<system::nat::NatProbe>>,
+    pub updates: Arc<UpdateStatus>,
     pub system_proxy_active: bool,
     #[serde(default)]
     pub system_proxy_status: Option<system::proxy::SystemProxyStatus>,
-    pub pac_url: Option<String>,
+    pub pac_url: Option<Arc<String>>,
     #[serde(default)]
-    pub active_proxy_addresses: Vec<String>,
+    pub active_proxy_addresses: Arc<Vec<String>>,
     #[serde(default)]
-    pub active_tun_interface: Option<String>,
+    pub active_tun_interface: Option<Arc<String>>,
     pub config_dirty: bool,
     #[serde(default)]
     pub auto_reload_pending: bool,
-    pub recovery_note: Option<String>,
-    pub rule_set_updates: Vec<RuleSetUpdate>,
+    pub recovery_note: Option<Arc<String>>,
+    pub rule_set_updates: Arc<Vec<RuleSetUpdate>>,
     #[serde(default)]
-    pub route_import: Option<(String, crate::route::transfer::ImportSummary)>,
+    pub route_import: Option<Arc<(String, crate::route::transfer::ImportSummary)>>,
     #[serde(default)]
-    pub config_import: Option<crate::config_import::ConfigImportView>,
-    pub trace: Option<TraceSession>,
+    pub config_import: Option<Arc<crate::config_import::ConfigImportView>>,
+    pub trace: Option<Arc<TraceSession>>,
     #[serde(default)]
-    pub recording: DiagnosticRecording,
+    pub recording: Arc<DiagnosticRecording>,
     #[serde(default)]
     pub failed_connections: Arc<crate::failed_connections::FailedConnectionsView>,
     #[serde(default)]
@@ -552,20 +582,33 @@ pub struct UiSnapshot {
     #[serde(default)]
     pub mcp_conflict: bool,
     #[serde(default)]
-    pub mcp_endpoint: String,
+    pub mcp_endpoint: Arc<String>,
     #[serde(default)]
-    pub mcp_grants: Vec<crate::mcp::grants::GrantRecord>,
+    pub mcp_grants: Arc<Vec<crate::mcp::grants::GrantRecord>>,
     #[serde(default)]
-    pub mcp_audit: Vec<crate::mcp::grants::AuditEntry>,
+    pub mcp_audit: Arc<Vec<crate::mcp::grants::AuditEntry>>,
 }
 
 impl UiSnapshot {
+    /// Display name for a node, preferring live mesh exit peer names from `MeshView`
+    /// without mutating the stored `AppModel`.
+    pub fn node_display_name<'a>(&'a self, node: &'a Node) -> &'a str {
+        self.mesh
+            .exit_node_names
+            .get(&node.id)
+            .map(String::as_str)
+            .unwrap_or(&node.name)
+    }
+
     /// Resolve the display name and exact link together when a share action runs.
     pub fn share_link(&self, target: &ShareTarget) -> Option<(&str, String)> {
         match target {
             ShareTarget::Node(id) => {
                 let node = self.model.node(id)?;
-                Some((&node.name, crate::subscription::node_to_share_link(node)?))
+                Some((
+                    self.node_display_name(node),
+                    crate::subscription::node_to_share_link(node)?,
+                ))
             }
             ShareTarget::Subscription(id) => {
                 let sub = self.subscriptions.iter().find(|sub| &sub.id == id)?;
@@ -721,11 +764,174 @@ impl Drop for ServiceRuntime {
     }
 }
 
+struct PublishedHelper {
+    inner: RwLock<HelperStatus>,
+    published: arc_swap::ArcSwap<PlatformInfo>,
+    proxy_backend: String,
+    log_dir: String,
+    data_dir: String,
+}
+
+impl PublishedHelper {
+    fn new(
+        initial: HelperStatus,
+        proxy_backend: String,
+        log_dir: String,
+        data_dir: String,
+    ) -> Self {
+        let info = Self::build(&initial, &proxy_backend, &log_dir, &data_dir);
+        Self {
+            inner: RwLock::new(initial),
+            published: arc_swap::ArcSwap::from_pointee(info),
+            proxy_backend,
+            log_dir,
+            data_dir,
+        }
+    }
+
+    fn build(
+        helper: &HelperStatus,
+        proxy_backend: &str,
+        log_dir: &str,
+        data_dir: &str,
+    ) -> PlatformInfo {
+        PlatformInfo {
+            os: std::env::consts::OS.into(),
+            arch: std::env::consts::ARCH.into(),
+            proxy_backend: proxy_backend.to_owned(),
+            elevated: helper.elevated,
+            helper_available: helper.running,
+            helper_installed: helper.installed,
+            helper_needs_update: helper.needs_update,
+            helper_supported: helper.supported,
+            helper_detail: helper.detail.clone(),
+            helper_path: helper.executable.clone(),
+            helper_tun_protocol: system::tun_process::VERSION,
+            helper_running_tun_protocol: helper.running_tun_protocol,
+            mesh_protocol: crate::mesh::PROTOCOL_VERSION,
+            helper_running_mesh_protocol: helper.running_mesh_protocol,
+            database_schema: crate::storage::SCHEMA_VERSION,
+            log_dir: log_dir.to_owned(),
+            data_dir: data_dir.to_owned(),
+        }
+    }
+
+    fn platform(&self) -> Arc<PlatformInfo> {
+        self.published.load_full()
+    }
+
+    fn read(&self) -> parking_lot::RwLockReadGuard<'_, HelperStatus> {
+        self.inner.read()
+    }
+
+    fn write(&self) -> PublishedHelperGuard<'_> {
+        PublishedHelperGuard {
+            guard: self.inner.write(),
+            parent: self,
+        }
+    }
+}
+
+struct PublishedHelperGuard<'a> {
+    guard: parking_lot::RwLockWriteGuard<'a, HelperStatus>,
+    parent: &'a PublishedHelper,
+}
+
+impl std::ops::Deref for PublishedHelperGuard<'_> {
+    type Target = HelperStatus;
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl std::ops::DerefMut for PublishedHelperGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl Drop for PublishedHelperGuard<'_> {
+    fn drop(&mut self) {
+        let info = PublishedHelper::build(
+            &self.guard,
+            &self.parent.proxy_backend,
+            &self.parent.log_dir,
+            &self.parent.data_dir,
+        );
+        self.parent.published.store(Arc::new(info));
+    }
+}
+
+struct PublishedToasts {
+    inner: Mutex<Vec<Toast>>,
+    published: arc_swap::ArcSwap<Vec<Toast>>,
+}
+
+impl Default for PublishedToasts {
+    fn default() -> Self {
+        Self {
+            inner: Mutex::new(Vec::new()),
+            published: arc_swap::ArcSwap::from_pointee(Vec::new()),
+        }
+    }
+}
+
+impl PublishedToasts {
+    fn lock(&self) -> PublishedToastsGuard<'_> {
+        PublishedToastsGuard {
+            guard: self.inner.lock(),
+            published: &self.published,
+        }
+    }
+
+    fn active_arc(&self) -> Arc<Vec<Toast>> {
+        let current = self.published.load_full();
+        let cutoff = now_unix() - TOAST_TTL_SECS;
+        if !current.iter().any(|t| t.at < cutoff) {
+            return current;
+        }
+        if let Some(mut guard) = self.inner.try_lock() {
+            guard.retain(|t| t.at >= cutoff);
+            let next = Arc::new(guard.clone());
+            self.published.store(next.clone());
+            next
+        } else {
+            Arc::new(current.iter().filter(|t| t.at >= cutoff).cloned().collect())
+        }
+    }
+}
+
+struct PublishedToastsGuard<'a> {
+    guard: parking_lot::MutexGuard<'a, Vec<Toast>>,
+    published: &'a arc_swap::ArcSwap<Vec<Toast>>,
+}
+
+impl std::ops::Deref for PublishedToastsGuard<'_> {
+    type Target = Vec<Toast>;
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl std::ops::DerefMut for PublishedToastsGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl Drop for PublishedToastsGuard<'_> {
+    fn drop(&mut self) {
+        self.published.store(Arc::new(self.guard.clone()));
+    }
+}
+
 struct Inner {
-    local_binaries: Arc<RwLock<BTreeMap<String, crate::core::binary::LocalBinaryStatus>>>,
+    app_version: Arc<String>,
+    local_binaries: Arc<PublishedCell<BTreeMap<String, crate::core::binary::LocalBinaryStatus>>>,
     mesh_sync: mesh_sync::SyncState,
     mesh_trust: mesh_trust::State,
     mesh: crate::mesh::controller::MeshController,
+    published_mesh: arc_swap::ArcSwap<MeshView>,
     mesh_reconnect: Mutex<mesh_reconnect::ReconnectState>,
     core_recovery: Mutex<recovery::CoreRecovery>,
     network_recovering: AtomicBool,
@@ -743,6 +949,7 @@ struct Inner {
     shutdown: Once,
     shutting_down: AtomicBool,
     traffic: Mutex<TrafficHistory>,
+    published_runtime: arc_swap::ArcSwap<RuntimeView>,
     statistics: traffic_statistics::StatisticsState,
     connections: RwLock<ConnectionState>,
     rate_tracker: Mutex<(
@@ -752,46 +959,55 @@ struct Inner {
     proxies: RwLock<Arc<BTreeMap<String, ClashProxy>>>,
     vpn_endpoints: RwLock<BTreeMap<String, crate::runtime::VpnEndpointRuntime>>,
     vpn_monitor: Mutex<vpn_auth::VpnMonitorState>,
-    latency: RwLock<BTreeMap<String, LatencyEntry>>,
+    latency: PublishedCell<BTreeMap<String, LatencyEntry>>,
     health: Mutex<crate::runtime::health::HealthEngine>,
     health_views: RwLock<Arc<BTreeMap<String, crate::runtime::health::NodeHealthView>>>,
+    published_health_views:
+        arc_swap::ArcSwap<BTreeMap<String, crate::runtime::health::NodeHealthView>>,
     probe_budget: arc_swap::ArcSwap<ProbeBudgetCache>,
-    downloads: RwLock<BTreeMap<String, crate::runtime::probe::DownloadResult>>,
-    node_locations: RwLock<BTreeMap<String, NodeLocation>>,
-    busy: RwLock<BTreeSet<String>>,
-    toasts: Mutex<Vec<Toast>>,
+    downloads: PublishedCell<BTreeMap<String, crate::runtime::probe::DownloadResult>>,
+    node_locations: PublishedCell<BTreeMap<String, NodeLocation>>,
+    busy: PublishedMapped<BTreeSet<String>, Vec<String>>,
+    toasts: PublishedToasts,
     proxy: Mutex<ProxyManager>,
     proxy_backend: system::ProxyBackend,
     #[cfg(target_os = "macos")]
     proxy_observation: Arc<RwLock<system::proxy::observer::Observation>>,
     proxy_requests: Mutex<system_proxy::Requests>,
-    pac: Mutex<Option<PacServer>>,
-    validation: RwLock<Option<ValidationReport>>,
-    compiled: RwLock<Option<CompiledConfig>>,
-    compiled_json: RwLock<Option<String>>,
-    reload: Mutex<reload::ReloadState>,
+    pac: PublishedMappedOption<Option<PacServer>, String>,
+    validation: PublishedOption<ValidationReport>,
+    compiled: PublishedMapped<Option<CompiledConfig>, Vec<String>>,
+    compiled_json: PublishedOption<String>,
+    reload: reload::PublishedReload,
     reload_wake: tokio::sync::watch::Sender<()>,
     reload_done_tx: tokio::sync::watch::Sender<ApplyReceipt>,
     apply_seq: AtomicU64,
     core_generation: AtomicU64,
     helper_update_attempted: AtomicBool,
-    updates: Mutex<UpdateStatus>,
-    doctor: RwLock<Vec<DoctorCheck>>,
-    network_report: RwLock<Option<Arc<system::net_diag::NetworkReport>>>,
-    dns_comparison: RwLock<Option<Arc<dns::probe::Comparison>>>,
+    updates: PublishedCell<UpdateStatus>,
+    doctor: PublishedCell<Vec<DoctorCheck>>,
+    network_report: PublishedArcOption<system::net_diag::NetworkReport>,
+    dns_comparison: PublishedArcOption<dns::probe::Comparison>,
     nat_probe: RwLock<Option<system::nat::NatProbe>>,
+    published_nat_probe: arc_swap::ArcSwapOption<system::nat::NatProbe>,
     doctor_generation: AtomicU64,
-    recovery_note: RwLock<Option<String>>,
-    helper: RwLock<HelperStatus>,
-    rule_set_updates: RwLock<BTreeMap<String, RuleSetUpdate>>,
+    recovery_note: PublishedOption<String>,
+    helper: PublishedHelper,
+    rule_set_updates: PublishedMapped<BTreeMap<String, RuleSetUpdate>, Vec<RuleSetUpdate>>,
     rule_set_lock: tokio::sync::Mutex<()>,
-    route_import: Mutex<Option<routing_transfer::PendingImport>>,
-    config_import: Mutex<Option<config_import::PendingConfigImport>>,
-    trace: RwLock<Option<TraceSession>>,
+    route_import: PublishedMappedOption<
+        Option<routing_transfer::PendingImport>,
+        (String, crate::route::transfer::ImportSummary),
+    >,
+    config_import: PublishedMappedOption<
+        Option<config_import::PendingConfigImport>,
+        crate::config_import::ConfigImportView,
+    >,
+    trace: PublishedOption<TraceSession>,
     trace_generation: AtomicU64,
-    recording: Mutex<DiagnosticRecording>,
+    recording: PublishedCell<DiagnosticRecording>,
     failed_connections: Mutex<crate::failed_connections::FailedConnectionTracker>,
-    failed_connections_view: RwLock<Arc<crate::failed_connections::FailedConnectionsView>>,
+    failed_connections_view: PublishedArc<crate::failed_connections::FailedConnectionsView>,
     toast_seq: AtomicU64,
     startup_started: AtomicBool,
     last_start_failed: AtomicBool,
@@ -917,6 +1133,24 @@ impl AppService {
         };
         let (reload_done_tx, _) = tokio::sync::watch::channel(ApplyReceipt::default());
         let mcp = Arc::new(crate::mcp::McpEngine::new(paths.clone()));
+        let initial_privacy = settings.privacy_mode;
+        let initial_published_health = if initial_privacy {
+            Arc::new(
+                initial_health_views
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.masked_for_privacy()))
+                    .collect(),
+            )
+        } else {
+            initial_health_views.clone()
+        };
+        let proxy_backend = proxy.backend();
+        let helper = PublishedHelper::new(
+            privilege::initial_status(),
+            proxy_backend.label().to_string(),
+            paths.logs_dir().display().to_string(),
+            paths.data_dir.display().to_string(),
+        );
         let config = config_store::ConfigStore::new(
             ConfigState {
                 profile_id: active_profile,
@@ -930,7 +1164,8 @@ impl AppService {
             paths.clone(),
         );
         let inner = Arc::new(Inner {
-            local_binaries: Default::default(),
+            app_version: Arc::new(APP_VERSION.into()),
+            local_binaries: Arc::new(PublishedCell::default()),
             statistics,
             mesh_sync: Default::default(),
             mesh_trust,
@@ -939,6 +1174,7 @@ impl AppService {
             network_recovering: AtomicBool::new(false),
             mesh_connection_errors: Default::default(),
             mesh,
+            published_mesh: arc_swap::ArcSwap::from_pointee(MeshView::default()),
             paths,
             config,
             store,
@@ -952,53 +1188,64 @@ impl AppService {
             shutdown: Once::new(),
             shutting_down: AtomicBool::new(false),
             traffic: Mutex::new(TrafficHistory::new(180)),
+            published_runtime: arc_swap::ArcSwap::from_pointee(RuntimeView::default()),
             connections: Default::default(),
             rate_tracker: Default::default(),
             proxies: Default::default(),
             vpn_endpoints: Default::default(),
             vpn_monitor: Default::default(),
-            latency: RwLock::new(latency),
+            latency: PublishedCell::new(latency),
             health: Mutex::new(health_engine),
             health_views: RwLock::new(initial_health_views),
+            published_health_views: arc_swap::ArcSwap::new(initial_published_health),
             probe_budget,
-            downloads: RwLock::new(BTreeMap::new()),
-            node_locations: RwLock::new(BTreeMap::new()),
-            busy: RwLock::new(BTreeSet::new()),
-            toasts: Mutex::new(Vec::new()),
-            proxy_backend: proxy.backend(),
+            downloads: PublishedCell::new(BTreeMap::new()),
+            node_locations: PublishedCell::new(BTreeMap::new()),
+            busy: PublishedMapped::new(BTreeSet::new(), |set| set.iter().cloned().collect()),
+            toasts: PublishedToasts::default(),
+            proxy_backend,
             #[cfg(target_os = "macos")]
             proxy_observation: Default::default(),
             proxy: Mutex::new(proxy),
             proxy_requests: Default::default(),
-            pac: Mutex::new(None),
-            validation: RwLock::new(None),
-            compiled: RwLock::new(None),
-            compiled_json: RwLock::new(None),
-            reload: Mutex::default(),
+            pac: PublishedMappedOption::new(None, |pac| pac.as_ref().map(|p| p.info.url.clone())),
+            validation: PublishedOption::new(None),
+            compiled: PublishedMapped::new(None, |c| {
+                c.as_ref().map(|c| c.warnings.clone()).unwrap_or_default()
+            }),
+            compiled_json: PublishedOption::new(None),
+            reload: reload::PublishedReload::default(),
             reload_wake: tokio::sync::watch::channel(()).0,
             reload_done_tx,
             apply_seq: AtomicU64::new(0),
             core_generation: AtomicU64::new(0),
             helper_update_attempted: AtomicBool::new(false),
-            updates: Mutex::new(UpdateStatus::default()),
-            doctor: RwLock::new(Vec::new()),
-            network_report: RwLock::new(None),
-            dns_comparison: RwLock::new(None),
+            updates: PublishedCell::new(UpdateStatus::default()),
+            doctor: PublishedCell::new(Vec::new()),
+            network_report: PublishedArcOption::new(None),
+            dns_comparison: PublishedArcOption::new(None),
             nat_probe: RwLock::new(None),
+            published_nat_probe: arc_swap::ArcSwapOption::empty(),
             doctor_generation: AtomicU64::new(0),
-            recovery_note: RwLock::new(None),
-            helper: RwLock::new(privilege::initial_status()),
-            rule_set_updates: RwLock::new(rule_set_updates),
+            recovery_note: PublishedOption::new(None),
+            helper,
+            rule_set_updates: PublishedMapped::new(rule_set_updates, |map| {
+                map.values().cloned().collect()
+            }),
             rule_set_lock: Default::default(),
-            route_import: Mutex::new(None),
-            config_import: Mutex::new(None),
-            trace: RwLock::new(None),
+            route_import: PublishedMappedOption::new(None, |p| {
+                p.as_ref().map(|p| (p.id.clone(), p.plan.summary.clone()))
+            }),
+            config_import: PublishedMappedOption::new(None, |p| {
+                p.as_ref().map(config_import::PendingConfigImport::view)
+            }),
+            trace: PublishedOption::new(None),
             trace_generation: AtomicU64::new(0),
-            recording: Mutex::new(DiagnosticRecording::default()),
+            recording: PublishedCell::new(DiagnosticRecording::default()),
             failed_connections: Mutex::new(
                 crate::failed_connections::FailedConnectionTracker::new(),
             ),
-            failed_connections_view: RwLock::new(Arc::new(
+            failed_connections_view: PublishedArc::new(Arc::new(
                 crate::failed_connections::FailedConnectionsView::default(),
             )),
             toast_seq: AtomicU64::new(1),
@@ -1019,6 +1266,8 @@ impl AppService {
             inner: inner.clone(),
         };
 
+        service.publish_mesh_view();
+        service.publish_runtime_view();
         if std::env::var_os("XROSE_DEBUG").is_some() {
             eprintln!("[debug] runtime ready");
         }
@@ -1147,50 +1396,22 @@ impl AppService {
         self.inner.mcp.delete_grant(id)
     }
 
-    pub fn snapshot(&self) -> UiSnapshot {
-        let (config_dirty, auto_reload_pending) = {
-            let reload = self.inner.reload.lock();
-            (reload.dirty, reload.due.is_some())
+    pub(super) fn publish_runtime_view(&self) {
+        let privacy_mode = self.settings().privacy_mode;
+        let process = self.inner.core.state_arc();
+        let (up_total, down_total, up_speed, down_speed, history) = {
+            let traffic = self.inner.traffic.lock();
+            let (up_total, down_total, up_speed, down_speed) = traffic.snapshot();
+            let history = traffic.samples();
+            (up_total, down_total, up_speed, down_speed, history)
         };
-        let cfg = self.config_state();
-        let settings = (*cfg.settings).clone();
-        let mut model = (*cfg.model).clone();
-        let mut mesh = self.inner.mesh.snapshot();
-        self.annotate_peers(&mut mesh);
-        let suffixes = mesh.magic_dns_suffixes();
-        // Use the connected peer's name throughout the UI while leaving stored gateway IDs and names stable.
-        for (profile, peer, _) in mesh.exits().filter(|(_, peer, _)| peer.exit_selected) {
-            if let Some(node) = model.node_mut(&format!("mesh-exit-{}", profile.id))
-                && !peer.name.is_empty()
-            {
-                let peer_name = if settings.privacy_mode {
-                    crate::privacy::mask_magic_dns_name(&peer.name, &suffixes)
-                } else {
-                    peer.name.clone()
-                };
-                node.name = format!(
-                    "{} · {} · {}",
-                    peer_name,
-                    profile.provider.label(),
-                    profile.name
-                );
-            }
-        }
-        let process = self.inner.core.state();
-        let (up_total, down_total, up_speed, down_speed) = self.inner.traffic.lock().snapshot();
-        let history = self.inner.traffic.lock().samples();
-        let pac_url = self.inner.pac.lock().as_ref().map(|p| p.info.url.clone());
-        let proxy_backend = self.inner.proxy_backend.label().to_string();
-        let doctor = self.inner.doctor.read().clone();
-        let validation = self.inner.validation.read().clone();
-        let helper = self.inner.helper.read().clone();
         let (connections, live_traffic) = {
             let state = self.inner.connections.read();
             (state.rows.clone(), state.live.clone())
         };
         let vpn_endpoints = {
             let map = self.inner.vpn_endpoints.read();
-            if settings.privacy_mode {
+            if privacy_mode {
                 map.iter()
                     .map(|(k, v)| (k.clone(), v.masked_for_privacy()))
                     .collect()
@@ -1216,9 +1437,91 @@ impl AppService {
             history,
             error: None,
         };
-        let updates = self.inner.updates.lock().clone();
+        self.inner.published_runtime.store(Arc::new(runtime));
+    }
+
+    pub(super) fn reset_runtime_telemetry(&self) {
+        self.inner.traffic.lock().reset();
+        self.inner.connections.write().clear();
+        *self.inner.proxies.write() = Default::default();
+        self.publish_runtime_view();
+    }
+
+    pub(super) fn publish_mesh_view(&self) {
+        let privacy_mode = self.settings().privacy_mode;
+        let mut snapshot = self.inner.mesh.snapshot();
+        self.annotate_peers(&mut snapshot);
+        let suffixes = snapshot.magic_dns_suffixes();
+        let mut exit_node_names = BTreeMap::new();
+        for (profile, peer, _) in snapshot.exits().filter(|(_, peer, _)| peer.exit_selected) {
+            if !peer.name.is_empty() {
+                let peer_name = if privacy_mode {
+                    crate::privacy::mask_magic_dns_name(&peer.name, &suffixes)
+                } else {
+                    peer.name.clone()
+                };
+                exit_node_names.insert(
+                    format!("mesh-exit-{}", profile.id),
+                    format!(
+                        "{} · {} · {}",
+                        peer_name,
+                        profile.provider.label(),
+                        profile.name
+                    ),
+                );
+            }
+        }
+        let reconnecting = self.inner.mesh_reconnect.lock().pending(&snapshot);
+        let connection_errors = self.inner.mesh_connection_errors.read().clone();
+        let peer_prefs = self.peer_prefs_snapshot();
+        let tailremote = self.inner.tailremote.read().clone();
+        let sync = self.sync_view();
+        let trust = self.trust_view();
+        self.inner.published_mesh.store(Arc::new(MeshView {
+            snapshot,
+            exit_node_names,
+            peer_prefs,
+            tailremote,
+            reconnecting,
+            connection_errors,
+            sync,
+            trust,
+        }));
+    }
+
+    pub(super) fn publish_health_views(&self) {
+        let views = self.inner.health_views.read().clone();
+        let published = if self.settings().privacy_mode {
+            Arc::new(
+                views
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.masked_for_privacy()))
+                    .collect(),
+            )
+        } else {
+            views
+        };
+        self.inner.published_health_views.store(published);
+    }
+
+    pub(super) fn publish_nat_probe(&self) {
+        let privacy_mode = self.settings().privacy_mode;
+        let published = self
+            .inner
+            .nat_probe
+            .read()
+            .as_ref()
+            .map(|result| Arc::new(result.visible(privacy_mode)));
+        self.inner.published_nat_probe.store(published);
+    }
+
+    pub fn snapshot(&self) -> UiSnapshot {
+        let (config_dirty, auto_reload_pending) = self.inner.reload.status();
+        let cfg = self.config_state();
+        let process = self.inner.core.state_arc();
+        let endpoints = self.inner.core.active_endpoints();
         let system_proxy_status = self.system_proxy_status();
-        let system_proxy_active = if model.work_mode == WorkMode::Mesh {
+        let system_proxy_active = if cfg.model.work_mode == WorkMode::Mesh {
             false
         } else {
             match system_proxy_status {
@@ -1230,123 +1533,59 @@ impl AppService {
                     system::proxy::SystemProxyStatus::Xrose
                     | system::proxy::SystemProxyStatus::Partial,
                 ) => true,
-                _ => settings.system_proxy,
+                _ => cfg.settings.system_proxy,
             }
         };
-        let node_health = {
-            let views = self.inner.health_views.read().clone();
-            if settings.privacy_mode {
-                Arc::new(
-                    views
-                        .iter()
-                        .map(|(k, v)| (k.clone(), v.masked_for_privacy()))
-                        .collect(),
-                )
-            } else {
-                views
-            }
-        };
-        let probe_budget_used_bytes = self.current_probe_budget_used();
         UiSnapshot {
-            nat_probe: self
-                .inner
-                .nat_probe
-                .read()
-                .as_ref()
-                .map(|result| result.visible(settings.privacy_mode)),
-            mesh_sync: self.sync_view(),
-            mesh_trust: self.trust_view(),
-            mesh_reconnecting: self.inner.mesh_reconnect.lock().pending(&mesh),
-            mesh_connection_errors: self.inner.mesh_connection_errors.read().clone(),
-            mesh,
-            mesh_peer_prefs: self.peer_prefs_snapshot(),
-            tailremote: self.inner.tailremote.read().clone(),
-            app_version: APP_VERSION.into(),
-            settings,
-            model,
-            process,
-            subscriptions: (*cfg.subscriptions).clone(),
-            profiles: (*cfg.profiles).clone(),
+            mesh: self.inner.published_mesh.load_full(),
+            app_version: self.inner.app_version.clone(),
+            settings: cfg.settings.clone(),
+            model: cfg.model.clone(),
+            subscriptions: cfg.subscriptions.clone(),
+            profiles: cfg.profiles.clone(),
             active_profile: cfg.profile_id.clone(),
-            runtime,
-            traffic_statistics: self.inner.statistics.view.read().clone(),
-            latency: self.inner.latency.read().clone(),
-            node_health,
-            probe_budget_used_bytes,
-            downloads: self.inner.downloads.read().clone(),
-            node_locations: self.inner.node_locations.read().clone(),
-            validation,
-            compiled_warnings: self
-                .inner
-                .compiled
-                .read()
-                .as_ref()
-                .map(|c| c.warnings.clone())
-                .unwrap_or_default(),
-            compiled_json: self.inner.compiled_json.read().clone(),
-            binaries: self.inner.core.binaries().list(),
-            local_binaries: self.inner.local_binaries.read().clone(),
-            toasts: self.active_toasts(),
-            busy: self.inner.busy.read().iter().cloned().collect(),
-            tasks: self.inner.tasks.snapshot(),
-            platform: PlatformInfo {
-                os: std::env::consts::OS.into(),
-                arch: std::env::consts::ARCH.into(),
-                proxy_backend,
-                elevated: helper.elevated,
-                helper_available: helper.running,
-                helper_installed: helper.installed,
-                helper_needs_update: helper.needs_update,
-                helper_supported: helper.supported,
-                helper_detail: helper.detail.clone(),
-                helper_path: helper.executable.clone(),
-                helper_tun_protocol: system::tun_process::VERSION,
-                helper_running_tun_protocol: helper.running_tun_protocol,
-                mesh_protocol: crate::mesh::PROTOCOL_VERSION,
-                helper_running_mesh_protocol: helper.running_mesh_protocol,
-                database_schema: crate::storage::SCHEMA_VERSION,
-                log_dir: self.inner.paths.logs_dir().display().to_string(),
-                data_dir: self.inner.paths.data_dir.display().to_string(),
-            },
-            doctor,
-            network_report: self.inner.network_report.read().clone(),
-            dns_comparison: self.inner.dns_comparison.read().clone(),
-            updates,
+            config: cfg,
+            process,
+            runtime: self.inner.published_runtime.load_full(),
+            traffic_statistics: self.inner.statistics.view.load(),
+            latency: self.inner.latency.load(),
+            node_health: self.inner.published_health_views.load_full(),
+            probe_budget_used_bytes: self.current_probe_budget_used(),
+            downloads: self.inner.downloads.load(),
+            node_locations: self.inner.node_locations.load(),
+            validation: self.inner.validation.load(),
+            compiled_warnings: self.inner.compiled.load(),
+            compiled_json: self.inner.compiled_json.load(),
+            binaries: self.inner.core.binaries().cached_list(),
+            local_binaries: self.inner.local_binaries.load(),
+            toasts: self.inner.toasts.active_arc(),
+            busy: self.inner.busy.load(),
+            tasks: self.inner.tasks.snapshot_arc(),
+            platform: self.inner.helper.platform(),
+            doctor: self.inner.doctor.load(),
+            network_report: self.inner.network_report.load(),
+            dns_comparison: self.inner.dns_comparison.load(),
+            nat_probe: self.inner.published_nat_probe.load_full(),
+            updates: self.inner.updates.load(),
             system_proxy_active,
             system_proxy_status,
-            pac_url,
-            active_proxy_addresses: self.inner.core.active_proxy_addresses(),
-            active_tun_interface: self.inner.core.active_tun_interface(),
+            pac_url: self.inner.pac.load(),
+            active_proxy_addresses: endpoints.proxy_addresses.clone(),
+            active_tun_interface: endpoints.tun_interface.clone(),
             config_dirty,
             auto_reload_pending,
-            recovery_note: self.inner.recovery_note.read().clone(),
-            rule_set_updates: self
-                .inner
-                .rule_set_updates
-                .read()
-                .values()
-                .cloned()
-                .collect(),
-            route_import: self
-                .inner
-                .route_import
-                .lock()
-                .as_ref()
-                .map(|p| (p.id.clone(), p.plan.summary.clone())),
-            config_import: self
-                .inner
-                .config_import
-                .lock()
-                .as_ref()
-                .map(config_import::PendingConfigImport::view),
-            trace: self.inner.trace.read().clone(),
-            recording: self.inner.recording.lock().clone(),
-            failed_connections: self.inner.failed_connections_view.read().clone(),
+            recovery_note: self.inner.recovery_note.load(),
+            rule_set_updates: self.inner.rule_set_updates.load(),
+            route_import: self.inner.route_import.load(),
+            config_import: self.inner.config_import.load(),
+            trace: self.inner.trace.load(),
+            recording: self.inner.recording.load(),
+            failed_connections: self.inner.failed_connections_view.load(),
             mcp_running: self.inner.mcp.is_running(),
             mcp_conflict: self.inner.mcp.has_conflict(),
-            mcp_endpoint: self.inner.mcp.endpoint(),
-            mcp_grants: self.inner.mcp.list_grants(),
-            mcp_audit: self.inner.mcp.list_audit(),
+            mcp_endpoint: self.inner.mcp.endpoint_arc(),
+            mcp_grants: self.inner.mcp.list_grants_arc(),
+            mcp_audit: self.inner.mcp.list_audit_arc(),
         }
     }
 
@@ -1574,11 +1813,9 @@ impl AppService {
         self.inner.toasts.lock().retain(|t| t.id != id);
     }
 
+    #[cfg(test)]
     fn active_toasts(&self) -> Vec<Toast> {
-        let cutoff = now_unix() - TOAST_TTL_SECS;
-        let mut toasts = self.inner.toasts.lock();
-        toasts.retain(|t| t.at >= cutoff);
-        toasts.clone()
+        (*self.inner.toasts.active_arc()).clone()
     }
 
     pub fn read_model_with_revisions(&self) -> (Arc<AppModel>, Arc<Settings>, ProfileRevisions) {
@@ -1696,6 +1933,12 @@ impl AppService {
                 enabled: saved.watchdog,
                 max_retries: saved.watchdog_max_retries,
             });
+        }
+        if saved.privacy_mode != old.privacy_mode {
+            self.publish_runtime_view();
+            self.publish_mesh_view();
+            self.publish_health_views();
+            self.publish_nat_probe();
         }
         if saved.requires_core_restart(old, &outcome.model) {
             self.mark_dirty();
@@ -3346,6 +3589,7 @@ impl AppService {
                                 .or_default()
                                 .now = Some(tag);
                         }
+                        service.publish_runtime_view();
                     }
                     Err(err) => {
                         if epoch.is_none()
@@ -4010,16 +4254,19 @@ impl AppService {
     pub(crate) fn refresh_health_view(&self, target_key: &str) {
         let now = now_unix();
         let view = self.inner.health.lock().build_view(target_key, now);
-        let mut views = self.inner.health_views.write();
-        let map = Arc::make_mut(&mut *views);
-        match view {
-            Some(v) => {
-                map.insert(target_key.to_owned(), v);
-            }
-            None => {
-                map.remove(target_key);
+        {
+            let mut views = self.inner.health_views.write();
+            let map = Arc::make_mut(&mut *views);
+            match view {
+                Some(v) => {
+                    map.insert(target_key.to_owned(), v);
+                }
+                None => {
+                    map.remove(target_key);
+                }
             }
         }
+        self.publish_health_views();
     }
 
     pub(crate) fn refresh_health_targets(&self, keys: &BTreeSet<String>) {
@@ -4033,24 +4280,28 @@ impl AppService {
                 .map(|k| (k.clone(), health.build_view(k, now)))
                 .collect()
         };
-        let mut views = self.inner.health_views.write();
-        let map = Arc::make_mut(&mut *views);
-        for (k, view) in computed {
-            match view {
-                Some(v) => {
-                    map.insert(k, v);
-                }
-                None => {
-                    map.remove(&k);
+        {
+            let mut views = self.inner.health_views.write();
+            let map = Arc::make_mut(&mut *views);
+            for (k, view) in computed {
+                match view {
+                    Some(v) => {
+                        map.insert(k, v);
+                    }
+                    None => {
+                        map.remove(&k);
+                    }
                 }
             }
         }
+        self.publish_health_views();
     }
 
     pub(crate) fn refresh_health_views(&self) {
         let now = now_unix();
         let all = self.inner.health.lock().build_all_views(now);
         *self.inner.health_views.write() = Arc::new(all);
+        self.publish_health_views();
     }
 
     pub fn evaluate_node_health(
@@ -4077,11 +4328,13 @@ impl AppService {
                 map.remove(key);
             }
         }
+        self.publish_health_views();
     }
 
     pub fn clear_health_data(&self) {
         self.inner.health.lock().clear_all();
         *self.inner.health_views.write() = Arc::default();
+        self.publish_health_views();
         let _ = self.inner.store.clear_health_data();
     }
 
@@ -4520,9 +4773,7 @@ impl AppService {
         let check_ok = Some(outcome.report.ok);
         let started = self.record_outcome(&outcome);
         if started {
-            self.inner.traffic.lock().reset();
-            self.inner.connections.write().clear();
-            *self.inner.proxies.write() = Default::default();
+            self.reset_runtime_telemetry();
             self.sync_vpn_monitor();
             self.finish_config_apply(&model, &settings);
             self.update_mode_system_proxy()
@@ -4556,9 +4807,7 @@ impl AppService {
             service.cleanup_tun_via_helper().await;
             let (ok, msg) = match result {
                 Ok(()) => {
-                    service.inner.traffic.lock().reset();
-                    service.inner.connections.write().clear();
-                    *service.inner.proxies.write() = Default::default();
+                    service.reset_runtime_telemetry();
                     service.sync_vpn_monitor();
                     (true, None)
                 }
@@ -4916,9 +5165,7 @@ impl AppService {
                         service.record_outcome(&outcome)
                     };
                     if was_running && ok {
-                        service.inner.traffic.lock().reset();
-                        service.inner.connections.write().clear();
-                        *service.inner.proxies.write() = Default::default();
+                        service.reset_runtime_telemetry();
                         service.sync_vpn_monitor();
                         service.finish_config_apply(&model, &settings);
                         if let Err(error) = service.update_mode_system_proxy().await {
@@ -5122,6 +5369,7 @@ impl AppService {
                 health.build_all_views(now)
             };
             *self.inner.health_views.write() = Arc::new(views);
+            self.publish_health_views();
         }
         if saved.system_notifications != old.system_notifications {
             if let Some(sender) = self.inner.notification_sender.read().as_ref() {
@@ -5879,9 +6127,7 @@ impl AppService {
             }
             let _ = self.inner.core.stop().await;
             self.cleanup_tun_via_helper().await;
-            self.inner.traffic.lock().reset();
-            self.inner.connections.write().clear();
-            *self.inner.proxies.write() = Default::default();
+            self.reset_runtime_telemetry();
             self.inner.core_generation.fetch_add(1, Ordering::AcqRel);
             if !restore_after {
                 self.finish_core_stop();
@@ -6709,15 +6955,18 @@ impl AppService {
         } else if epoch_changed {
             self.observe_failed_clash_connections(true, &[], &self.model());
         }
-        let mut current = self.inner.connections.write();
-        self.inner
-            .recording
-            .lock()
-            .observe(&connections, now_unix());
-        *current = ConnectionState {
-            rows: Arc::new(connections),
-            live: Arc::new(live),
-        };
+        {
+            let mut current = self.inner.connections.write();
+            self.inner
+                .recording
+                .lock()
+                .observe(&connections, now_unix());
+            *current = ConnectionState {
+                rows: Arc::new(connections),
+                live: Arc::new(live),
+            };
+        }
+        self.publish_runtime_view();
     }
 
     /// Insert an exact diagnostic override before broader preset rules.
@@ -6997,6 +7246,7 @@ impl AppService {
             },
         )?;
         self.bump_mesh_revision();
+        self.publish_mesh_view();
         self.mark_dirty();
         if let Some(enabled) = connect_on_startup {
             self.try_edit_settings(|settings| {
@@ -7041,6 +7291,7 @@ impl AppService {
         );
         self.remove_health_targets(&stale_health);
         self.bump_mesh_revision();
+        self.publish_mesh_view();
         self.mark_dirty();
         self.edit_settings(|settings| {
             if settings.startup_tailscale.as_deref() == Some(id) {
@@ -7247,6 +7498,7 @@ impl AppService {
                 }
                 Err(error) => service.notify(ToastLevel::Error, error.to_string()),
             }
+            service.publish_mesh_view();
             service.set_busy("mesh", false);
         });
     }
@@ -7256,6 +7508,7 @@ impl AppService {
             .mesh_connection_errors
             .write()
             .insert(profile_id.to_owned(), reason.clone());
+        self.publish_mesh_view();
         self.notify(ToastLevel::Error, reason);
     }
 
@@ -7344,6 +7597,7 @@ impl AppService {
         if let Some(pac) = self.inner.pac.lock().as_ref() {
             pac.update_mesh(&plan);
         }
+        self.publish_mesh_view();
         Ok(())
     }
 
@@ -7522,8 +7776,11 @@ impl AppService {
                     }
                 }
                 if state.phase != last_phase || state.pid != last_pid {
+                    service.inner.core.refresh_active_endpoints();
+                    service.publish_runtime_view();
                     service.refresh_doctor();
                 }
+                service.publish_mesh_view();
                 last_phase = state.phase;
                 last_pid = state.pid;
                 service.sync_vpn_monitor();
@@ -7544,13 +7801,21 @@ impl AppService {
                             if let Ok(response) =
                                 ClashClient::new(settings.api_port, "").proxies().await
                             {
-                                let mut proxies = inner.proxies.write();
-                                // A hot switch or reload may have completed while the poll was in flight.
-                                if Arc::ptr_eq(&previous, &proxies)
-                                    && CoreEpoch::from_state(&state)
-                                        == CoreEpoch::from_state(&service.process_state())
-                                {
-                                    *proxies = Arc::new(response.proxies);
+                                let updated = {
+                                    let mut proxies = inner.proxies.write();
+                                    // A hot switch or reload may have completed while the poll was in flight.
+                                    if Arc::ptr_eq(&previous, &proxies)
+                                        && CoreEpoch::from_state(&state)
+                                            == CoreEpoch::from_state(&service.process_state())
+                                    {
+                                        *proxies = Arc::new(response.proxies);
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                };
+                                if updated {
+                                    service.publish_runtime_view();
                                 }
                             }
                         }
@@ -7710,8 +7975,8 @@ impl AppService {
         self.inner.compiled.read().clone()
     }
 
-    pub fn trace_snapshot(&self) -> Option<TraceSession> {
-        self.inner.trace.read().clone()
+    pub fn trace_snapshot(&self) -> Option<Arc<TraceSession>> {
+        self.inner.trace.load()
     }
 
     pub fn inspect_recorded_trace(&self, id: u64) {
@@ -7757,6 +8022,7 @@ impl AppService {
             }
             let result = system::nat::probe().await;
             *service.inner.nat_probe.write() = Some(result);
+            service.publish_nat_probe();
             service.set_busy("stun", false);
         });
     }
@@ -8189,8 +8455,9 @@ mod tests {
         let sub = service
             .snapshot()
             .subscriptions
-            .into_iter()
+            .iter()
             .find(|item| item.id == id)
+            .cloned()
             .unwrap();
         assert_eq!(sub.node_count, 0);
         assert!(sub.last_updated.is_some());
@@ -9416,7 +9683,7 @@ ZmFrZQ==
         service
             .edit_subscription(&id, "", " https://feed.example/new ")
             .unwrap();
-        let sub = service.snapshot().subscriptions.pop().unwrap();
+        let sub = service.snapshot().subscriptions.last().cloned().unwrap();
         assert_eq!(sub.name, "feed.example");
         assert!(sub.headers.contains_key("X-Format"));
         assert!(sub.last_updated.is_none() && sub.etag.is_none());
@@ -9514,8 +9781,9 @@ ZmFrZQ==
         let saved = service
             .snapshot()
             .subscriptions
-            .into_iter()
+            .iter()
             .find(|s| s.id == active_id)
+            .cloned()
             .unwrap();
         assert_eq!(saved.custom_update_interval_secs, Some(3 * 3600));
         assert_eq!(saved.effective_update_interval_hours(6), 3);
@@ -9849,8 +10117,9 @@ ZmFrZQ==
         let snap_a = service
             .snapshot()
             .subscriptions
-            .into_iter()
+            .iter()
             .find(|s| s.id == sub_a_id)
+            .cloned()
             .unwrap();
         assert!(snap_a.import_routing && snap_a.import_dns);
         assert!(snap_a.etag.is_none() && snap_a.last_modified.is_none());
@@ -9981,8 +10250,9 @@ ZmFrZQ==
         let sub_a_meta = service
             .snapshot()
             .subscriptions
-            .into_iter()
+            .iter()
             .find(|s| s.id == sub_a_id)
+            .cloned()
             .unwrap();
         assert_eq!(
             sub_a_meta.last_format,
@@ -10084,8 +10354,9 @@ ZmFrZQ==
         let reset_meta = service
             .snapshot()
             .subscriptions
-            .into_iter()
+            .iter()
             .find(|s| s.id == sub_a_id)
+            .cloned()
             .unwrap();
         assert_eq!(reset_meta.last_format, None);
         assert!(!reset_meta.has_routing && !reset_meta.has_dns);
@@ -10739,7 +11010,7 @@ proxy-groups:
     fn snapshots_are_consistent() {
         let (service, _dir) = service();
         let snapshot = service.snapshot();
-        assert_eq!(snapshot.app_version, APP_VERSION);
+        assert_eq!(&*snapshot.app_version, APP_VERSION);
         assert!(!snapshot.profiles.is_empty());
         assert_eq!(snapshot.active_profile, service.store().active_profile_id());
         assert_eq!(snapshot.settings.core, service.settings().core);
@@ -10826,9 +11097,8 @@ proxy-groups:
         service.set_default_outbound_group("auto").unwrap();
         assert_eq!(service.model().default_group.as_deref(), Some("auto"));
         let mut snapshot = snapshot;
-        snapshot.process.phase = crate::core::ProcessPhase::Running;
-        snapshot
-            .runtime
+        Arc::make_mut(&mut snapshot.process).phase = crate::core::ProcessPhase::Running;
+        Arc::make_mut(&mut snapshot.runtime)
             .managed_nodes
             .insert("proxy".into(), b.id.clone());
         assert_eq!(snapshot.selected_node(None).unwrap().id, b.id);
@@ -10850,10 +11120,13 @@ proxy-groups:
         let mut auto = OutboundGroup::new("自动", GroupKind::UrlTest);
         auto.members = manual.members.clone();
         auto.selected = Some(b.id.clone());
-        snapshot.model.work_mode = WorkMode::Proxy;
-        snapshot.model.nodes = vec![a.clone(), b.clone()];
-        snapshot.model.groups = vec![manual.clone(), auto.clone()];
-        snapshot.model.default_group = Some(manual.id.clone());
+        {
+            let model = Arc::make_mut(&mut snapshot.model);
+            model.work_mode = WorkMode::Proxy;
+            model.nodes = vec![a.clone(), b.clone()];
+            model.groups = vec![manual.clone(), auto.clone()];
+            model.default_group = Some(manual.id.clone());
+        }
         assert_eq!(snapshot.selected_node(None).unwrap().id, a.id);
         assert_eq!(
             snapshot.selected_node(Some("stale-group")).unwrap().id,
@@ -10861,17 +11134,17 @@ proxy-groups:
         );
         assert_eq!(snapshot.selected_node(Some(&auto.id)).unwrap().id, b.id);
 
-        snapshot.runtime.proxies.insert(
+        Arc::make_mut(&mut snapshot.runtime).proxies.insert(
             auto.tag(),
             ClashProxy {
                 now: Some(a.outbound_tag()),
                 ..Default::default()
             },
         );
-        snapshot.settings.core = CoreKind::SingBox;
-        snapshot.process.phase = crate::core::ProcessPhase::Running;
+        Arc::make_mut(&mut snapshot.settings).core = CoreKind::SingBox;
+        Arc::make_mut(&mut snapshot.process).phase = crate::core::ProcessPhase::Running;
         assert_eq!(snapshot.selected_node(Some(&auto.id)).unwrap().id, a.id);
-        snapshot.runtime.proxies.insert(
+        Arc::make_mut(&mut snapshot.runtime).proxies.insert(
             manual.tag(),
             ClashProxy {
                 now: Some(b.outbound_tag()),
@@ -10880,10 +11153,10 @@ proxy-groups:
         );
         // A just-clicked selector must not be overwritten by stale API data.
         assert_eq!(snapshot.selected_node(Some(&manual.id)).unwrap().id, a.id);
-        snapshot.process.phase = crate::core::ProcessPhase::Stopped;
+        Arc::make_mut(&mut snapshot.process).phase = crate::core::ProcessPhase::Stopped;
         assert_eq!(snapshot.selected_node(Some(&auto.id)).unwrap().id, b.id);
-        snapshot.process.phase = crate::core::ProcessPhase::Running;
-        snapshot.settings.core = CoreKind::Xray;
+        Arc::make_mut(&mut snapshot.process).phase = crate::core::ProcessPhase::Running;
+        Arc::make_mut(&mut snapshot.settings).core = CoreKind::Xray;
         assert_eq!(snapshot.selected_node(Some(&auto.id)).unwrap().id, b.id);
     }
 
@@ -10994,8 +11267,8 @@ proxy-groups:
         let (service, _dir) = service();
         let mut snapshot = service.snapshot();
         let mut node = Node::new("节点", Protocol::Vless, "example.com", 443);
-        snapshot.settings.language = crate::settings::Language::Zh;
-        snapshot.node_locations.insert(
+        Arc::make_mut(&mut snapshot.settings).language = crate::settings::Language::Zh;
+        Arc::make_mut(&mut snapshot.node_locations).insert(
             location::cache_key(&node.server, snapshot.settings.language),
             NodeLocation {
                 label: Some("新加坡".into()),
@@ -11009,7 +11282,7 @@ proxy-groups:
         node.server = "changed.example.com".into();
         assert!(snapshot.node_location(&node).is_none());
         node.server = "example.com".into();
-        snapshot.settings.language = crate::settings::Language::En;
+        Arc::make_mut(&mut snapshot.settings).language = crate::settings::Language::En;
         assert!(snapshot.node_location(&node).is_none());
     }
 
@@ -11346,8 +11619,9 @@ proxy-groups:
         let before = service
             .snapshot()
             .rule_set_updates
-            .into_iter()
+            .iter()
             .find(|row| row.tag == "geoip-cn")
+            .cloned()
             .unwrap();
         assert!(before.updated_at.is_some());
         service

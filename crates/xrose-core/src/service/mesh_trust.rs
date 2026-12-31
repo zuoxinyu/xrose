@@ -273,8 +273,11 @@ impl AppService {
             Instant::now(),
         )?;
         let _cleanup = Prompt(queue, id);
+        self.publish_mesh_view();
         self.notify(ToastLevel::Info, "有新的组网请求，请在后台任务中确认");
         let reply = tokio::time::timeout_at(expiry.into(), rx).await;
+        drop(_cleanup);
+        self.publish_mesh_view();
         self.trust_event(
             action,
             match &reply {
@@ -298,6 +301,7 @@ impl AppService {
                 .queue
                 .lock()
                 .record_decision(&p.device, &p.view.kind, false, now);
+            self.publish_mesh_view();
             return;
         }
         let live = p.generation.is_none_or(|g| {
@@ -307,6 +311,7 @@ impl AppService {
                 .is_some_and(|s| s.0 == g)
         });
         if !live || p.expiry <= now || self.inner.shutting_down.load(Ordering::Acquire) {
+            self.publish_mesh_view();
             self.toast(ToastLevel::Warning, "请求已失效，请重新发起");
             return;
         }
@@ -315,6 +320,7 @@ impl AppService {
             .queue
             .lock()
             .record_decision(&p.device, &p.view.kind, true, now);
+        self.publish_mesh_view();
         let _ = p.reply.send(Answer { keys, remember });
     }
 
@@ -326,6 +332,8 @@ impl AppService {
             queue.pending.retain(|_, p| {
                 p.view.profile != profile || !matches!(p.view.kind, RequestKind::Pair { .. })
             });
+            drop(queue);
+            self.publish_mesh_view();
         } else if let Ok(session) = self.trust_context(profile, None) {
             if state.devices().error.is_some() {
                 self.toast(ToastLevel::Error, unavailable().to_string());
@@ -335,6 +343,7 @@ impl AppService {
                 profile.to_owned(),
                 (session.generation, Instant::now() + WAIT),
             );
+            self.publish_mesh_view();
         } else {
             self.toast(ToastLevel::Warning, "请先连接网络并等待设备身份就绪");
         }
@@ -402,6 +411,7 @@ impl AppService {
         let service = self.clone();
         self.spawn(async move {
             let result = run(service.clone()).await;
+            service.publish_mesh_view();
             service.set_busy(&key, false);
             if let Err(err) = result {
                 service.toast(ToastLevel::Error, err.to_string());

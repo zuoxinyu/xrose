@@ -114,7 +114,8 @@ impl AppView {
             .map(|(_, p)| peer_label(&p.name))
             .or_else(|| {
                 self.snapshot
-                    .mesh_trust
+                    .mesh
+                    .trust
                     .devices
                     .iter()
                     .find(|d| !peer.is_empty() && d.profile == profile && d.peer == peer)
@@ -230,7 +231,7 @@ impl AppView {
         };
         let path = taildrop_path(
             xrose_core::mesh::inbox::controlled_available(),
-            &self.snapshot.mesh_trust.devices,
+            &self.snapshot.mesh.trust.devices,
             &profile_id,
             &peer_id,
         );
@@ -763,7 +764,7 @@ impl AppView {
     }
 
     pub(crate) fn mesh_tailremote_header_popover(&self, cx: &mut Context<Self>) -> Option<Popover> {
-        let status = &self.snapshot.tailremote;
+        let status = &self.snapshot.mesh.tailremote;
         if !status.host_supported && !status.installed {
             return None;
         }

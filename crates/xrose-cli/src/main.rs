@@ -326,8 +326,8 @@ fn mesh_command(args: &[String]) -> Result<(), String> {
                         for network in &state.networks {
                             if let Some(url)=&network.login_url {if login_opened.insert(url.clone()){svc.open_url(url);println!("已打开浏览器，请完成 Tailscale 登录（独立设备身份）");}}
                         }
-                        if state.networks.iter().any(|n| n.phase == mesh::MeshPhase::Failed && !n.user_stopped && !snapshot.mesh_reconnecting.contains(&n.profile_id)){break Err("组网启动或运行失败，请用 mesh status 查看诊断".to_string());}
-                        if snapshot.mesh_reconnecting.is_empty() && state.networks.iter().all(|n| n.user_stopped) {
+                        if state.networks.iter().any(|n| n.phase == mesh::MeshPhase::Failed && !n.user_stopped && !snapshot.mesh.reconnecting.contains(&n.profile_id)){break Err("组网启动或运行失败，请用 mesh status 查看诊断".to_string());}
+                        if snapshot.mesh.reconnecting.is_empty() && state.networks.iter().all(|n| n.user_stopped) {
                             break Ok(());
                         }
                     }
@@ -429,7 +429,7 @@ fn mesh_use_exit(
                     }
                     if snapshot.model.work_mode != WorkMode::Mesh
                         || (!snapshot.process.phase.is_alive() && !snapshot.busy.iter().any(|key| key == "core"))
-                        || network.is_some_and(|network| network.phase == MeshPhase::Failed && !snapshot.mesh_reconnecting.contains(&network.profile_id)) {
+                        || network.is_some_and(|network| network.phase == MeshPhase::Failed && !snapshot.mesh.reconnecting.contains(&network.profile_id)) {
                         break Err("组网流量接管已停止，请查看运行状态与诊断".into());
                     }
                 }
@@ -1627,7 +1627,7 @@ fn trace_link(args: &[String]) -> Result<(), String> {
         }
     }
     if let Some(session) = final_session {
-        println!("{}", session.summary.unwrap_or_default());
+        println!("{}", session.summary.as_deref().unwrap_or_default());
         if session.success == Some(true) {
             Ok(())
         } else {

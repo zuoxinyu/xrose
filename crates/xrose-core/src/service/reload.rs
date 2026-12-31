@@ -6,12 +6,67 @@ use std::time::{Duration, Instant};
 
 const EDIT_DELAY: Duration = Duration::from_millis(500);
 
+use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
 #[derive(Default)]
 pub(super) struct ReloadState {
     pub(super) dirty: bool,
     pub(super) due: Option<Instant>,
     pub(super) target_seq: u64,
     pub(super) applied_seq: u64,
+}
+
+#[derive(Default)]
+pub(super) struct PublishedReload {
+    inner: Mutex<ReloadState>,
+    dirty_flag: AtomicBool,
+    pending_flag: AtomicBool,
+}
+
+impl PublishedReload {
+    pub(super) fn lock(&self) -> ReloadGuard<'_> {
+        ReloadGuard {
+            guard: self.inner.lock(),
+            dirty_flag: &self.dirty_flag,
+            pending_flag: &self.pending_flag,
+        }
+    }
+
+    pub(super) fn status(&self) -> (bool, bool) {
+        (
+            self.dirty_flag.load(AtomicOrdering::Acquire),
+            self.pending_flag.load(AtomicOrdering::Acquire),
+        )
+    }
+}
+
+pub(super) struct ReloadGuard<'a> {
+    guard: parking_lot::MutexGuard<'a, ReloadState>,
+    dirty_flag: &'a AtomicBool,
+    pending_flag: &'a AtomicBool,
+}
+
+impl Deref for ReloadGuard<'_> {
+    type Target = ReloadState;
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl DerefMut for ReloadGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl Drop for ReloadGuard<'_> {
+    fn drop(&mut self) {
+        self.dirty_flag
+            .store(self.guard.dirty, AtomicOrdering::Release);
+        self.pending_flag
+            .store(self.guard.due.is_some(), AtomicOrdering::Release);
+    }
 }
 
 impl ReloadState {

@@ -1554,11 +1554,11 @@ impl AppView {
                                 }),
                         )
                         .when(
-                            self.snapshot.tailremote.host_supported
-                                || self.snapshot.tailremote.download_supported
-                                || self.snapshot.tailremote.installed,
+                            self.snapshot.mesh.tailremote.host_supported
+                                || self.snapshot.mesh.tailremote.download_supported
+                                || self.snapshot.mesh.tailremote.installed,
                             |d| {
-                                let tr_status = self.snapshot.tailremote.clone();
+                                let tr_status = self.snapshot.mesh.tailremote.clone();
                                 let tr_busy =
                                     self.snapshot.busy.iter().any(|b| b == "tailremote");
                                 let (badge_label, badge_fg, badge_bg) = if tr_status.running
@@ -2209,7 +2209,7 @@ impl AppView {
                     .child(if privacy {
                         "•••".to_string()
                     } else {
-                        endpoint
+                        endpoint.to_string()
                     }),
             ))
             .when(privacy, |d| {
@@ -2578,7 +2578,7 @@ impl AppView {
             })
             .when(!grants.is_empty(), |d| {
                 d.child(div().flex().flex_col().gap_2().children(
-                    grants.into_iter().enumerate().map(|(idx, g)| {
+                    grants.iter().cloned().enumerate().map(|(idx, g)| {
                         let gid_revoke = g.id.clone();
                         let gid_delete = g.id.clone();
                         let active = g.is_active();
@@ -2757,82 +2757,78 @@ impl AppView {
                 )
             })
             .when(!audit.is_empty(), |d| {
-                d.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1p5()
-                        .children(audit.into_iter().take(12).map(|entry| {
-                            let target_label = if privacy && !entry.target.is_empty() {
-                                "•••".to_string()
+                d.child(div().flex().flex_col().gap_1p5().children(
+                    audit.iter().cloned().take(12).map(|entry| {
+                        let target_label = if privacy && !entry.target.is_empty() {
+                            "•••".to_string()
+                        } else {
+                            entry.target.clone()
+                        };
+                        let when_label = crate::i18n::relative_time(
+                            lang,
+                            xrose_core::util::now_unix() - entry.timestamp,
+                        );
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .bg(p.row_bg())
+                            .child(if entry.ok {
+                                pill(
+                                    self.tr("成功", "OK"),
+                                    p.ok_text,
+                                    p.success.opacity(super::theme::SEMANTIC_ALPHA),
+                                )
                             } else {
-                                entry.target.clone()
-                            };
-                            let when_label = crate::i18n::relative_time(
-                                lang,
-                                xrose_core::util::now_unix() - entry.timestamp,
-                            );
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .px_3()
-                                .py_2()
-                                .rounded_md()
-                                .bg(p.row_bg())
-                                .child(if entry.ok {
-                                    pill(
-                                        self.tr("成功", "OK"),
-                                        p.ok_text,
-                                        p.success.opacity(super::theme::SEMANTIC_ALPHA),
-                                    )
-                                } else {
-                                    pill(
-                                        self.tr("失败", "Failed"),
-                                        p.danger_text,
-                                        p.danger.opacity(super::theme::SEMANTIC_ALPHA),
-                                    )
-                                })
-                                .child(
-                                    div()
-                                        .w(px(super::theme::SETTING_LABEL_WIDTH))
-                                        .flex_shrink_0()
-                                        .truncate()
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(p.fg)
-                                        .child(entry.grant_name),
+                                pill(
+                                    self.tr("失败", "Failed"),
+                                    p.danger_text,
+                                    p.danger.opacity(super::theme::SEMANTIC_ALPHA),
                                 )
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .text_xs()
-                                        .font_family(mono.clone())
-                                        .text_color(p.fg)
-                                        .child(entry.method),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(0.))
-                                        .text_xs()
-                                        .text_color(p.muted_fg)
-                                        .whitespace_normal()
-                                        .child(if target_label.is_empty() {
-                                            entry.summary
-                                        } else {
-                                            format!("{target_label} · {}", entry.summary)
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .text_xs()
-                                        .text_color(p.muted_fg)
-                                        .child(when_label),
-                                )
-                        })),
-                )
+                            })
+                            .child(
+                                div()
+                                    .w(px(super::theme::SETTING_LABEL_WIDTH))
+                                    .flex_shrink_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.fg)
+                                    .child(entry.grant_name),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .font_family(mono.clone())
+                                    .text_color(p.fg)
+                                    .child(entry.method),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .text_xs()
+                                    .text_color(p.muted_fg)
+                                    .whitespace_normal()
+                                    .child(if target_label.is_empty() {
+                                        entry.summary
+                                    } else {
+                                        format!("{target_label} · {}", entry.summary)
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .text_color(p.muted_fg)
+                                    .child(when_label),
+                            )
+                    }),
+                ))
             });
 
         div()

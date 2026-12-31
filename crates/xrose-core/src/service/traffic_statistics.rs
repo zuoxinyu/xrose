@@ -6,9 +6,9 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
-use parking_lot::{Mutex, RwLock};
+use parking_lot::Mutex;
 
-use super::{AppService, ToastLevel};
+use super::{AppService, ToastLevel, published::PublishedArc};
 use crate::model::CoreKind;
 use crate::runtime::{ClashClient, XrayStatsClient};
 use crate::traffic_statistics::{
@@ -18,7 +18,7 @@ use crate::traffic_statistics::{
 pub(super) struct StatisticsState {
     operation: tokio::sync::Mutex<()>,
     data: Mutex<TrafficAccumulator>,
-    pub view: RwLock<Arc<TrafficStatisticsView>>,
+    pub view: PublishedArc<TrafficStatisticsView>,
     generation: AtomicU64,
     query_generation: AtomicU64,
     last_flush: Mutex<std::time::Instant>,
@@ -28,7 +28,7 @@ impl StatisticsState {
         Self {
             operation: tokio::sync::Mutex::new(()),
             data: Mutex::new(TrafficAccumulator::new(enabled)),
-            view: RwLock::new(Arc::new(TrafficStatisticsView::default())),
+            view: PublishedArc::new(Arc::new(TrafficStatisticsView::default())),
             generation: AtomicU64::new(0),
             query_generation: AtomicU64::new(0),
             last_flush: Mutex::new(std::time::Instant::now()),
@@ -339,6 +339,7 @@ impl AppService {
                         stats::today(),
                         at(),
                     );
+                    self.publish_runtime_view();
                     true
                 }
                 _ => false,

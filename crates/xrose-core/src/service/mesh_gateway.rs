@@ -94,21 +94,24 @@ impl AppService {
         let Ok(gateways) = self.inner.mesh_gateways.try_lock() else {
             return;
         };
-        let mut errors = self.inner.mesh_connection_errors.write();
-        for (id, gateway) in gateways.iter() {
-            if gateway.core.state().phase == ProcessPhase::Failed {
-                errors.insert(
-                    id.clone(),
-                    "出口分流内核已停止，远端流量暂不可用；请检查日志后重新连接组网".into(),
-                );
-            } else if gateway.core.state().phase == ProcessPhase::Running
-                && errors
-                    .get(id)
-                    .is_some_and(|reason| reason.starts_with("出口分流内核已停止"))
-            {
-                errors.remove(id);
+        {
+            let mut errors = self.inner.mesh_connection_errors.write();
+            for (id, gateway) in gateways.iter() {
+                if gateway.core.state().phase == ProcessPhase::Failed {
+                    errors.insert(
+                        id.clone(),
+                        "出口分流内核已停止，远端流量暂不可用；请检查日志后重新连接组网".into(),
+                    );
+                } else if gateway.core.state().phase == ProcessPhase::Running
+                    && errors
+                        .get(id)
+                        .is_some_and(|reason| reason.starts_with("出口分流内核已停止"))
+                {
+                    errors.remove(id);
+                }
             }
         }
+        self.publish_mesh_view();
     }
 
     pub(super) async fn check_exit_policy_target_conflict(

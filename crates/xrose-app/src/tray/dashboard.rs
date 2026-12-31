@@ -266,7 +266,11 @@ pub fn build(service: &AppService) -> Dashboard {
                 DashboardNode {
                     id: node.id.clone(),
                     label: if node.is_mesh_gateway() {
-                        format!("{} · {}", tr(language, "组网", "Mesh"), node.name)
+                        format!(
+                            "{} · {}",
+                            tr(language, "组网", "Mesh"),
+                            snapshot.node_display_name(node)
+                        )
                     } else if hide_ips {
                         xrose_core::privacy::mask_server_in_label(
                             &node.name,
@@ -442,7 +446,7 @@ fn mesh_status(
         .mesh
         .profiles
         .iter()
-        .find(|p| p.provider == provider && snapshot.mesh_reconnecting.contains(&p.id))
+        .find(|p| p.provider == provider && snapshot.mesh.reconnecting.contains(&p.id))
         .map(|p| p.id.clone());
     let profile_id = net
         .map(|n| n.profile_id.clone())
@@ -469,10 +473,10 @@ fn mesh_status(
     );
     let retrying = profile_id
         .as_deref()
-        .is_some_and(|id| snapshot.mesh_reconnecting.contains(id));
+        .is_some_and(|id| snapshot.mesh.reconnecting.contains(id));
     let has_error = profile_id
         .as_deref()
-        .is_some_and(|id| snapshot.mesh_connection_errors.contains_key(id))
+        .is_some_and(|id| snapshot.mesh.connection_errors.contains_key(id))
         || net.and_then(|n| n.error.as_deref()).is_some();
     let phase = if !active && !retrying && has_error {
         MeshPhase::Failed

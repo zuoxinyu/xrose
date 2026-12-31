@@ -61,6 +61,7 @@ impl AppService {
             if let Err(error) = result {
                 service.notify(ToastLevel::Error, error.to_string());
             }
+            service.publish_mesh_view();
             service.set_busy("mesh-exit", false);
             service.set_busy("mesh", false);
             service.set_busy("core", false);
@@ -360,9 +361,7 @@ impl AppService {
         if !self.record_outcome(&outcome) || !outcome.started {
             return Err(Error::other("组网接管配置未通过校验，请查看内核诊断"));
         }
-        self.inner.traffic.lock().reset();
-        self.inner.connections.write().clear();
-        *self.inner.proxies.write() = Default::default();
+        self.reset_runtime_telemetry();
         Ok(settings)
     }
 

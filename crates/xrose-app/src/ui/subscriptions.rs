@@ -499,8 +499,8 @@ impl AppView {
             )));
         }
 
-        for subscription in subscriptions {
-            let sub: Subscription = subscription;
+        for subscription in subscriptions.iter() {
+            let sub: Subscription = subscription.clone();
             let usage = sub.usage.clone();
             let expire_text = usage
                 .as_ref()

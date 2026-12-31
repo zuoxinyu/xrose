@@ -508,7 +508,8 @@ impl AppView {
                 }
                 let pairing_seconds = self
                     .snapshot
-                    .mesh_trust
+                    .mesh
+                    .trust
                     .windows
                     .get(&id)
                     .copied()
@@ -660,7 +661,7 @@ impl AppView {
                     Command::MeshRemoteDesktopSettings(profile_id.clone(), peer_id.clone()),
                 ));
                 if !peer.online
-                    && (self.snapshot.tailremote.installed
+                    && (self.snapshot.mesh.tailremote.installed
                         || peer
                             .xrose
                             .as_ref()
@@ -969,7 +970,12 @@ impl AppView {
                         let is_checked = current_choice == Some(&hop);
                         let duplicate = other_chosen_nodes.contains(node.id.as_str());
                         let mesh_disallowed = slot_index > 0 && node.is_mesh_gateway();
-                        let name = super::nodes::display_node_name(node, self.hide_ips, &suffixes);
+                        let name = super::nodes::display_node_name(
+                            node,
+                            self.hide_ips,
+                            &suffixes,
+                            &self.snapshot.mesh.exit_node_names,
+                        );
                         let udp_note = if slot_needs_udp {
                             match node.udp_relay_capability() {
                                 xrose_core::model::UdpRelayCapability::Enabled => None,

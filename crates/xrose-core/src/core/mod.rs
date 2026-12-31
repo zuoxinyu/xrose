@@ -8,7 +8,9 @@ pub mod process;
 mod readiness;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use arc_swap::{ArcSwap, ArcSwapOption};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
@@ -45,6 +47,12 @@ pub struct ReloadOutcome {
     pub message: Option<String>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ActiveEndpoints {
+    pub proxy_addresses: Arc<Vec<String>>,
+    pub tun_interface: Option<Arc<String>>,
+}
+
 /// Owns everything about the running core. UI-facing calls are limited to
 /// start/stop/restart/validate/apply and state snapshots.
 pub struct CoreManager {
@@ -53,6 +61,8 @@ pub struct CoreManager {
     mesh_exit: Mutex<Option<adapters::MeshExitRuntime>>,
     exit_bridge: Mutex<Option<crate::mesh::ExitBridge>>,
     applied: Mutex<Option<AppliedConfig>>,
+    started_tun_iface: ArcSwapOption<String>,
+    published_endpoints: ArcSwap<ActiveEndpoints>,
     paths: AppPaths,
     binaries: BinaryManager,
     logs: LogBus,
@@ -82,6 +92,8 @@ impl CoreManager {
             mesh_exit: Mutex::new(None),
             exit_bridge: Mutex::new(None),
             applied: Mutex::new(None),
+            started_tun_iface: ArcSwapOption::empty(),
+            published_endpoints: ArcSwap::from_pointee(ActiveEndpoints::default()),
             paths,
             binaries,
             logs,
@@ -105,8 +117,107 @@ impl CoreManager {
         &self.binaries
     }
 
+    pub fn state_arc(&self) -> Arc<ProcessState> {
+        self.supervisor.state_arc()
+    }
+
     pub fn state(&self) -> ProcessState {
         self.supervisor.state()
+    }
+
+    pub fn active_endpoints(&self) -> Arc<ActiveEndpoints> {
+        self.published_endpoints.load_full()
+    }
+
+    pub(crate) fn refresh_active_endpoints(&self) {
+        let alive = self.state_arc().phase.is_alive();
+        if !alive {
+            self.started_tun_iface.store(None);
+            self.published_endpoints
+                .store(Arc::new(ActiveEndpoints::default()));
+            return;
+        }
+        let guard = self.applied.lock();
+        let Some(applied) = guard.as_ref() else {
+            self.published_endpoints
+                .store(Arc::new(ActiveEndpoints::default()));
+            return;
+        };
+        let proxy_inbounds: Vec<_> = applied
+            .compiled
+            .inbounds
+            .iter()
+            .filter(|inbound| inbound.kind != "tun" && inbound.port != 0)
+            .collect();
+        let single_mixed = proxy_inbounds.len() == 1 && proxy_inbounds[0].kind == "mixed";
+        let proxy_addresses = Arc::new(
+            proxy_inbounds
+                .into_iter()
+                .map(|inbound| {
+                    let listen = &inbound.listen;
+                    if single_mixed {
+                        format!("{listen}:{}", inbound.port)
+                    } else {
+                        format!(
+                            "{} {listen}:{}",
+                            inbound.kind.to_ascii_uppercase(),
+                            inbound.port
+                        )
+                    }
+                })
+                .collect(),
+        );
+        let has_tun = applied
+            .compiled
+            .inbounds
+            .iter()
+            .any(|inbound| inbound.kind == "tun");
+        let tun_interface = if has_tun {
+            if let Some(observed) = self.started_tun_iface.load_full() {
+                Some(observed)
+            } else {
+                let configured = applied
+                    .model
+                    .inbounds
+                    .iter()
+                    .find(|inbound| {
+                        inbound.enabled && inbound.kind == crate::model::InboundKind::Tun
+                    })
+                    .and_then(|inbound| inbound.tun.interface_name.clone())
+                    .filter(|name| !name.trim().is_empty());
+                Some(Arc::new(configured.unwrap_or_else(|| {
+                    if cfg!(target_os = "macos") {
+                        "utun".to_string()
+                    } else {
+                        "tun0".to_string()
+                    }
+                })))
+            }
+        } else {
+            None
+        };
+        self.published_endpoints.store(Arc::new(ActiveEndpoints {
+            proxy_addresses,
+            tun_interface,
+        }));
+    }
+
+    pub(crate) fn observe_core_log_line(&self, stream: LogStream, line: &str) {
+        if stream == LogStream::App && line.starts_with("启动 ") {
+            self.started_tun_iface.store(None);
+            self.refresh_active_endpoints();
+            return;
+        }
+        if let Some((_, rest)) = line.split_once("inbound/tun[")
+            && let Some((_, iface)) = rest.split_once("]: started at ")
+        {
+            let iface = iface.trim();
+            if !iface.is_empty() {
+                self.started_tun_iface
+                    .store(Some(Arc::new(iface.to_owned())));
+                self.refresh_active_endpoints();
+            }
+        }
     }
 
     pub fn last_validation(&self) -> Option<ValidationReport> {
@@ -463,6 +574,7 @@ impl CoreManager {
         spec.workdir = Some(self.paths.data_dir.clone());
         spec.config_path = Some(outcome.config_path.clone());
         spec.elevated_tun = uses_native_tun(model, core);
+        self.started_tun_iface.store(None);
         self.launch_checked(spec, &outcome.compiled, settings, false)
             .await?;
         *self.applied.lock() = Some(AppliedConfig {
@@ -472,6 +584,7 @@ impl CoreManager {
             compiled: outcome.compiled.clone(),
             path: outcome.config_path.clone(),
         });
+        self.refresh_active_endpoints();
         outcome.started = true;
         Ok(outcome)
     }
@@ -551,6 +664,7 @@ impl CoreManager {
             return Ok((outcome, detail));
         }
         *self.applied.lock() = Some(next);
+        self.refresh_active_endpoints();
         self.remember_config(&outcome);
         outcome.started = true;
         let detail = ReloadOutcome {
@@ -566,13 +680,17 @@ impl CoreManager {
 
     pub async fn stop(&self) -> Result<()> {
         let _guard = self.operation.lock().await;
-        self.supervisor.stop().await
+        let result = self.supervisor.stop().await;
+        self.refresh_active_endpoints();
+        result
     }
 
     /// Stops the core during application exit without queuing behind an in-flight
     /// start/reload operation (such as selector restoration or config validation).
     pub async fn stop_for_shutdown(&self) -> Result<()> {
-        self.supervisor.close_and_stop().await
+        let result = self.supervisor.close_and_stop().await;
+        self.refresh_active_endpoints();
+        result
     }
 
     pub async fn restart(&self) -> Result<()> {
@@ -585,9 +703,13 @@ impl CoreManager {
                 .is_some()
         {
             self.stop_for_replacement().await?;
-            return self.spawn_applied(&applied).await;
+            let result = self.spawn_applied(&applied).await;
+            self.refresh_active_endpoints();
+            return result;
         }
-        self.supervisor.restart().await
+        let result = self.supervisor.restart().await;
+        self.refresh_active_endpoints();
+        result
     }
 
     /// Keeps the last applied snapshot aligned after an instant Clash API switch
@@ -840,6 +962,7 @@ impl CoreManager {
         };
         replace_with_rollback(self.spawn_applied(&next), self.restore_previous(old)).await?;
         *self.applied.lock() = Some(next);
+        self.refresh_active_endpoints();
         *self.last_compiled.lock() = Some(compiled);
         *self.last_validation.lock() = Some(report);
         Ok(())
@@ -858,6 +981,7 @@ impl CoreManager {
         spec.workdir = Some(self.paths.data_dir.clone());
         spec.config_path = Some(applied.path.clone());
         spec.elevated_tun = uses_native_tun(&applied.model, applied.core);
+        self.started_tun_iface.store(None);
         self.launch_checked(spec, &applied.compiled, &applied.settings, true)
             .await
     }

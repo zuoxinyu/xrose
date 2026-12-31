@@ -707,7 +707,9 @@ impl AppView {
                             )
                         },
                     )
-                    .when_some(self.snapshot.route_import.clone(), |d, (id, report)| {
+                    .when_some(
+                        self.snapshot.route_import.as_deref().cloned(),
+                        |d, (id, report)| {
                         d.child(div().pt_3().child(self.route_import_review(id, &report, cx)))
                     })
                     .when(rule_form_sample.mounted, |d| {

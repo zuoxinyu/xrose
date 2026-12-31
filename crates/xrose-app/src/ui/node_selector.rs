@@ -99,7 +99,12 @@ impl AppView {
                 .filter_map(|id| snapshot.model.node(id))
                 .filter(|node| !node.is_mesh_gateway())
             {
-                let name = super::nodes::display_node_name(node, self.hide_ips, &suffixes);
+                let name = super::nodes::display_node_name(
+                    node,
+                    self.hide_ips,
+                    &suffixes,
+                    &snapshot.mesh.exit_node_names,
+                );
                 let delay = theme::latency_label(
                     snapshot
                         .latency

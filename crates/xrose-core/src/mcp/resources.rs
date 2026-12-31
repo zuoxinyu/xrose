@@ -847,7 +847,7 @@ pub(crate) fn read_resource(
                 "is_chain": false,
             }));
             for node in &target_model.nodes {
-                entries.push(project_node(node, &snapshot, visibility));
+                entries.push(project_node(node, &snapshot, is_active_profile, visibility));
             }
 
             let total = entries.len();
@@ -1285,8 +1285,8 @@ pub(crate) fn read_resource(
                         "exit_selected": p.exit_selected,
                     })).collect::<Vec<_>>(),
                 })).collect::<Vec<_>>(),
-                "reconnecting": snapshot.mesh_reconnecting,
-                "errors": snapshot.mesh_connection_errors.iter().map(|(k, v)| (k.clone(), sanitize_untrusted(v, 140))).collect::<BTreeMap<_, _>>(),
+                "reconnecting": snapshot.mesh.reconnecting,
+                "errors": snapshot.mesh.connection_errors.iter().map(|(k, v)| (k.clone(), sanitize_untrusted(v, 140))).collect::<BTreeMap<_, _>>(),
             })
         }
         ResourceTarget::RuntimeHealth => {
@@ -1635,6 +1635,7 @@ fn build_status_view(snapshot: &UiSnapshot) -> Value {
 fn project_node(
     node: &crate::model::Node,
     snapshot: &UiSnapshot,
+    is_active_profile: bool,
     visibility: DetailVisibility,
 ) -> Value {
     let source = if node.is_chain() {
@@ -1651,9 +1652,14 @@ fn project_node(
             .as_ref()
             .map(|g| json!({ "score": g.score, "grade": g.grade }))
     });
+    let display_name = if is_active_profile {
+        snapshot.node_display_name(node)
+    } else {
+        node.name.as_str()
+    };
     json!({
         "id": node.id,
-        "name": sanitize_untrusted(&node.name, 80),
+        "name": sanitize_untrusted(display_name, 80),
         "source": source,
         "protocol": node.protocol,
         "server": mask_server_host(&node.server, visibility),

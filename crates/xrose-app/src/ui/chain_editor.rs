@@ -89,11 +89,15 @@ pub(super) fn format_hop_label(
     model: &AppModel,
     hide_ips: bool,
     suffixes: &[&str],
+    exit_names: &std::collections::BTreeMap<String, String>,
     lang: Language,
 ) -> (String, bool) {
     match hop {
         ChainHop::Node(id) => match model.node(id) {
-            Some(node) => (display_node_name(node, hide_ips, suffixes), !node.enabled),
+            Some(node) => (
+                display_node_name(node, hide_ips, suffixes, exit_names),
+                !node.enabled,
+            ),
             None => (tr(lang, "缺失节点", "Missing node").to_string(), true),
         },
         ChainHop::Group(gid) => match model.group(gid) {
@@ -167,8 +171,14 @@ impl AppView {
             let can_remove = total > 2;
             let (picker_label, is_placeholder, mut is_warn) = match slot {
                 Some(hop) => {
-                    let (label, warn) =
-                        format_hop_label(hop, model, self.hide_ips, &suffixes, lang);
+                    let (label, warn) = format_hop_label(
+                        hop,
+                        model,
+                        self.hide_ips,
+                        &suffixes,
+                        &self.snapshot.mesh.exit_node_names,
+                        lang,
+                    );
                     (label, false, warn)
                 }
                 None => (
@@ -341,7 +351,17 @@ impl AppView {
             let chosen: Vec<String> = hops
                 .iter()
                 .filter_map(|slot| slot.as_ref())
-                .map(|hop| format_hop_label(hop, model, self.hide_ips, &suffixes, lang).0)
+                .map(|hop| {
+                    format_hop_label(
+                        hop,
+                        model,
+                        self.hide_ips,
+                        &suffixes,
+                        &self.snapshot.mesh.exit_node_names,
+                        lang,
+                    )
+                    .0
+                })
                 .collect();
             (chosen.len() >= 2).then(|| chosen.join(" ──▶ "))
         };

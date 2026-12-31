@@ -72,7 +72,8 @@ impl AppView {
         }
         let record = self
             .snapshot
-            .mesh_trust
+            .mesh
+            .trust
             .devices
             .iter()
             .find(|d| d.profile == profile && d.peer == peer)?;
@@ -91,7 +92,7 @@ impl AppView {
         peer: &str,
         pair: bool,
     ) -> bool {
-        let trust = &self.snapshot.mesh_trust;
+        let trust = &self.snapshot.mesh.trust;
         if trust.error.is_some()
             || self.trust_busy("mesh")
             || !self.network_connected(profile)
@@ -105,7 +106,7 @@ impl AppView {
             !self.trust_busy(&format!("mesh-pair:{profile}"))
         } else {
             !self.trust_busy("mesh-sync")
-                && self.snapshot.mesh_sync.review.is_none()
+                && self.snapshot.mesh.sync.review.is_none()
                 && trust.devices.iter().any(|d| {
                     d.profile == profile
                         && d.peer == peer
@@ -174,7 +175,7 @@ impl AppView {
     pub(super) fn mesh_trust_status(&self, p: &Palette, cx: &mut Context<Self>) -> Option<Div> {
         let count = inbox_count(&self.snapshot);
         let busy = self.mesh_trust_working();
-        let damaged = self.snapshot.mesh_trust.error.is_some();
+        let damaged = self.snapshot.mesh.trust.error.is_some();
         if count == 0 && !busy && !damaged {
             return None;
         }
@@ -239,7 +240,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> Div {
         let hidden = self.hide_ips && !*revealed.read(cx);
-        let trust = &self.snapshot.mesh_trust;
+        let trust = &self.snapshot.mesh.trust;
         let lang = self.lang();
         let count = inbox_count(&self.snapshot);
         let seconds = trust.windows.get(profile).copied().unwrap_or_default();
@@ -256,7 +257,7 @@ impl AppView {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if !foreground(window) {return;}
                         this.refresh_snapshot();
-                        if open || (this.network_connected(&network) && !hidden && this.snapshot.mesh_trust.error.is_none()) {
+                        if open || (this.network_connected(&network) && !hidden && this.snapshot.mesh.trust.error.is_none()) {
                             this.service.set_mesh_pairing_window(&network, !open);
                         }
                         this.sync(cx);
@@ -358,7 +359,7 @@ impl AppView {
                                         return;
                                     }
                                     this.refresh_snapshot();
-                                    if this.snapshot.mesh_trust.devices.iter().any(|r| {
+                                    if this.snapshot.mesh.trust.devices.iter().any(|r| {
                                         r.id == id && r.confirmed && !r.blocked && !r.deny_config
                                     }) {
                                         this.service.prepare_mesh_publication(&id);
@@ -472,7 +473,8 @@ impl AppView {
         let saved = !peer.is_empty()
             && self
                 .snapshot
-                .mesh_peer_prefs
+                .mesh
+                .peer_prefs
                 .contains_key(&peer_pref_key(profile, peer));
         let mut prefs = div().flex().items_center().gap_2().flex_wrap().child(tr(
             lang,
@@ -527,7 +529,7 @@ impl AppView {
     }
 
     fn change_summary(&self, change: &PermissionChange) -> Option<(SharedString, SharedString)> {
-        let data = &self.snapshot.mesh_trust;
+        let data = &self.snapshot.mesh.trust;
         let id = match change {
             PermissionChange::Reset => return data.error.as_ref().map(|_| (self.tr("重置信任", "Reset trust"), self.tr(
                 "此操作不可撤销。将清除本机所有网络的配对、授权和阻止记录。恢复原始数据可避免重置。继续后需要重新配对。",

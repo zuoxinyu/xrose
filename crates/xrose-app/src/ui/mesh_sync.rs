@@ -456,7 +456,7 @@ impl AppView {
         }
         let picker = cx.new(|_| Picker::default());
         let revealed = cx.new(|_| false);
-        if self.snapshot.mesh_sync.sharing_profile.as_ref() != Some(&id) {
+        if self.snapshot.mesh.sync.sharing_profile.as_ref() != Some(&id) {
             self.service.prepare_mesh_share(id.clone());
         }
         self.sync(cx);
@@ -517,7 +517,7 @@ impl AppView {
     ) -> (Div, Option<Div>) {
         let lang = self.lang();
         let busy = self.snapshot.busy.iter().any(|s| s == "mesh-share");
-        let sharing = self.snapshot.mesh_sync.sharing_profile.as_deref() == Some(id);
+        let sharing = self.snapshot.mesh.sync.sharing_profile.as_deref() == Some(id);
         let mut panel = div().flex().flex_col().gap_2().pb_1();
         if sharing {
             let profile = id.to_string();
@@ -569,7 +569,8 @@ impl AppView {
         } else {
             let Some(catalog) = self
                 .snapshot
-                .mesh_sync
+                .mesh
+                .sync
                 .catalog
                 .as_ref()
                 .filter(|v| v.profile == id)
@@ -668,7 +669,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         self.refresh_snapshot();
-        if self.snapshot.mesh_sync.review.is_some()
+        if self.snapshot.mesh.sync.review.is_some()
             || self.snapshot.busy.iter().any(|k| k == "mesh-sync")
         {
             self.service.toast(
@@ -704,7 +705,8 @@ impl AppView {
     ) {
         let Some(review) = self
             .snapshot
-            .mesh_sync
+            .mesh
+            .sync
             .review
             .as_ref()
             .filter(|r| r.id == id)
@@ -751,7 +753,7 @@ impl AppView {
                     .label(tr(lang, "关闭", "Close"))
                     .on_click(|_, window, cx| window.close_dialog(cx));
                 let receipt = state.read(cx);
-                let active = this.snapshot.mesh_sync.review.as_ref().filter(|r| {
+                let active = this.snapshot.mesh.sync.review.as_ref().filter(|r| {
                     receipt.requested
                         && receipt.profile == r.profile
                         && receipt.peer == r.peer
@@ -924,7 +926,7 @@ impl AppView {
             return;
         }
         self.refresh_snapshot();
-        if self.snapshot.mesh_sync.review.is_some()
+        if self.snapshot.mesh.sync.review.is_some()
             || self.snapshot.busy.iter().any(|k| k == "mesh-sync")
         {
             return;
@@ -1072,7 +1074,7 @@ impl AppView {
                             return;
                         }
                         this.refresh_snapshot();
-                        if this.snapshot.mesh_sync.review.as_ref().is_some_and(|r| {
+                        if this.snapshot.mesh.sync.review.as_ref().is_some_and(|r| {
                             r.id == id && missing_review_keys(&r.rows, &keys).is_empty()
                         }) {
                             this.service.merge_mesh_data(id.clone(), keys.clone());

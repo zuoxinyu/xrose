@@ -135,7 +135,9 @@ impl AppService {
             failed_probe,
             mesh_connected,
         );
-        let (up, down, up_speed, down_speed) = self.inner.traffic.lock().snapshot();
+        let rt = self.inner.published_runtime.load();
+        let (up, down, up_speed, down_speed) =
+            (rt.up_total, rt.down_total, rt.up_speed, rt.down_speed);
         TrayStatus {
             language,
             core,
@@ -149,7 +151,7 @@ impl AppService {
             up_speed,
             down_speed,
             total_bytes: up.saturating_add(down),
-            unfixed_failed_connections: self.inner.failed_connections_view.read().unfixed_count,
+            unfixed_failed_connections: self.inner.failed_connections_view.load().unfixed_count,
         }
     }
 }

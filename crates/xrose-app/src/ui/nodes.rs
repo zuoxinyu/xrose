@@ -211,7 +211,9 @@ impl AppView {
             .iter()
             .enumerate()
             .filter(|(_, node)| !node.is_mesh_gateway() || !discovered_gateways.contains(&node.id))
-            .filter(|(_, n)| node_matches_query(n, model, &search_query))
+            .filter(|(_, n)| {
+                node_matches_query(n, model, &search_query, &self.snapshot.mesh.exit_node_names)
+            })
             .map(|(index, _)| index)
             .collect();
 
@@ -437,7 +439,12 @@ impl AppView {
                 let name = model
                     .node(&rt.node_id)
                     .map(|n| {
-                        display_node_name(n, hide_ips, &self.snapshot.mesh.magic_dns_suffixes())
+                        display_node_name(
+                            n,
+                            hide_ips,
+                            &self.snapshot.mesh.magic_dns_suffixes(),
+                            &self.snapshot.mesh.exit_node_names,
+                        )
                     })
                     .unwrap_or_else(|| rt.node_id.clone());
                 (rt, name)
@@ -1323,7 +1330,12 @@ impl AppView {
                             .filter_map(|id| node_index_by_id.get(id.as_str()).copied())
                             .filter(|&idx| {
                                 name_matches
-                                    || node_matches_query(&model.nodes[idx], model, &search_query)
+                                    || node_matches_query(
+                                        &model.nodes[idx],
+                                        model,
+                                        &search_query,
+                                        &self.snapshot.mesh.exit_node_names,
+                                    )
                             })
                             .collect();
                         sort_node_indices(&mut member_indices, node_sort, model, &self.snapshot);
@@ -1951,8 +1963,14 @@ impl AppView {
             .snapshot
             .model
             .node_usable_with(node, self.snapshot.settings.core);
-        let chain_subtitle =
-            chain_row_subtitle(node, &self.snapshot.model, hide_ips, &suffixes, lang);
+        let chain_subtitle = chain_row_subtitle(
+            node,
+            &self.snapshot.model,
+            hide_ips,
+            &suffixes,
+            &self.snapshot.mesh.exit_node_names,
+            lang,
+        );
         let chain_issue = (node.is_chain() && !usable)
             .then(|| self.snapshot.model.chain_transport_issue(&node.chain_hops))
             .flatten()
@@ -1998,6 +2016,7 @@ impl AppView {
                 ),
                 hide_ips,
                 magic_dns_suffixes: &suffixes,
+                exit_node_names: &self.snapshot.mesh.exit_node_names,
                 usable,
                 auto_mode: ctx.auto_mode,
                 group_context: ctx.group_context,
@@ -2183,8 +2202,18 @@ fn this_busy(busy: &[String], key: &str) -> bool {
     busy.iter().any(|b| b == key)
 }
 
-fn node_matches_query(node: &Node, model: &AppModel, query: &str) -> bool {
+fn node_matches_query(
+    node: &Node,
+    model: &AppModel,
+    query: &str,
+    exit_names: &std::collections::BTreeMap<String, String>,
+) -> bool {
+    let display = exit_names
+        .get(&node.id)
+        .map(String::as_str)
+        .unwrap_or(&node.name);
     if query.is_empty()
+        || display.to_lowercase().contains(query)
         || node.name.to_lowercase().contains(query)
         || node.endpoint().to_lowercase().contains(query)
         || node.protocol.display_name().to_lowercase().contains(query)
@@ -2208,6 +2237,7 @@ fn chain_row_subtitle(
     model: &AppModel,
     hide_ips: bool,
     suffixes: &[&str],
+    exit_names: &std::collections::BTreeMap<String, String>,
     lang: Language,
 ) -> Option<String> {
     if !node.is_chain() {
@@ -2216,7 +2246,10 @@ fn chain_row_subtitle(
     let parts: Vec<String> = node
         .chain_hops
         .iter()
-        .map(|hop| super::chain_editor::format_hop_label(hop, model, hide_ips, suffixes, lang).0)
+        .map(|hop| {
+            super::chain_editor::format_hop_label(hop, model, hide_ips, suffixes, exit_names, lang)
+                .0
+        })
         .collect();
     Some(parts.join(" ──▶ "))
 }
@@ -2310,11 +2343,20 @@ pub(super) fn format_endpoint(endpoint: &str, hide: bool) -> String {
     xrose_core::privacy::mask_proxy_endpoint(endpoint, hide)
 }
 
-pub(in crate::ui) fn display_node_name(node: &Node, hide_ips: bool, suffixes: &[&str]) -> String {
+pub(in crate::ui) fn display_node_name(
+    node: &Node,
+    hide_ips: bool,
+    suffixes: &[&str],
+    exit_names: &std::collections::BTreeMap<String, String>,
+) -> String {
+    let raw = exit_names
+        .get(&node.id)
+        .map(String::as_str)
+        .unwrap_or(&node.name);
     if hide_ips {
-        xrose_core::privacy::mask_server_in_label(&node.name, &node.server, "•••", suffixes)
+        xrose_core::privacy::mask_server_in_label(raw, &node.server, "•••", suffixes)
     } else {
-        node.name.clone()
+        raw.to_string()
     }
 }
 
@@ -2341,6 +2383,7 @@ struct RowProps<'a> {
     checking_reachability: bool,
     hide_ips: bool,
     magic_dns_suffixes: &'a [&'a str],
+    exit_node_names: &'a std::collections::BTreeMap<String, String>,
     usable: bool,
     auto_mode: bool,
     group_context: bool,
@@ -2467,6 +2510,7 @@ fn render_virtual_node_row(
             checking_reachability: this_busy(&view.snapshot.busy, &format!("reachability:{key}")),
             hide_ips: view.hide_ips,
             magic_dns_suffixes: &magic_dns_suffixes,
+            exit_node_names: &view.snapshot.mesh.exit_node_names,
             usable: true,
             auto_mode: false,
             group_context: false,
@@ -3054,6 +3098,7 @@ fn render_node_row(
         checking_reachability,
         hide_ips,
         magic_dns_suffixes,
+        exit_node_names,
         usable,
         auto_mode,
         group_context,
@@ -3088,7 +3133,7 @@ fn render_node_row(
             row_key: row_key.clone(),
         }
     };
-    let name = display_node_name(node, hide_ips, magic_dns_suffixes);
+    let name = display_node_name(node, hide_ips, magic_dns_suffixes, exit_node_names);
     let health_capsule = render_health_capsule(
         health,
         checking_reachability,
@@ -4080,12 +4125,21 @@ mod tests {
             "Chain"
         );
         assert_eq!(
-            super::chain_row_subtitle(&chain, &model, false, &[], Language::Zh).as_deref(),
+            super::chain_row_subtitle(
+                &chain,
+                &model,
+                false,
+                &[],
+                &std::collections::BTreeMap::new(),
+                Language::Zh,
+            )
+            .as_deref(),
             Some("HK-Edge ──▶ US-Home")
         );
-        assert!(super::node_matches_query(&chain, &model, "hk-edge"));
-        assert!(super::node_matches_query(&chain, &model, "代理链"));
-        assert!(super::node_matches_query(&chain, &model, "chain"));
+        let empty = std::collections::BTreeMap::new();
+        assert!(super::node_matches_query(&chain, &model, "hk-edge", &empty));
+        assert!(super::node_matches_query(&chain, &model, "代理链", &empty));
+        assert!(super::node_matches_query(&chain, &model, "chain", &empty));
         assert_eq!(
             super::row_tooltip(
                 &chain,
