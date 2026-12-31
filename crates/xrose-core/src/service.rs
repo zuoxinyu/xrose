@@ -669,6 +669,13 @@ impl UiSnapshot {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct ProbeBudgetCache {
+    year: i32,
+    ordinal: u32,
+    used_bytes: u64,
+}
+
 #[derive(Default)]
 struct ConnectionState {
     rows: Arc<Vec<ClashConnection>>,
@@ -749,8 +756,7 @@ struct Inner {
     latency: RwLock<BTreeMap<String, LatencyEntry>>,
     health: Mutex<crate::runtime::health::HealthEngine>,
     health_views: RwLock<Arc<BTreeMap<String, crate::runtime::health::NodeHealthView>>>,
-    probe_budget_used: AtomicU64,
-    probe_budget_day: Mutex<String>,
+    probe_budget: arc_swap::ArcSwap<ProbeBudgetCache>,
     downloads: RwLock<BTreeMap<String, crate::runtime::probe::DownloadResult>>,
     node_locations: RwLock<BTreeMap<String, NodeLocation>>,
     busy: RwLock<BTreeSet<String>>,
@@ -893,8 +899,17 @@ impl AppService {
             health_engine.load_persisted(samples, buckets, reachability, now);
         }
         let initial_health_views = Arc::new(health_engine.build_all_views(now));
-        let budget_day = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let now_local = chrono::Local::now();
+        let budget_day = now_local.format("%Y-%m-%d").to_string();
         let probe_budget_used = store.probe_budget_usage(&budget_day);
+        let probe_budget = {
+            use chrono::Datelike;
+            arc_swap::ArcSwap::from_pointee(ProbeBudgetCache {
+                year: now_local.year(),
+                ordinal: now_local.ordinal(),
+                used_bytes: probe_budget_used,
+            })
+        };
         let generation = (now as u64).wrapping_mul(0x9e37_79b9) ^ (std::process::id() as u64) ^ 1;
         let initial_revisions = ProfileRevisions {
             generation,
@@ -946,8 +961,7 @@ impl AppService {
             latency: RwLock::new(latency),
             health: Mutex::new(health_engine),
             health_views: RwLock::new(initial_health_views),
-            probe_budget_used: AtomicU64::new(probe_budget_used),
-            probe_budget_day: Mutex::new(budget_day),
+            probe_budget,
             downloads: RwLock::new(BTreeMap::new()),
             node_locations: RwLock::new(BTreeMap::new()),
             busy: RwLock::new(BTreeSet::new()),
@@ -3870,15 +3884,13 @@ impl AppService {
     }
 
     pub(crate) fn current_probe_budget_used(&self) -> u64 {
-        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
-        let mut day = self.inner.probe_budget_day.lock();
-        if *day != today {
-            *day = today.clone();
-            let used = self.inner.store.probe_budget_usage(&today);
-            self.inner.probe_budget_used.store(used, Ordering::Release);
-            used
+        use chrono::Datelike;
+        let now = chrono::Local::now();
+        let cached = self.inner.probe_budget.load();
+        if cached.year == now.year() && cached.ordinal == now.ordinal() {
+            cached.used_bytes
         } else {
-            self.inner.probe_budget_used.load(Ordering::Acquire)
+            0
         }
     }
 
@@ -3895,15 +3907,15 @@ impl AppService {
         if bytes == 0 {
             return self.current_probe_budget_used();
         }
-        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
-        {
-            let mut day = self.inner.probe_budget_day.lock();
-            if *day != today {
-                *day = today.clone();
-            }
-        }
+        use chrono::Datelike;
+        let now = chrono::Local::now();
+        let today = now.format("%Y-%m-%d").to_string();
         let total = self.inner.store.add_probe_budget_usage(&today, bytes);
-        self.inner.probe_budget_used.store(total, Ordering::Release);
+        self.inner.probe_budget.store(Arc::new(ProbeBudgetCache {
+            year: now.year(),
+            ordinal: now.ordinal(),
+            used_bytes: total,
+        }));
         total
     }
 

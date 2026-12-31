@@ -1,6 +1,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use arc_swap::ArcSwap;
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result, io_context};
@@ -140,10 +143,28 @@ struct Manifest {
     binaries: Vec<BinaryRecord>,
 }
 
+fn sorted_managed_records(manifest: &Manifest) -> Vec<BinaryRecord> {
+    let mut list: Vec<BinaryRecord> = manifest
+        .binaries
+        .iter()
+        .filter(|b| !b.local)
+        .cloned()
+        .collect();
+    list.sort_by(|a, b| {
+        a.core
+            .as_str()
+            .cmp(b.core.as_str())
+            .then_with(|| version_key(&b.version).cmp(&version_key(&a.version)))
+    });
+    list
+}
+
 /// Owns installed cores independently of desktop application updates.
 pub struct BinaryManager {
     root: PathBuf,
     manifest_file: PathBuf,
+    manifest_lock: Mutex<()>,
+    cached_listed: ArcSwap<Vec<BinaryRecord>>,
 }
 
 impl BinaryManager {
@@ -151,9 +172,16 @@ impl BinaryManager {
         let root = paths.cores_dir();
         let manifest_file = paths.binaries_manifest();
         let _ = fs::create_dir_all(&root);
+        let initial = fs::read(&manifest_file)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Manifest>(&b).ok())
+            .unwrap_or_default();
+        let cached_listed = ArcSwap::from_pointee(sorted_managed_records(&initial));
         Self {
             root,
             manifest_file,
+            manifest_lock: Mutex::new(()),
+            cached_listed,
         }
     }
 
@@ -169,23 +197,18 @@ impl BinaryManager {
     }
 
     fn save(&self, manifest: &Manifest) -> Result<()> {
-        atomic_write_json(&self.manifest_file, manifest)
+        atomic_write_json(&self.manifest_file, manifest)?;
+        self.cached_listed
+            .store(Arc::new(sorted_managed_records(manifest)));
+        Ok(())
+    }
+
+    pub fn cached_list(&self) -> Arc<Vec<BinaryRecord>> {
+        self.cached_listed.load_full()
     }
 
     pub fn list(&self) -> Vec<BinaryRecord> {
-        let mut list: Vec<BinaryRecord> = self
-            .load()
-            .binaries
-            .into_iter()
-            .filter(|b| !b.local)
-            .collect();
-        list.sort_by(|a, b| {
-            a.core
-                .as_str()
-                .cmp(b.core.as_str())
-                .then_with(|| version_key(&b.version).cmp(&version_key(&a.version)))
-        });
-        list
+        (*self.cached_list()).clone()
     }
 
     pub fn for_core(&self, core: CoreKind) -> Vec<BinaryRecord> {
@@ -280,16 +303,19 @@ impl BinaryManager {
             source_url,
             local: false,
         };
-        let mut manifest = self.load();
-        manifest.binaries.retain(|b| {
-            b.local
-                || !(b.core == core
-                    && b.version == record.version
-                    && b.platform == record.platform
-                    && b.arch == record.arch)
-        });
-        manifest.binaries.push(record.clone());
-        self.save(&manifest)?;
+        {
+            let _guard = self.manifest_lock.lock();
+            let mut manifest = self.load();
+            manifest.binaries.retain(|b| {
+                b.local
+                    || !(b.core == core
+                        && b.version == record.version
+                        && b.platform == record.platform
+                        && b.arch == record.arch)
+            });
+            manifest.binaries.push(record.clone());
+            self.save(&manifest)?;
+        }
         Ok(record)
     }
 
@@ -323,9 +349,12 @@ impl BinaryManager {
             source_url: None,
             local: false,
         };
-        let mut manifest = self.load();
-        manifest.binaries.push(record.clone());
-        self.save(&manifest)?;
+        {
+            let _guard = self.manifest_lock.lock();
+            let mut manifest = self.load();
+            manifest.binaries.push(record.clone());
+            self.save(&manifest)?;
+        }
         Ok(record)
     }
 
@@ -347,6 +376,7 @@ impl BinaryManager {
             .into_owned();
         let sha256 = sha256_file(&canonical)?;
         let size = fs::metadata(&canonical).map(|m| m.len()).unwrap_or(0);
+        let _guard = self.manifest_lock.lock();
         let mut manifest = self.load();
         if let Some(existing) = manifest.binaries.iter().find(|b| {
             b.local
@@ -378,6 +408,7 @@ impl BinaryManager {
     }
 
     pub fn unregister_local(&self, core: CoreKind) -> Result<()> {
+        let _guard = self.manifest_lock.lock();
         let mut manifest = self.load();
         let before = manifest.binaries.len();
         manifest.binaries.retain(|b| !(b.local && b.core == core));
@@ -397,11 +428,14 @@ impl BinaryManager {
     }
 
     pub fn remove(&self, core: CoreKind, version: &str) -> Result<()> {
-        let mut manifest = self.load();
-        manifest
-            .binaries
-            .retain(|b| b.local || !(b.core == core && b.version == version));
-        self.save(&manifest)?;
+        {
+            let _guard = self.manifest_lock.lock();
+            let mut manifest = self.load();
+            manifest
+                .binaries
+                .retain(|b| b.local || !(b.core == core && b.version == version));
+            self.save(&manifest)?;
+        }
         let dir = self.root.join(core.as_str()).join(version);
         if dir.exists() {
             fs::remove_dir_all(&dir).map_err(|e| io_context(&dir, e))?;
