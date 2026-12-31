@@ -87,9 +87,8 @@ impl AppService {
                                     if let Some(challenge) = &rt.challenge
                                         && seen_challenges.insert(challenge.id.clone())
                                     {
-                                        let node_name = inner
-                                            .model
-                                            .read()
+                                        let node_name = service
+                                            .model()
                                             .node(&rt.node_id)
                                             .map(|n| n.name.clone())
                                             .unwrap_or_else(|| rt.node_id.clone());

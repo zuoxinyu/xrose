@@ -67,7 +67,7 @@ impl AppService {
         checked: &Settings,
         result: Result<Option<UpdateCandidate>>,
     ) -> bool {
-        let current = self.inner.settings.read();
+        let current = self.settings();
         if !Self::same_binary(core, checked, &current) {
             return false;
         }

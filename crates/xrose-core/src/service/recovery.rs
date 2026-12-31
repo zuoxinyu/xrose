@@ -107,13 +107,14 @@ impl AppService {
     }
 
     pub(super) fn schedule_proxy_recovery(&self) {
+        let cfg = self.config_state();
         if self.inner.shutting_down.load(Ordering::Acquire)
             || self.inner.network_recovering.load(Ordering::Acquire)
-            || self.inner.model.read().work_mode == WorkMode::Mesh
+            || cfg.model.work_mode == WorkMode::Mesh
         {
             return;
         }
-        let settings = self.inner.settings.read();
+        let settings = &cfg.settings;
         let mut busy = self.inner.busy.write();
         if ["core", "helper", "mesh", "mesh-exit", "power"]
             .iter()
@@ -138,12 +139,11 @@ impl AppService {
         busy.insert("core".into());
         drop(intent);
         drop(busy);
-        drop(settings);
         let service = self.clone();
         self.spawn(async move {
             if service.inner.shutting_down.load(Ordering::Acquire)
                 || service.inner.core_recovery.lock().target.is_none()
-                || service.inner.model.read().work_mode == WorkMode::Mesh
+                || service.model().work_mode == WorkMode::Mesh
             {
                 service.set_busy("core", false);
                 return;

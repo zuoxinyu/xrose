@@ -53,17 +53,23 @@ fn system_exit_commit_preserves_split_target_and_proxy_group_selection() {
     let profile = profile();
     service.inner.mesh.save(profile.clone()).unwrap();
     let original = service.model();
-    let active = service.inner.active_profile.read().clone().unwrap();
+    let active = service.active_profile_id().unwrap();
     let target = target(&profile);
     service
-        .commit_persisted_model(|current| {
+        .commit_joint_config(|cfg| {
             let committed = service.inner.mesh.commit_system_exit(
                 profile.clone(),
-                current,
+                &cfg.model,
                 target.clone(),
                 &active,
             )?;
-            Ok((Some((committed, Vec::new())), ()))
+            Ok((
+                super::config_store::JointUpdate {
+                    model: Some((committed, Vec::new())),
+                    ..Default::default()
+                },
+                (),
+            ))
         })
         .unwrap();
     let selected = service.model();
@@ -83,7 +89,7 @@ fn system_exit_commit_preserves_split_target_and_proxy_group_selection() {
         .unwrap()
         .unwrap()
         .model;
-    assert_eq!(stored, selected);
+    assert_eq!(stored, *selected);
 
     let db = rusqlite::Connection::open(service.paths().database()).unwrap();
     db.execute_batch("CREATE TRIGGER fixture_fail_mesh_update BEFORE UPDATE ON profiles BEGIN SELECT RAISE(FAIL, 'fixture storage failure'); END;").unwrap();
@@ -91,14 +97,20 @@ fn system_exit_commit_preserves_split_target_and_proxy_group_selection() {
     replacement.address = "100.64.0.30".into();
     assert!(
         service
-            .commit_persisted_model(|current| {
+            .commit_joint_config(|cfg| {
                 let committed = service.inner.mesh.commit_system_exit(
                     profile.clone(),
-                    current,
+                    &cfg.model,
                     replacement,
                     &active,
                 )?;
-                Ok((Some((committed, Vec::new())), ()))
+                Ok((
+                    super::config_store::JointUpdate {
+                        model: Some((committed, Vec::new())),
+                        ..Default::default()
+                    },
+                    (),
+                ))
             })
             .is_err()
     );
@@ -135,7 +147,7 @@ fn mesh_dns_and_mode_switches_preserve_saved_local_policy() {
     assert_eq!(restored.mesh_mode.dns, MeshDnsMode::Custom);
     assert!(restored.mesh_mode.allow_lan);
     assert!(restored.routing.rules_for_mode(WorkMode::Proxy).count() > 0);
-    let active = service.inner.active_profile.read().clone().unwrap();
+    let active = service.active_profile_id().unwrap();
     assert_eq!(
         service
             .inner
@@ -144,7 +156,7 @@ fn mesh_dns_and_mode_switches_preserve_saved_local_policy() {
             .unwrap()
             .unwrap()
             .model,
-        restored
+        *restored
     );
 }
 
@@ -200,16 +212,16 @@ fn named_group_mesh_gateway_selection_remains_a_proxy_split_target() {
 #[test]
 fn profile_identity_cannot_change_during_a_mode_transition() {
     let (service, _directory) = service();
-    let original = service.inner.active_profile.read().clone().unwrap();
+    let original = service.active_profile_id().unwrap();
     service.create_profile("Fixture alternate").unwrap();
     let current = service.model();
-    let active = service.inner.active_profile.read().clone();
+    let active = service.active_profile_id();
     service.set_busy("core", true);
     assert!(service.switch_profile(&original).is_err());
     assert!(service.create_profile("Fixture unexpected").is_err());
     assert!(service.delete_profile(&original).is_err());
     assert_eq!(service.model(), current);
-    assert_eq!(*service.inner.active_profile.read(), active);
+    assert_eq!(service.active_profile_id(), active);
     assert_eq!(service.inner.store.active_profile_id(), active);
     service.set_busy("core", false);
 }

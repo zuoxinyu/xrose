@@ -1,5 +1,7 @@
 //! Configurations are shared by explicit, expiring offers and committed after review.
-use super::{AppService, ConfigSubdomain, ToastLevel, mesh_discovery::Target};
+use super::{
+    AppService, ConfigSubdomain, ToastLevel, config_store::JointUpdate, mesh_discovery::Target,
+};
 use crate::{
     Error, Result,
     mesh::{
@@ -108,16 +110,14 @@ impl AppService {
         }
     }
     fn sync_capture(&self, cats: &BTreeSet<Category>) -> Bundle {
-        let model = self.inner.model.read();
-        let subs = self.inner.subs.read();
+        let cfg = self.config_state();
         let mesh = self.inner.mesh.profiles();
-        Bundle::capture(&model, &subs, &mesh, cats)
+        Bundle::capture(&cfg.model, &cfg.subscriptions, &mesh, cats)
     }
     fn sync_baseline(&self) -> Bundle {
-        let model = self.inner.model.read();
-        let subs = self.inner.subs.read();
+        let cfg = self.config_state();
         let mesh = self.inner.mesh.profiles();
-        Bundle::local(&model, &subs, &mesh)
+        Bundle::local(&cfg.model, &cfg.subscriptions, &mesh)
     }
     pub fn prepare_mesh_share(&self, profile: String) {
         let Some(generation) = self
@@ -135,7 +135,7 @@ impl AppService {
             return;
         }
         self.inner.rt.spawn_blocking(move || {
-            let active = service.inner.active_profile.read().clone();
+            let active = service.active_profile_id();
             let bundle = service.sync_capture(&Category::ALL.into());
             let view = Arc::new(ShareCatalog {
                 id: crate::util::new_id("share"),
@@ -210,7 +210,7 @@ impl AppService {
                     .filter(|r| keys.contains(&r.key))
                     .map(|r| r.category)
                     .collect();
-                if draft.active != *service.inner.active_profile.read()
+                if draft.active != service.active_profile_id()
                     || service.sync_capture(&categories).selected(&keys)? != bundle
                 {
                     return Err(Error::config(
@@ -285,10 +285,7 @@ impl AppService {
                     return Err(Error::other("对端没有公开共享，请使用共享码"));
                 }
                 let active = service
-                    .inner
-                    .active_profile
-                    .read()
-                    .clone()
+                    .active_profile_id()
                     .ok_or_else(|| Error::config("请先选择本地配置"))?;
                 let incoming = tokio::time::timeout(Duration::from_secs(20), async {
                     sync::fetch(target.connect().await?, &code).await
@@ -305,7 +302,7 @@ impl AppService {
                     }
                 })?;
                 if target != service.sync_target(&profile, &peer)?
-                    || service.inner.active_profile.read().as_ref() != Some(&active)
+                    || service.active_profile_id().as_deref() != Some(active.as_str())
                 {
                     return Err(Error::config("对端或本地配置已变化，请重新接收"));
                 }
@@ -325,7 +322,7 @@ impl AppService {
         active: String,
         mut incoming: Bundle,
     ) -> Result<()> {
-        if self.inner.active_profile.read().as_ref() != Some(&active) {
+        if self.active_profile_id().as_deref() != Some(active.as_str()) {
             return Err(Error::config("当前配置已切换，请重新接收"));
         }
         incoming.validate()?;
@@ -381,7 +378,7 @@ impl AppService {
             .filter(|p| p.view.id == id)
             .cloned()
             .ok_or_else(|| Error::config("预览已失效，请重新接收配置"))?;
-        if self.inner.active_profile.read().as_ref() != Some(&plan.active) {
+        if self.active_profile_id().as_ref() != Some(&plan.active) {
             return Err(Error::config("当前配置已切换，请重新接收"));
         }
         let active_mesh = self
@@ -393,8 +390,8 @@ impl AppService {
             .filter(|n| !matches!(n.phase, MeshPhase::Disconnected | MeshPhase::Failed))
             .map(|n| n.profile_id)
             .collect();
-        let (changed, subs_changed, mesh_changed) = self.commit_persisted_model(|model| {
-            if self.inner.active_profile.read().as_ref() != Some(&plan.active)
+        let (changed, mesh_changed) = self.commit_joint_config(|cfg| {
+            if cfg.profile_id.as_ref() != Some(&plan.active)
                 || !self
                     .inner
                     .mesh_sync
@@ -405,10 +402,9 @@ impl AppService {
             {
                 return Err(Error::config("预览已失效，请重新接收配置"));
             }
-            let mut subs = self.inner.subs.write();
-            let (next_model, subs_changed, mesh_changed) =
+            let (next_model, next_subs, mesh_changed) =
                 self.inner.mesh.with_profiles_write(|mesh| {
-                    let current = Bundle::local(model, &subs, mesh);
+                    let current = Bundle::local(&cfg.model, &cfg.subscriptions, mesh);
                     if current != plan.baseline {
                         return Err(Error::config("本机配置已更改，请重新接收并核对差异"));
                     }
@@ -420,36 +416,45 @@ impl AppService {
                     {
                         return Err(Error::config("相同项目无需合并"));
                     }
-                    let (mut m, mut s, mut n) = (model.clone(), subs.clone(), mesh.clone());
+                    let (mut m, mut s, mut n) = (
+                        (*cfg.model).clone(),
+                        (*cfg.subscriptions).clone(),
+                        mesh.clone(),
+                    );
                     plan.incoming
                         .merge(keys, &mut m, &mut s, &mut n, &active_mesh)?;
-                    let changed = m != *model;
+                    let changed = m != *cfg.model;
                     if changed {
                         m.updated_at = crate::util::now_unix();
                     }
-                    let subs_changed = s != *subs;
+                    let subs_changed = s != *cfg.subscriptions;
                     let mesh_changed = n != *mesh;
                     self.inner.store.commit_mesh_sync(
                         &plan.active,
                         changed.then_some(&m),
-                        (&subs, &s),
+                        (&cfg.subscriptions, &s),
                         (mesh, &n),
                     )?;
-                    *subs = s;
                     *mesh = n;
-                    Ok((changed.then_some(m), subs_changed, mesh_changed))
+                    Ok((
+                        changed.then_some(m),
+                        subs_changed.then_some(s),
+                        mesh_changed,
+                    ))
                 })?;
-            drop(subs);
             let changed = next_model.is_some();
-            let next = next_model.map(|m| (m, ConfigSubdomain::ALL.to_vec()));
-            Ok((next, (changed, subs_changed, mesh_changed)))
+            let subs_changed = next_subs.is_some();
+            let update = JointUpdate {
+                model: next_model.map(|m| (m, ConfigSubdomain::ALL.to_vec())),
+                subscriptions: next_subs,
+                bump_subscriptions: subs_changed,
+                bump_mesh: mesh_changed,
+                refresh_profiles: changed,
+            };
+            Ok((update, (changed, mesh_changed)))
         })?;
-        if subs_changed {
-            self.bump_subscriptions_revision();
-        }
         if mesh_changed {
             self.refresh_trust();
-            self.bump_mesh_revision();
         }
         self.inner
             .mesh_sync
@@ -458,7 +463,6 @@ impl AppService {
             .take_if(|p| p.view.id == id);
         if changed {
             self.mark_dirty();
-            self.refresh_profiles();
         }
         Ok(())
     }
@@ -483,7 +487,7 @@ mod tests {
         };
         *service.inner.mesh_sync.pending.lock() = Some(Arc::new(Pending {
             view: Arc::new(view.clone()),
-            active: service.inner.active_profile.read().clone().unwrap(),
+            active: service.active_profile_id().unwrap(),
             baseline: local,
             incoming: bundle,
         }));
@@ -526,7 +530,7 @@ mod tests {
         service.inner.store.with_sync_test_failure();
         assert!(service.commit_mesh_review(&review.id, &keys).is_err());
         assert!(service.model().node(&node.id).is_none());
-        let active = service.inner.active_profile.read().clone().unwrap();
+        let active = service.active_profile_id().unwrap();
         assert!(
             service
                 .inner

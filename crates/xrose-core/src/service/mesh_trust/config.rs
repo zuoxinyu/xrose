@@ -85,10 +85,7 @@ impl AppService {
         s: Option<&Session>,
     ) -> Result<Bundle> {
         let source = self
-            .inner
-            .active_profile
-            .read()
-            .clone()
+            .active_profile_id()
             .ok_or_else(|| Error::other("请选择发布来源配置档"))?;
         let id = source.clone();
         let (source_label, snapshot) = self

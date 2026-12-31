@@ -403,7 +403,13 @@ async fn run_inner(service: &AppService, session: &mut TraceSession) -> Result<(
     let (model, settings, mut active_inbound) = running
         .then(|| core.trace_context(inbound_kind))
         .flatten()
-        .unwrap_or_else(|| (service.model(), service.settings(), None));
+        .unwrap_or_else(|| {
+            (
+                (*service.model()).clone(),
+                (*service.settings()).clone(),
+                None,
+            )
+        });
     let mesh_mode = model.work_mode == WorkMode::Mesh;
     if mesh_mode {
         active_inbound = core

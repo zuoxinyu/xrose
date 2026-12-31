@@ -96,7 +96,7 @@ impl AppService {
     pub fn tray_status(&self) -> TrayStatus {
         let process = self.process_state();
         let (language, core, show_speed) = {
-            let s = self.inner.settings.read();
+            let s = self.settings();
             (
                 s.language,
                 process.core.unwrap_or(s.core),
@@ -109,17 +109,21 @@ impl AppService {
         let failed_probe = failed.is_some() && failed == self.tray_probe_target();
         let mode = self.inner.core.applied_work_mode();
         let mesh_connected = if mode == Some(WorkMode::Mesh) {
-            self.model().mesh_mode.target.is_some_and(|target| {
-                self.inner.mesh.snapshot().networks.iter().any(|network| {
-                    network.profile_id == target.profile_id
-                        && network.phase == MeshPhase::Connected
-                        && network.peers.iter().any(|peer| {
-                            target.matches_peer(&network.profile_id, network.provider, peer)
-                                && peer.online
-                                && peer.exit_selected
-                        })
+            self.model()
+                .mesh_mode
+                .target
+                .as_ref()
+                .is_some_and(|target| {
+                    self.inner.mesh.snapshot().networks.iter().any(|network| {
+                        network.profile_id == target.profile_id
+                            && network.phase == MeshPhase::Connected
+                            && network.peers.iter().any(|peer| {
+                                target.matches_peer(&network.profile_id, network.provider, peer)
+                                    && peer.online
+                                    && peer.exit_selected
+                            })
+                    })
                 })
-            })
         } else {
             easytier == MeshPhase::Connected || tailscale == MeshPhase::Connected
         };
@@ -157,16 +161,16 @@ mod tests {
     fn failed_start_reports_unavailable_even_with_the_icon_indicator_hidden() {
         let dir = tempfile::tempdir().unwrap();
         let service = AppService::with_paths(AppPaths::from_root(dir.path())).unwrap();
-        let mut settings = service.settings();
-        settings.show_tray_indicator = true;
-        settings.binary_paths.insert(
-            settings.core.as_str().into(),
-            dir.path()
-                .join("missing-core")
-                .to_string_lossy()
-                .into_owned(),
-        );
-        service.update_settings(settings);
+        service.edit_settings(|settings| {
+            settings.show_tray_indicator = true;
+            settings.binary_paths.insert(
+                settings.core.as_str().into(),
+                dir.path()
+                    .join("missing-core")
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        });
         assert_eq!(service.tray_status().indicator, TrayIndicator::Idle);
         service.start_core();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);

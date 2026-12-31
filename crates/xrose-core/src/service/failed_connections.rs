@@ -25,7 +25,7 @@ impl AppService {
                 .core
                 .statistics_context()
                 .map(|(m, _, _)| m)
-                .unwrap_or_else(|| service.model());
+                .unwrap_or_else(|| (*service.model()).clone());
             let now = now_unix();
             let offline = service.inner.health.lock().is_host_offline(now);
             let view = {

@@ -13,6 +13,7 @@ impl AppService {
             .model()
             .mesh_mode
             .target
+            .clone()
             .ok_or_else(|| Error::config("请先在节点页选择一个组网出口"))?;
         self.select_mesh_exit_mode(target.profile_id, target.peer_id);
         Ok(())
@@ -84,7 +85,9 @@ impl AppService {
             .model()
             .mesh_mode
             .target
+            .as_ref()
             .filter(|t| t.profile_id == profile_id && t.address == profile.exit_node)
+            .cloned()
         {
             self.select_mesh_exit_mode(target.profile_id, target.peer_id);
         } else {
@@ -101,10 +104,7 @@ impl AppService {
         let old_runtime = self.inner.core.mesh_exit_runtime();
         let previous_client = self.inner.mesh_client_profile.lock().clone();
         let active = self
-            .inner
-            .active_profile
-            .read()
-            .clone()
+            .active_profile_id()
             .ok_or_else(|| Error::config("请先选择配置"))?;
         let old_profile = self.inner.mesh.profile(profile_id)?;
         if old_profile.advertise_exit_node {
@@ -202,7 +202,7 @@ impl AppService {
                     Some(resolved_peer_id.as_str()),
                 )
                 .await?;
-            let mut candidate = old_model.clone();
+            let mut candidate = (*old_model).clone();
             candidate.work_mode = WorkMode::Mesh;
             candidate.mesh_mode.target = Some(target.clone());
             let runtime = self.mesh_exit_runtime(&candidate, &runtime_profile)?;
@@ -230,29 +230,33 @@ impl AppService {
                     self.reconcile_mesh().await?;
                 }
             }
-            if self.inner.active_profile.read().as_deref() != Some(active.as_str()) {
+            if self.active_profile_id().as_deref() != Some(active.as_str()) {
                 return Err(Error::other(
                     "活动配置已变更，已取消本次出口切换，请重新选择",
                 ));
             }
-            let (edited_during_switch, committed) = self.commit_persisted_model(|current| {
-                let edited = *current != old_model;
+            let (edited_during_switch, committed) = self.commit_joint_config(|cfg| {
+                let edited = cfg.model != old_model;
                 let committed = self.inner.mesh.commit_system_exit(
                     backing.clone(),
-                    current,
+                    &cfg.model,
                     target,
                     &active,
                 )?;
                 Ok((
-                    Some((
-                        committed.clone(),
-                        vec![
-                            ConfigSubdomain::WorkMode,
-                            ConfigSubdomain::Nodes,
-                            ConfigSubdomain::Groups,
-                            ConfigSubdomain::NodeSelection,
-                        ],
-                    )),
+                    super::config_store::JointUpdate {
+                        model: Some((
+                            committed.clone(),
+                            vec![
+                                ConfigSubdomain::WorkMode,
+                                ConfigSubdomain::Nodes,
+                                ConfigSubdomain::Groups,
+                                ConfigSubdomain::NodeSelection,
+                            ],
+                        )),
+                        bump_mesh: true,
+                        ..Default::default()
+                    },
                     (edited, committed),
                 ))
             })?;
@@ -265,7 +269,6 @@ impl AppService {
             self.inner
                 .mesh_takeover_requested
                 .store(true, std::sync::atomic::Ordering::Release);
-            self.bump_mesh_revision();
             self.finish_config_apply(&committed, &applied_settings);
             if edited_during_switch {
                 self.mark_dirty();
@@ -330,7 +333,7 @@ impl AppService {
         model: &AppModel,
         running: bool,
     ) -> Result<crate::settings::Settings> {
-        let mut settings = self.settings();
+        let mut settings = (*self.settings()).clone();
         self.check_exit_gateway_tun_conflict(model, &settings)
             .await?;
         let mut ctx = CompileContext::new(

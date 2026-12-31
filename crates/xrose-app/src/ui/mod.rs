@@ -1102,9 +1102,8 @@ impl AppView {
 
     fn toggle_privacy_mode(&mut self, cx: &mut Context<Self>) {
         self.hide_ips = !self.hide_ips;
-        let mut settings = self.snapshot.settings.clone();
-        settings.privacy_mode = self.hide_ips;
-        self.service.update_settings(settings);
+        let hide_ips = self.hide_ips;
+        self.service.edit_settings(|s| s.privacy_mode = hide_ips);
         self.sync(cx);
     }
 

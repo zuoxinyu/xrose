@@ -1520,12 +1520,8 @@ fn fetch_core(args: &[String]) -> Result<(), String> {
             &network,
         ))
         .map_err(|e| e.to_string())?;
-    let mut settings = service.settings();
-    settings
-        .active_versions
-        .insert(core.as_str().into(), record.version.clone());
-    settings
-        .save(&service.paths().settings_file())
+    service
+        .set_active_version(core, &record.version)
         .map_err(|e| e.to_string())?;
     println!(
         "安装完成：{} {}（sha256 {}…）",

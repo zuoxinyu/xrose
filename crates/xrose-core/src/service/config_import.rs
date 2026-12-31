@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use super::{AppService, ConfigSubdomain, ToastLevel};
+use super::{AppService, ConfigSubdomain, ToastLevel, config_store::JointUpdate};
 use crate::config_import::{
     self, ConfigImportSummary, ConfigImportView, ImportMode, ImportOptions, ImportResult,
     PreparedConfigImport,
@@ -32,7 +32,7 @@ impl AppService {
         text: &str,
         source_name: Option<String>,
     ) -> Result<(String, ConfigImportSummary)> {
-        let profile = self.inner.active_profile.read().clone();
+        let profile = self.active_profile_id();
         let prepared = config_import::prepare(text, source_name)?;
         let summary = prepared.summary();
         let id = crate::util::new_id("cfg-import");
@@ -82,60 +82,54 @@ impl AppService {
             (pending.profile.clone(), pending.prepared.clone())
         };
 
-        let active_profile = self.inner.active_profile.read().clone();
+        let active_profile = self.active_profile_id();
         if profile != active_profile {
             return Err(Error::config("当前配置已切换，请重新预览后导入"));
         }
         let profile_id = active_profile.ok_or_else(|| Error::config("未找到当前配置档，请重试"))?;
 
-        let (result, removed_node_ids, model_changed, subs_changed) =
-            self.commit_persisted_model(|current_model| {
-                let mut subs_guard = self.inner.subs.write();
+        let (result, removed_node_ids, model_changed) = self.commit_joint_config(|cfg| {
+            let mut next_model = (*cfg.model).clone();
+            let mut next_subs = (*cfg.subscriptions).clone();
+            let result = prepared.apply(&mut next_model, &mut next_subs, options)?;
 
-                let mut next_model = current_model.clone();
-                let mut next_subs = subs_guard.clone();
-                let result = prepared.apply(&mut next_model, &mut next_subs, options)?;
+            let model_changed = next_model != *cfg.model;
+            let subs_changed = next_subs != *cfg.subscriptions;
+            let replace_subs = options.mode == ImportMode::Replace
+                && options
+                    .sections
+                    .contains(&config_import::ImportSection::Subscriptions);
 
-                let model_changed = next_model != *current_model;
-                let subs_changed = next_subs != *subs_guard;
-                let replace_subs = options.mode == ImportMode::Replace
-                    && options
-                        .sections
-                        .contains(&config_import::ImportSection::Subscriptions);
+            if model_changed || subs_changed {
+                self.inner.store.commit_config_import(
+                    &profile_id,
+                    model_changed.then_some(&next_model),
+                    subs_changed.then_some((&next_subs, replace_subs)),
+                )?;
+            }
 
-                if model_changed || subs_changed {
-                    self.inner.store.commit_config_import(
-                        &profile_id,
-                        model_changed.then_some(&next_model),
-                        subs_changed.then_some((&next_subs, replace_subs)),
-                    )?;
-                }
+            let removed_node_ids: Vec<String> = if model_changed {
+                let next_ids: BTreeSet<&str> =
+                    next_model.nodes.iter().map(|n| n.id.as_str()).collect();
+                cfg.model
+                    .nodes
+                    .iter()
+                    .filter(|n| !next_ids.contains(n.id.as_str()))
+                    .map(|n| n.id.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            };
 
-                let removed_node_ids: Vec<String> = if model_changed {
-                    let next_ids: BTreeSet<&str> =
-                        next_model.nodes.iter().map(|n| n.id.as_str()).collect();
-                    current_model
-                        .nodes
-                        .iter()
-                        .filter(|n| !next_ids.contains(n.id.as_str()))
-                        .map(|n| n.id.clone())
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-
-                *subs_guard = next_subs;
-                drop(subs_guard);
-
-                let next = model_changed.then(|| (next_model, ConfigSubdomain::ALL.to_vec()));
-                Ok((
-                    next,
-                    (result, removed_node_ids, model_changed, subs_changed),
-                ))
-            })?;
-        if subs_changed {
-            self.bump_subscriptions_revision();
-        }
+            let update = JointUpdate {
+                model: model_changed.then(|| (next_model, ConfigSubdomain::ALL.to_vec())),
+                subscriptions: subs_changed.then_some(next_subs),
+                bump_subscriptions: subs_changed,
+                bump_mesh: false,
+                refresh_profiles: model_changed,
+            };
+            Ok((update, (result, removed_node_ids, model_changed)))
+        })?;
 
         self.inner.config_import.lock().take_if(|p| p.id == id);
 
@@ -149,7 +143,6 @@ impl AppService {
         }
 
         if model_changed {
-            self.refresh_profiles();
             self.refresh_doctor();
             self.mark_dirty();
         }

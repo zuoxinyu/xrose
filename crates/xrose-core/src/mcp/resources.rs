@@ -759,7 +759,7 @@ pub(crate) fn read_resource(
                     .load_profile_readonly(pid)
                     .map_err(|e| McpError::internal(format!("读取配置档 {pid} 失败：{e}")))?
                     .ok_or_else(|| McpError::not_found(format!("配置档不存在：{pid}")))?;
-                (stored.model, stored.name, false)
+                (std::sync::Arc::new(stored.model), stored.name, false)
             }
         } else {
             (active_model.clone(), active_model.name.clone(), true)

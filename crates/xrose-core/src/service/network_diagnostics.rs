@@ -102,7 +102,7 @@ impl AppService {
             let mut model = running
                 .then(|| core.applied_model())
                 .flatten()
-                .unwrap_or_else(|| service.model());
+                .unwrap_or_else(|| (*service.model()).clone());
             let mode = match model.work_mode {
                 WorkMode::Mesh => {
                     let mode = dns::probe::ProbeMode::Mesh(model.mesh_mode.dns);

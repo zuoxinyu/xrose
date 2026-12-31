@@ -1896,7 +1896,7 @@ fn apply_single_op(
         PlanOp::SubscriptionsRefresh { subscription_id } => {
             if let Some(id) = subscription_id
                 && let Some(svc) = service
-                && !svc.snapshot().subscriptions.iter().any(|s| s.id == *id)
+                && !svc.subscriptions().iter().any(|s| s.id == *id)
             {
                 return Err(McpError::not_found(format!("订阅不存在：{id}")));
             }
@@ -1916,7 +1916,7 @@ fn apply_single_op(
         }
         PlanOp::ProfilesSwitch { profile_id } => {
             if let Some(svc) = service
-                && !svc.snapshot().profiles.iter().any(|p| p.id == *profile_id)
+                && !svc.profiles().iter().any(|p| p.id == *profile_id)
             {
                 return Err(McpError::not_found(format!("配置档不存在：{profile_id}")));
             }
@@ -1958,8 +1958,9 @@ pub(crate) async fn create_plan(
         grant.require_component(comp)?;
     }
 
-    let (mut candidate_model, mut candidate_settings, base_revisions) =
-        service.read_model_with_revisions();
+    let (base_model, base_settings, base_revisions) = service.read_model_with_revisions();
+    let mut candidate_model = (*base_model).clone();
+    let mut candidate_settings = (*base_settings).clone();
     let core_running = service.is_running();
     let state_token = service.state_token();
 
@@ -2187,7 +2188,7 @@ pub(crate) async fn create_plan(
     let (effects, required_scopes) =
         compute_effects_and_scopes(&sim, core_running, candidate_settings.hot_reload);
 
-    let subs = service.snapshot().subscriptions;
+    let subs = service.subscriptions();
     let mesh = service.mesh_profiles();
     let redactor = build_redactor(&candidate_model, &subs, &mesh, service.paths());
 

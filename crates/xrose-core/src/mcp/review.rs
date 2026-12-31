@@ -76,8 +76,10 @@ pub(crate) async fn run_review(
         _ => {}
     }
 
-    let (mut model, mut settings, revisions) = service.read_model_with_revisions();
-    let subs = service.snapshot().subscriptions;
+    let (base_model, base_settings, revisions) = service.read_model_with_revisions();
+    let mut model = (*base_model).clone();
+    let mut settings = (*base_settings).clone();
+    let subs = service.subscriptions();
     let mesh = service.mesh_profiles();
     let active_id = revisions.profile_id.clone();
     let has_details_scope = grant.has_scope(McpScope::ReadDetails);

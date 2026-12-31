@@ -253,8 +253,8 @@ impl AppService {
         let settings = self.settings();
         let interface_policy =
             crate::runtime::probe::ProbeInterfacePolicy::from_settings(&settings);
-        let overseas_url = settings.urltest_url;
-        let domestic_url = settings.domestic_urltest_url;
+        let overseas_url = settings.urltest_url.clone();
+        let domestic_url = settings.domestic_urltest_url.clone();
         let latency_mode = settings.http_latency_mode;
         let active = self.tray_probe_target();
         let service = self.clone();
@@ -375,8 +375,8 @@ impl AppService {
         let settings = self.settings();
         let interface_policy =
             crate::runtime::probe::ProbeInterfacePolicy::from_settings(&settings);
-        let overseas_url = settings.urltest_url;
-        let domestic_url = settings.domestic_urltest_url;
+        let overseas_url = settings.urltest_url.clone();
+        let domestic_url = settings.domestic_urltest_url.clone();
         let latency_mode = settings.http_latency_mode;
         let active = self.tray_probe_target();
         let service = self.clone();

@@ -60,9 +60,10 @@ impl AppService {
             let _guard = service.inner.statistics.operation.lock().await;
             let save = service.clone();
             let result = tokio::task::spawn_blocking(move || {
-                let mut settings = save.settings();
-                settings.traffic_statistics_enabled = enabled;
-                save.save_settings(&settings)
+                save.try_edit_settings(|settings| {
+                    settings.traffic_statistics_enabled = enabled;
+                    Ok(())
+                })
             })
             .await;
             match result {

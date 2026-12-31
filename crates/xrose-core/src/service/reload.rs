@@ -63,7 +63,7 @@ impl AppService {
     pub(super) fn mark_dirty(&self) {
         self.schedule_exit_gateway_refresh();
         if self.is_running() || self.is_busy("core") {
-            let settings = self.inner.settings.read();
+            let settings = self.settings();
             let mut reload = self.inner.reload.lock();
             reload.dirty = true;
             reload.schedule(settings.hot_reload, Instant::now());
@@ -72,28 +72,24 @@ impl AppService {
     }
 
     pub(super) fn reload_preference_changed(&self) {
-        let settings = self.inner.settings.read();
+        let settings = self.settings();
         let mut reload = self.inner.reload.lock();
         reload.schedule(settings.hot_reload && self.is_running(), Instant::now());
         self.inner.reload_wake.send_replace(());
     }
 
     pub(super) fn finish_config_apply(&self, model: &AppModel, settings: &Settings) {
-        let current_model = self.inner.model.read();
-        let current_settings = self.inner.settings.read();
+        let cfg = self.config_state();
         let mut reload = self.inner.reload.lock();
-        reload.dirty = *current_model != *model
-            || current_settings.requires_core_restart(settings, &current_model);
-        reload.schedule(
-            current_settings.hot_reload && self.is_running(),
-            Instant::now(),
-        );
+        reload.dirty =
+            *cfg.model != *model || cfg.settings.requires_core_restart(settings, &cfg.model);
+        reload.schedule(cfg.settings.hot_reload && self.is_running(), Instant::now());
     }
 
     /// Claim the operation and consume the queued edit together. A concurrent
     /// edit starts a new debounce period even while the operation is in flight.
     pub(super) fn claim_config_apply(&self, automatic: bool) -> Option<u64> {
-        let settings = self.inner.settings.read();
+        let settings = self.settings();
         let mut busy = self.inner.busy.write();
         if busy.contains("core") {
             return None;
@@ -143,13 +139,9 @@ mod tests {
             running_mesh_protocol: None,
         };
         assert!(service.settings().hot_reload);
-        let mut settings = service.settings();
-        settings.hot_reload = false;
-        service.update_settings(settings);
+        service.edit_settings(|settings| settings.hot_reload = false);
         assert!(!service.claim_helper_update(&status));
-        let mut settings = service.settings();
-        settings.hot_reload = true;
-        service.update_settings(settings);
+        service.edit_settings(|settings| settings.hot_reload = true);
         status.installed = false;
         assert!(!service.claim_helper_update(&status));
         status.installed = true;
@@ -212,13 +204,13 @@ exec sleep 90
         for asset in ["geoip.dat", "geosite.dat"] {
             fs::write(dir.path().join(asset), "fixture").unwrap();
         }
-        let mut settings = service.settings();
-        settings.core = CoreKind::Xray;
-        settings.hot_reload = false;
-        settings
-            .binary_paths
-            .insert("xray".into(), binary.display().to_string());
-        service.update_settings(settings);
+        service.edit_settings(|settings| {
+            settings.core = CoreKind::Xray;
+            settings.hot_reload = false;
+            settings
+                .binary_paths
+                .insert("xray".into(), binary.display().to_string());
+        });
         service
             .commit_model_change(|model| {
                 model.add_nodes([
@@ -273,18 +265,14 @@ exec sleep 90
         service.set_node_enabled(&node_id, false);
         assert!(!service.model().node(&node_id).unwrap().enabled);
         let original_pid = service.process_state().pid;
-        let mut settings = service.settings();
-        settings.mixed_port = 17442;
-        service.update_settings(settings.clone());
+        service.edit_settings(|settings| settings.mixed_port = 17442);
         assert!(service.snapshot().config_dirty && !service.snapshot().auto_reload_pending);
         assert_eq!(service.process_state().pid, original_pid);
 
         // Enabling the switch consumes an existing pending edit. Newer edits during
         // the debounce period must be included in the same running configuration.
-        settings.hot_reload = true;
-        service.update_settings(settings.clone());
-        settings.mixed_port = 17443;
-        service.update_settings(settings.clone());
+        service.edit_settings(|settings| settings.hot_reload = true);
+        service.edit_settings(|settings| settings.mixed_port = 17443);
         wait(|| !service.is_busy("core") && !service.snapshot().config_dirty);
         let good_pid = service.process_state().pid.unwrap();
         assert_ne!(Some(good_pid), original_pid);
@@ -294,8 +282,7 @@ exec sleep 90
 
         // Save a second change while the replacement is starting. Its completion
         // must not clear the newer edit or require a manual apply.
-        settings.mixed_port = 17450;
-        service.update_settings(settings.clone());
+        service.edit_settings(|settings| settings.mixed_port = 17450);
         wait(|| {
             service.is_busy("core")
                 && service
@@ -310,8 +297,7 @@ exec sleep 90
         let good_pid = service.process_state().pid.unwrap();
         let good = fs::read_to_string(&config).unwrap();
 
-        settings.mixed_port = 19444;
-        service.update_settings(settings.clone());
+        service.edit_settings(|settings| settings.mixed_port = 19444);
         wait(|| !service.is_busy("core") && service.snapshot().validation.is_some_and(|r| !r.ok));
         assert_eq!(service.process_state().pid, Some(good_pid));
         assert_eq!(fs::read_to_string(&config).unwrap(), good);
@@ -319,8 +305,7 @@ exec sleep 90
 
         // Validation succeeds but the new process exits. Roll back the executable
         // configuration and leave the edited intent available for correction.
-        settings.mixed_port = 19446;
-        service.update_settings(settings.clone());
+        service.edit_settings(|settings| settings.mixed_port = 19446);
         wait(|| {
             !service.is_busy("core")
                 && service
@@ -332,9 +317,10 @@ exec sleep 90
         assert_eq!(fs::read_to_string(&config).unwrap(), good);
         assert_eq!(service.settings().mixed_port, 19446);
 
-        settings.hot_reload = false;
-        settings.mixed_port = 17445;
-        service.update_settings(settings);
+        service.edit_settings(|settings| {
+            settings.hot_reload = false;
+            settings.mixed_port = 17445;
+        });
         service.apply_config();
         wait(|| !service.is_busy("core"));
         assert!(!service.snapshot().config_dirty);
@@ -351,14 +337,15 @@ exec sleep 90
             fs::write(sets.join(format!("{}.srs", set.tag)), b"fixture").unwrap();
         }
         let api = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let mut settings = service.settings();
-        settings.api_port = api.local_addr().unwrap().port();
-        settings.core = CoreKind::SingBox;
-        settings
-            .binary_paths
-            .insert(settings.core.as_str().into(), binary.display().to_string());
-        settings.hot_reload = true;
-        service.update_settings(settings);
+        let api_port = api.local_addr().unwrap().port();
+        service.edit_settings(|settings| {
+            settings.api_port = api_port;
+            settings.core = CoreKind::SingBox;
+            settings
+                .binary_paths
+                .insert(settings.core.as_str().into(), binary.display().to_string());
+            settings.hot_reload = true;
+        });
         wait(|| {
             service.process_state().core == Some(CoreKind::SingBox)
                 && !service.is_busy("core")

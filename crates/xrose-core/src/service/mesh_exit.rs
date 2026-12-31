@@ -239,7 +239,7 @@ impl AppService {
             busy.insert("mesh-exit".into());
             busy.insert("core".into());
         }
-        let active_profile = self.inner.active_profile.read().clone();
+        let active_profile = self.active_profile_id();
         let service = self.clone();
         self.spawn(async move {
             let _guard = service.inner.mesh.operation.lock().await;
@@ -296,17 +296,21 @@ impl AppService {
             mesh.start_profile(next.clone(), &network, Some(peer_id))
                 .await?;
             self.reconcile_mesh().await?;
-            self.commit_persisted_model(|current| {
-                let committed = mesh.commit_exit(next, current, group_id, active)?;
+            self.commit_joint_config(|cfg| {
+                let committed = mesh.commit_exit(next, &cfg.model, group_id, active)?;
                 Ok((
-                    Some((
-                        committed,
-                        vec![
-                            ConfigSubdomain::Nodes,
-                            ConfigSubdomain::Groups,
-                            ConfigSubdomain::NodeSelection,
-                        ],
-                    )),
+                    super::config_store::JointUpdate {
+                        model: Some((
+                            committed,
+                            vec![
+                                ConfigSubdomain::Nodes,
+                                ConfigSubdomain::Groups,
+                                ConfigSubdomain::NodeSelection,
+                            ],
+                        )),
+                        bump_mesh: true,
+                        ..Default::default()
+                    },
                     (),
                 ))
             })
@@ -329,7 +333,6 @@ impl AppService {
         }
         self.inner.latency.write().remove(&node_id);
         self.inner.downloads.write().remove(&node_id);
-        self.bump_mesh_revision();
         self.refresh_doctor();
         self.mark_dirty();
         Ok(())
@@ -513,7 +516,7 @@ mod tests {
         let model = service.model();
         let expected_tag = format!("node-{gw_id}");
         for mode in [WorkMode::Proxy, WorkMode::Direct] {
-            let mut m = model.clone();
+            let mut m = (*model).clone();
             m.work_mode = mode;
 
             let sb = SingBoxAdapter.compile(&m, &settings, &ctx).unwrap();
@@ -545,7 +548,7 @@ mod tests {
         }
 
         // 6) Missing/disabled mesh gateway produces a warning and skips rule without falling back to default proxy.
-        let mut missing_model = service.model();
+        let mut missing_model = (*service.model()).clone();
         missing_model.remove_node(&gw_id);
         let sb_missing = SingBoxAdapter
             .compile(&missing_model, &settings, &ctx)
@@ -651,7 +654,7 @@ mod tests {
             "office-exit",
             "192.0.2.8",
         ));
-        let mut model = service.model();
+        let mut model = (*service.model()).clone();
         let prepared = service
             .prepare_mesh_route_for_model(&mut model, None, &mut action)
             .unwrap()

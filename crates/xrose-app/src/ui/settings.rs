@@ -61,9 +61,7 @@ impl SettingsTab {
 
 impl AppView {
     fn modify_settings(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Settings)) {
-        let mut settings = self.service.settings();
-        f(&mut settings);
-        self.service.update_settings(settings);
+        self.service.edit_settings(f);
         self.sync(cx);
     }
 

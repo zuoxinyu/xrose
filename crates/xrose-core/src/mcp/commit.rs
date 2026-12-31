@@ -185,6 +185,9 @@ pub(crate) async fn run_commit(
 
     let mut actions = Vec::new();
     let mut need_apply = false;
+    let mut profile_dirty = false;
+    let mut settings_dirty = false;
+    let mut expected_rev = service.revisions();
     let mut saved_global_rev = 0u64;
     let mut post_settings = pre_settings.clone();
 
@@ -213,9 +216,11 @@ pub(crate) async fn run_commit(
         });
 
         match tx_res {
-            Ok((profile_dirty, settings_dirty)) => {
+            Ok((p_dirty, s_dirty, rev)) => {
+                profile_dirty = p_dirty;
+                settings_dirty = s_dirty;
                 need_apply = profile_dirty || settings_dirty;
-                let rev = service.revisions();
+                expected_rev = rev.clone();
                 saved_global_rev = rev.global;
                 let saved_revision = Some(if profile_dirty {
                     rev.profile_revision_token()
@@ -361,6 +366,9 @@ pub(crate) async fn run_commit(
                 rollback_timeout,
                 pre_model,
                 pre_settings,
+                expected_rev,
+                profile_dirty,
+                settings_dirty,
                 pre_running,
                 &runtime_messages,
             );
@@ -389,6 +397,9 @@ pub(crate) async fn run_commit(
                             rollback_timeout,
                             pre_model,
                             pre_settings,
+                            expected_rev,
+                            profile_dirty,
+                            settings_dirty,
                             pre_running,
                             &runtime_messages,
                         );
@@ -419,12 +430,24 @@ pub(crate) async fn run_commit(
         let mut final_app = application.to_string();
         if rollback_timeout > 0 {
             if engine.run_immediate_probe() == Some(false) {
-                let _ =
-                    service.restore_pre_commit_state(pre_model, pre_settings, pre_running, true);
+                let rollback_err = service
+                    .restore_pre_commit_state(
+                        pre_model,
+                        pre_settings,
+                        &expected_rev,
+                        profile_dirty,
+                        settings_dirty,
+                        pre_running,
+                        true,
+                    )
+                    .err();
                 engine.update_operation(&op_id, |op| {
                     op.phase = OperationStatus::Failed;
                     op.application = "rolled_back".into();
-                    op.message = Some("提交后连通性探针全部失败，已自动回滚".into());
+                    op.message = Some(match rollback_err {
+                        Some(err) => format!("提交后连通性探针全部失败：{err}"),
+                        None => "提交后连通性探针全部失败，已自动回滚".into(),
+                    });
                     op.finished_at = Some(now_unix());
                 });
                 let stored = engine
@@ -448,6 +471,9 @@ pub(crate) async fn run_commit(
                 deadline_unix,
                 pre_model,
                 pre_settings,
+                expected_rev,
+                profile_dirty,
+                settings_dirty,
                 pre_running,
             );
         }
@@ -478,8 +504,11 @@ fn finalize_core_receipt(
     saved_global_rev: u64,
     receipt: &ApplyReceipt,
     rollback_timeout: u64,
-    pre_model: AppModel,
-    pre_settings: Settings,
+    pre_model: Arc<AppModel>,
+    pre_settings: Arc<Settings>,
+    expected_rev: crate::service::ProfileRevisions,
+    profile_dirty: bool,
+    settings_dirty: bool,
     pre_running: bool,
     extra_messages: &[String],
 ) {
@@ -527,12 +556,25 @@ fn finalize_core_receipt(
 
     if rollback_timeout > 0 {
         if engine.run_immediate_probe() == Some(false) {
-            let _ = service.restore_pre_commit_state(pre_model, pre_settings, pre_running, true);
+            let rollback_err = service
+                .restore_pre_commit_state(
+                    pre_model,
+                    pre_settings,
+                    &expected_rev,
+                    profile_dirty,
+                    settings_dirty,
+                    pre_running,
+                    true,
+                )
+                .err();
             engine.update_operation(op_id, |op| {
                 op.phase = OperationStatus::Failed;
                 op.application = "rolled_back".into();
                 op.core_check = core_check.into();
-                op.message = Some("应用后连通性探针全部失败，已自动回滚".into());
+                op.message = Some(match rollback_err {
+                    Some(err) => format!("应用后连通性探针全部失败：{err}"),
+                    None => "应用后连通性探针全部失败，已自动回滚".into(),
+                });
                 op.finished_at = Some(now_unix());
             });
             return;
@@ -547,6 +589,9 @@ fn finalize_core_receipt(
             deadline_unix,
             pre_model,
             pre_settings,
+            expected_rev,
+            profile_dirty,
+            settings_dirty,
             pre_running,
         );
         application = "awaiting_confirmation".into();
@@ -584,8 +629,11 @@ fn arm_rollback_lease(
     operation_id: String,
     timeout_secs: u64,
     deadline: i64,
-    pre_model: AppModel,
-    pre_settings: Settings,
+    pre_model: Arc<AppModel>,
+    pre_settings: Arc<Settings>,
+    expected_rev: crate::service::ProfileRevisions,
+    profile_dirty: bool,
+    settings_dirty: bool,
     pre_running: bool,
 ) {
     let (confirm_tx, confirm_rx) = oneshot::channel::<()>();
@@ -625,7 +673,17 @@ fn arm_rollback_lease(
                 op.finished_at = Some(now_unix());
             });
         } else {
-            let _ = service.restore_pre_commit_state(pre_model, pre_settings, pre_running, true);
+            let rollback_err = service
+                .restore_pre_commit_state(
+                    pre_model,
+                    pre_settings,
+                    &expected_rev,
+                    profile_dirty,
+                    settings_dirty,
+                    pre_running,
+                    true,
+                )
+                .err();
             engine.update_operation(&operation_id, |op| {
                 op.phase = OperationStatus::Failed;
                 op.application = "rolled_back".into();
@@ -634,7 +692,10 @@ fn arm_rollback_lease(
                     timeout_secs,
                     expires_at: deadline,
                 });
-                op.message = Some("回滚租约到期未确认，已自动回滚到提交前配置".into());
+                op.message = Some(match rollback_err {
+                    Some(err) => format!("回滚租约到期未确认：{err}"),
+                    None => "回滚租约到期未确认，已自动回滚到提交前配置".into(),
+                });
                 op.finished_at = Some(now_unix());
             });
         }

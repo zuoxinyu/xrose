@@ -3,7 +3,8 @@
 
 mod chains;
 mod config_import;
-mod config_write;
+mod config_store;
+pub use config_store::ConfigState;
 mod failed_connections;
 mod http_tests;
 mod mesh_discovery;
@@ -724,8 +725,7 @@ struct Inner {
     network_recovering: AtomicBool,
     mesh_connection_errors: RwLock<BTreeMap<String, String>>,
     paths: AppPaths,
-    settings: RwLock<Settings>,
-    model: RwLock<AppModel>,
+    config: config_store::ConfigStore,
     store: Arc<Store>,
     core: Arc<CoreManager>,
     mesh_client_profile: Mutex<Option<crate::mesh::MeshProfile>>,
@@ -736,10 +736,6 @@ struct Inner {
     rt: ServiceRuntime,
     shutdown: Once,
     shutting_down: AtomicBool,
-    subs: RwLock<Vec<Subscription>>,
-    profiles: RwLock<Vec<ProfileMeta>>,
-    active_profile: RwLock<Option<String>>,
-    revisions: RwLock<ProfileRevisions>,
     traffic: Mutex<TrafficHistory>,
     statistics: traffic_statistics::StatisticsState,
     connections: RwLock<ConnectionState>,
@@ -907,6 +903,18 @@ impl AppService {
         };
         let (reload_done_tx, _) = tokio::sync::watch::channel(ApplyReceipt::default());
         let mcp = Arc::new(crate::mcp::McpEngine::new(paths.clone()));
+        let config = config_store::ConfigStore::new(
+            ConfigState {
+                profile_id: active_profile,
+                model: Arc::new(model),
+                settings: Arc::new(settings),
+                subscriptions: Arc::new(subs),
+                profiles: Arc::new(profiles),
+                rev: initial_revisions,
+            },
+            store.clone(),
+            paths.clone(),
+        );
         let inner = Arc::new(Inner {
             local_binaries: Default::default(),
             statistics,
@@ -918,8 +926,7 @@ impl AppService {
             mesh_connection_errors: Default::default(),
             mesh,
             paths,
-            settings: RwLock::new(settings),
-            model: RwLock::new(model),
+            config,
             store,
             core,
             mesh_client_profile: Mutex::new(None),
@@ -930,10 +937,6 @@ impl AppService {
             rt,
             shutdown: Once::new(),
             shutting_down: AtomicBool::new(false),
-            subs: RwLock::new(subs),
-            profiles: RwLock::new(profiles),
-            active_profile: RwLock::new(active_profile),
-            revisions: RwLock::new(initial_revisions),
             traffic: Mutex::new(TrafficHistory::new(180)),
             connections: Default::default(),
             rate_tracker: Default::default(),
@@ -1029,12 +1032,28 @@ impl AppService {
         self.inner.store.clone()
     }
 
-    pub fn settings(&self) -> Settings {
-        self.inner.settings.read().clone()
+    pub fn config_state(&self) -> Arc<ConfigState> {
+        self.inner.config.state()
     }
 
-    pub fn model(&self) -> AppModel {
-        self.inner.model.read().clone()
+    pub fn settings(&self) -> Arc<Settings> {
+        self.inner.config.state().settings.clone()
+    }
+
+    pub fn model(&self) -> Arc<AppModel> {
+        self.inner.config.state().model.clone()
+    }
+
+    pub fn subscriptions(&self) -> Arc<Vec<Subscription>> {
+        self.inner.config.state().subscriptions.clone()
+    }
+
+    pub fn profiles(&self) -> Arc<Vec<ProfileMeta>> {
+        self.inner.config.state().profiles.clone()
+    }
+
+    pub fn active_profile_id(&self) -> Option<String> {
+        self.inner.config.state().profile_id.clone()
     }
 
     pub fn process_state(&self) -> ProcessState {
@@ -1083,9 +1102,10 @@ impl AppService {
     }
 
     pub fn set_mcp_enabled(&self, enabled: bool) -> Result<()> {
-        let mut settings = self.settings();
-        settings.mcp_enabled = enabled;
-        self.save_settings(&settings)?;
+        self.try_edit_settings(|settings| {
+            settings.mcp_enabled = enabled;
+            Ok(())
+        })?;
         if enabled {
             if let Err(err) = self.start_mcp_owner() {
                 self.toast(ToastLevel::Warning, err.to_string());
@@ -1119,8 +1139,9 @@ impl AppService {
             let reload = self.inner.reload.lock();
             (reload.dirty, reload.due.is_some())
         };
-        let settings = self.inner.settings.read().clone();
-        let mut model = self.inner.model.read().clone();
+        let cfg = self.config_state();
+        let settings = (*cfg.settings).clone();
+        let mut model = (*cfg.model).clone();
         let mut mesh = self.inner.mesh.snapshot();
         self.annotate_peers(&mut mesh);
         let suffixes = mesh.magic_dns_suffixes();
@@ -1232,9 +1253,9 @@ impl AppService {
             model,
             process,
             logs: self.inner.core.logs().recent(800, LogLevel::Trace, ""),
-            subscriptions: self.inner.subs.read().clone(),
-            profiles: self.inner.profiles.read().clone(),
-            active_profile: self.inner.active_profile.read().clone(),
+            subscriptions: (*cfg.subscriptions).clone(),
+            profiles: (*cfg.profiles).clone(),
+            active_profile: cfg.profile_id.clone(),
             runtime,
             traffic_statistics: self.inner.statistics.view.read().clone(),
             latency: self.inner.latency.read().clone(),
@@ -1319,17 +1340,17 @@ impl AppService {
 
     /// Schedule a cached lookup; safe to call while refreshing a UI snapshot.
     pub fn request_node_location(&self, node_id: &str) {
-        let Some(server) = ({
-            let model = self.inner.model.read();
-            model
-                .node(node_id)
-                .and_then(|n| model.chain_exit_node(n))
-                .filter(|n| !n.server.trim().is_empty())
-                .map(|n| n.server.clone())
-        }) else {
+        let cfg = self.config_state();
+        let Some(server) = cfg
+            .model
+            .node(node_id)
+            .and_then(|n| cfg.model.chain_exit_node(n))
+            .filter(|n| !n.server.trim().is_empty())
+            .map(|n| n.server.clone())
+        else {
             return;
         };
-        let language = self.inner.settings.read().language;
+        let language = cfg.settings.language;
         let key = location::cache_key(&server, language);
         {
             let mut locations = self.inner.node_locations.write();
@@ -1365,9 +1386,7 @@ impl AppService {
         }
         let language = self.settings().language;
         let targets: BTreeMap<_, _> = self
-            .inner
-            .model
-            .read()
+            .model()
             .nodes
             .iter()
             .filter(|node| node.enabled && !node.is_chain() && !node.server.trim().is_empty())
@@ -1506,7 +1525,7 @@ impl AppService {
     fn push_toast(&self, level: ToastLevel, message: String, native: bool) {
         let now = now_unix();
         let id = self.inner.toast_seq.fetch_add(1, Ordering::SeqCst);
-        let deliver_native = native && self.inner.settings.read().system_notifications;
+        let deliver_native = native && self.settings().system_notifications;
         let toast = Toast {
             id,
             level,
@@ -1550,15 +1569,13 @@ impl AppService {
         toasts.clone()
     }
 
-    pub fn read_model_with_revisions(&self) -> (AppModel, Settings, ProfileRevisions) {
-        let model = self.inner.model.read();
-        let settings = self.inner.settings.read();
-        let revisions = self.inner.revisions.read();
-        (model.clone(), settings.clone(), revisions.clone())
+    pub fn read_model_with_revisions(&self) -> (Arc<AppModel>, Arc<Settings>, ProfileRevisions) {
+        let cfg = self.config_state();
+        (cfg.model.clone(), cfg.settings.clone(), cfg.rev.clone())
     }
 
     pub fn revisions(&self) -> ProfileRevisions {
-        self.inner.revisions.read().clone()
+        self.config_state().rev.clone()
     }
 
     pub(crate) fn load_profile_readonly(
@@ -1597,15 +1614,11 @@ impl AppService {
     }
 
     pub(crate) fn bump_revisions(&self, domains: &[ConfigSubdomain]) {
-        self.inner.revisions.write().bump(domains);
-    }
-
-    pub(crate) fn bump_subscriptions_revision(&self) {
-        self.inner.revisions.write().bump_subscriptions();
+        self.inner.config.bump_revisions(domains);
     }
 
     pub(crate) fn bump_mesh_revision(&self) {
-        self.inner.revisions.write().bump_mesh();
+        self.inner.config.bump_mesh_revision();
     }
 
     pub fn move_rule_to(
@@ -1635,77 +1648,63 @@ impl AppService {
     }
 
     fn sync_model_settings(&self, always_save: bool) -> Result<bool> {
-        let settings = self.settings();
-        let changed = self.edit_model(
-            if always_save {
-                &[]
-            } else {
-                &[ConfigSubdomain::Inbounds]
-            },
-            |model| {
-                let before = model.inbounds.clone();
-                settings.sync_inbounds(model);
-                let changed = model.inbounds != before;
-                Ok((changed || always_save, changed))
-            },
-        )?;
-        if always_save && changed {
-            self.bump_revisions(&[ConfigSubdomain::Inbounds]);
-        }
-        Ok(changed)
+        self.inner.config.sync_model_settings(always_save)
     }
 
-    pub(crate) fn save_settings(&self, settings: &Settings) -> Result<()> {
-        let old = self.settings();
-        if settings == &old {
-            return Ok(());
+    fn apply_settings_side_effects(&self, outcome: &config_store::SettingsEditOutcome) {
+        if !outcome.changed {
+            return;
         }
-        let restart_required = settings.requires_core_restart(&old, &self.inner.model.read());
+        let old = &outcome.old;
+        let saved = &outcome.saved;
         {
-            let _write_lock = crate::mcp::owner::DirectoryWriteLock::acquire(&self.inner.paths)?;
-            let mut current = self.inner.settings.write();
-            let mut saved = settings.clone();
-            // Only the proxy worker commits the state of the OS operation.
-            saved.system_proxy = current.system_proxy;
-            #[cfg(windows)]
-            {
-                saved.resume_system_proxy = current.resume_system_proxy;
-            }
-            saved.save(&self.inner.paths.settings_file())?;
             let mut updates = self.inner.updates.lock();
             for core in CoreKind::all() {
-                if !Self::same_binary(core, &current, settings) {
+                if !Self::same_binary(core, old, saved) {
                     updates.cores.remove(core.as_str());
                 }
             }
-            *current = saved;
         }
-        self.inner.revisions.write().bump_settings();
-        if settings.hot_reload != old.hot_reload {
+        if saved.hot_reload != old.hot_reload {
             self.reload_preference_changed();
             self.inner
                 .helper_update_attempted
                 .store(false, Ordering::SeqCst);
-            if settings.hot_reload && self.inner.startup_started.load(Ordering::SeqCst) {
+            if saved.hot_reload && self.inner.startup_started.load(Ordering::SeqCst) {
                 let service = self.clone();
                 self.spawn(async move { service.check_helper_update().await });
             }
         }
-        if settings.traffic_statistics_enabled != old.traffic_statistics_enabled {
-            self.statistics_setting_changed(settings.traffic_statistics_enabled);
+        if saved.traffic_statistics_enabled != old.traffic_statistics_enabled {
+            self.statistics_setting_changed(saved.traffic_statistics_enabled);
         }
-        if settings.watchdog != old.watchdog
-            || settings.watchdog_max_retries != old.watchdog_max_retries
+        if saved.watchdog != old.watchdog || saved.watchdog_max_retries != old.watchdog_max_retries
         {
             self.inner.core.set_watchdog(crate::core::WatchdogConfig {
-                enabled: settings.watchdog,
-                max_retries: settings.watchdog_max_retries,
+                enabled: saved.watchdog,
+                max_retries: saved.watchdog_max_retries,
             });
         }
-        if restart_required {
+        if saved.requires_core_restart(old, &outcome.model) {
             self.mark_dirty();
         }
+    }
+
+    pub(crate) fn try_edit_settings(
+        &self,
+        change: impl FnOnce(&mut Settings) -> Result<()>,
+    ) -> Result<()> {
+        let outcome = self.inner.config.try_edit_settings(change)?;
+        self.apply_settings_side_effects(&outcome);
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn save_settings(&self, settings: &Settings) -> Result<()> {
+        self.try_edit_settings(|current| {
+            *current = settings.clone();
+            Ok(())
+        })
     }
 
     // ------------------------------------------------------------------
@@ -1720,30 +1719,14 @@ impl AppService {
             self.toast(ToastLevel::Warning, "切换配置前请先停止 core");
             return Err(Error::other("core 正在运行"));
         }
-        let _write_lock = crate::mcp::owner::DirectoryWriteLock::acquire(&self.inner.paths)?;
-        let current_model = self.inner.model.read().clone();
-        if let Some(current_id) = self.inner.active_profile.read().clone() {
-            let _ = self
-                .inner
-                .store
-                .save_profile_with_id(&current_id, &current_model);
-        }
-        let Some(profile) = self.inner.store.load_profile(id)? else {
-            return Err(Error::other("配置不存在"));
-        };
-        let mut model = profile.model;
-        self.inner.mesh.sync_outbounds(&mut model);
-        self.inner.store.set_active_profile(id)?;
-        self.publish_profile(id.to_string(), model);
+        self.inner
+            .config
+            .switch_profile(id, |model| self.inner.mesh.sync_outbounds(model))?;
         self.inner.validation.write().take();
         self.inner.compiled.write().take();
         self.inner.compiled_json.write().take();
         *self.inner.reload.lock() = Default::default();
-        if let Err(err) = self.sync_model_settings(false) {
-            self.toast_save_error(&err);
-        }
         self.refresh_doctor();
-        self.refresh_profiles();
         self.finish_idle_mode_switch();
         self.schedule_exit_gateway_refresh();
         Ok(())
@@ -1756,29 +1739,9 @@ impl AppService {
         if self.is_running() {
             return Err(Error::other("请先停止 core 再新建配置"));
         }
-        let _write_lock = crate::mcp::owner::DirectoryWriteLock::acquire(&self.inner.paths)?;
-        let name = name.into();
-        let current_model = self.inner.model.read().clone();
-        if let Some(current_id) = self.inner.active_profile.read().clone() {
-            let _ = self
-                .inner
-                .store
-                .save_profile_with_id(&current_id, &current_model);
-        }
-        let model = AppModel::new(if name.trim().is_empty() {
-            "新配置".into()
-        } else {
-            name
-        });
-        let mut model = model;
-        self.inner.mesh.sync_outbounds(&mut model);
-        let id = self.inner.store.save_profile(&model)?;
-        self.inner.store.set_active_profile(&id)?;
-        self.publish_profile(id, model);
-        if let Err(err) = self.sync_model_settings(false) {
-            self.toast_save_error(&err);
-        }
-        self.refresh_profiles();
+        self.inner
+            .config
+            .create_profile(name.into(), |model| self.inner.mesh.sync_outbounds(model))?;
         self.finish_idle_mode_switch();
         self.schedule_exit_gateway_refresh();
         Ok(())
@@ -1791,19 +1754,13 @@ impl AppService {
         if self.is_running() {
             return Err(Error::other("请先停止 core 再删除配置"));
         }
-        if self.inner.profiles.read().len() <= 1 {
+        if self.profiles().len() <= 1 {
             self.toast(ToastLevel::Warning, "至少保留一个配置");
             return Err(Error::other("至少保留一个配置"));
         }
-        {
-            let _write_lock = crate::mcp::owner::DirectoryWriteLock::acquire(&self.inner.paths)?;
-            self.inner.store.delete_profile(id)?;
-        }
-        self.refresh_profiles();
-        if self.inner.store.active_profile_id().is_none() {
-            if let Some(first) = self.inner.profiles.read().first().cloned() {
-                self.switch_profile(&first.id)?;
-            }
+        let next_active = self.inner.config.delete_profile(id)?;
+        if let Some(first_id) = next_active {
+            self.switch_profile(&first_id)?;
         }
         Ok(())
     }
@@ -1822,9 +1779,7 @@ impl AppService {
     }
 
     fn refresh_profiles(&self) {
-        if let Ok(profiles) = self.inner.store.profiles() {
-            *self.inner.profiles.write() = profiles;
-        }
+        self.inner.config.refresh_profiles();
     }
 
     // ------------------------------------------------------------------
@@ -1838,55 +1793,55 @@ impl AppService {
     ) -> Result<String> {
         let (name, url) = subscription_fields(&name.into(), &url.into())?;
         let mut subscription = Subscription::new(name, url);
-        {
-            let mut subs = self.inner.subs.write();
+        let id = self.inner.config.edit_subscriptions(false, |subs, store| {
             if subs.iter().any(|item| item.url == subscription.url) {
                 return Err(Error::other("此订阅地址已添加"));
             }
             subscription.sort = subs.len() as i64;
-            self.inner.store.save_subscription(&subscription)?;
-            subs.push(subscription.clone());
-        }
-        let id = subscription.id.clone();
+            store.save_subscription(&subscription)?;
+            let id = subscription.id.clone();
+            subs.push(subscription);
+            Ok((true, id))
+        })?;
         self.refresh_subscription(&id);
         Ok(id)
     }
 
     pub fn update_subscription_settings(&self, subscription: Subscription) -> Result<()> {
-        self.inner.store.save_subscription(&subscription)?;
-        let mut subs = self.inner.subs.write();
-        if let Some(existing) = subs.iter_mut().find(|s| s.id == subscription.id) {
-            *existing = subscription;
-        } else {
-            subs.push(subscription);
-        }
-        Ok(())
+        self.inner.config.edit_subscriptions(false, |subs, store| {
+            store.save_subscription(&subscription)?;
+            if let Some(existing) = subs.iter_mut().find(|s| s.id == subscription.id) {
+                *existing = subscription;
+            } else {
+                subs.push(subscription);
+            }
+            Ok((true, ()))
+        })
     }
 
     fn change_subscription(&self, id: &str, change: impl FnOnce(&mut Subscription)) -> Result<()> {
-        let mut subs = self.inner.subs.write();
-        if self.is_busy(&format!("sub:{id}")) {
-            return Err(Error::other("订阅正在更新，请稍后再试"));
-        }
-        let index = subs
-            .iter()
-            .position(|s| s.id == id)
-            .ok_or_else(|| Error::other("订阅不存在"))?;
-        let mut updated = subs[index].clone();
-        change(&mut updated);
-        if subs.iter().any(|s| s.id != id && s.url == updated.url) {
-            return Err(Error::other("此订阅地址已添加"));
-        }
-        self.inner.store.save_subscription(&updated)?;
-        subs[index] = updated;
-        Ok(())
+        self.inner.config.edit_subscriptions(false, |subs, store| {
+            if self.is_busy(&format!("sub:{id}")) {
+                return Err(Error::other("订阅正在更新，请稍后再试"));
+            }
+            let index = subs
+                .iter()
+                .position(|s| s.id == id)
+                .ok_or_else(|| Error::other("订阅不存在"))?;
+            let mut updated = subs[index].clone();
+            change(&mut updated);
+            if subs.iter().any(|s| s.id != id && s.url == updated.url) {
+                return Err(Error::other("此订阅地址已添加"));
+            }
+            store.save_subscription(&updated)?;
+            subs[index] = updated;
+            Ok((true, ()))
+        })
     }
 
     pub fn edit_subscription(&self, id: &str, name: &str, url: &str) -> Result<()> {
         let existing_custom = self
-            .inner
-            .subs
-            .read()
+            .subscriptions()
             .iter()
             .find(|s| s.id == id)
             .and_then(|s| s.custom_update_interval_secs)
@@ -1956,9 +1911,7 @@ impl AppService {
                 crate::subscription::MAX_UPDATE_INTERVAL_HOURS
             )));
         }
-        let mut settings = self.settings();
-        settings.subscription_update_hours = hours;
-        self.update_settings(settings);
+        self.edit_settings(|settings| settings.subscription_update_hours = hours);
         Ok(())
     }
 
@@ -1978,51 +1931,51 @@ impl AppService {
         import_routing: bool,
         import_dns: bool,
     ) -> Result<()> {
-        let disable_routing_cleanup;
-        {
-            let mut subs = self.inner.subs.write();
-            if self.is_busy(&format!("sub:{id}")) {
-                return Err(Error::other("订阅正在更新，请稍后再试"));
-            }
-            let index = subs
-                .iter()
-                .position(|s| s.id == id)
-                .ok_or_else(|| Error::other("订阅不存在"))?;
-            let mut updated = subs[index].clone();
-            let enabling_routing = import_routing && !updated.import_routing;
-            let enabling_dns = import_dns && !updated.import_dns;
-            disable_routing_cleanup = updated.import_routing && !import_routing;
+        let disable_routing_cleanup =
+            self.inner.config.edit_subscriptions(false, |subs, store| {
+                if self.is_busy(&format!("sub:{id}")) {
+                    return Err(Error::other("订阅正在更新，请稍后再试"));
+                }
+                let index = subs
+                    .iter()
+                    .position(|s| s.id == id)
+                    .ok_or_else(|| Error::other("订阅不存在"))?;
+                let mut updated = subs[index].clone();
+                let enabling_routing = import_routing && !updated.import_routing;
+                let enabling_dns = import_dns && !updated.import_dns;
+                let disable_routing_cleanup = updated.import_routing && !import_routing;
 
-            let mut cleared_other_dns: Vec<(usize, Subscription)> = Vec::new();
-            if import_dns {
-                for (other_idx, other) in subs.iter().enumerate() {
-                    if other_idx != index && other.import_dns {
-                        if self.is_busy(&format!("sub:{}", other.id)) {
-                            return Err(Error::other("其他订阅正在更新，请稍后再试"));
+                let mut cleared_other_dns: Vec<(usize, Subscription)> = Vec::new();
+                if import_dns {
+                    for (other_idx, other) in subs.iter().enumerate() {
+                        if other_idx != index && other.import_dns {
+                            if self.is_busy(&format!("sub:{}", other.id)) {
+                                return Err(Error::other("其他订阅正在更新，请稍后再试"));
+                            }
+                            let mut next_other = other.clone();
+                            next_other.import_dns = false;
+                            cleared_other_dns.push((other_idx, next_other));
                         }
-                        let mut next_other = other.clone();
-                        next_other.import_dns = false;
-                        cleared_other_dns.push((other_idx, next_other));
                     }
                 }
-            }
 
-            updated.import_routing = import_routing;
-            updated.import_dns = import_dns;
-            if enabling_routing || enabling_dns {
-                updated.etag = None;
-                updated.last_modified = None;
-            }
+                updated.import_routing = import_routing;
+                updated.import_dns = import_dns;
+                if enabling_routing || enabling_dns {
+                    updated.etag = None;
+                    updated.last_modified = None;
+                }
 
-            self.inner.store.save_subscription(&updated)?;
-            for (_, next_other) in &cleared_other_dns {
-                self.inner.store.save_subscription(next_other)?;
-            }
-            for (other_idx, next_other) in cleared_other_dns {
-                subs[other_idx] = next_other;
-            }
-            subs[index] = updated;
-        }
+                store.save_subscription(&updated)?;
+                for (_, next_other) in &cleared_other_dns {
+                    store.save_subscription(next_other)?;
+                }
+                for (other_idx, next_other) in cleared_other_dns {
+                    subs[other_idx] = next_other;
+                }
+                subs[index] = updated;
+                Ok((true, disable_routing_cleanup))
+            })?;
         if disable_routing_cleanup {
             let route_group_id = subscription_route_group_id(id);
             let removed = self.commit_model_change(|model| {
@@ -2044,13 +1997,12 @@ impl AppService {
     /// Removes every subscription whose provider expiry time is in the past along
     /// with its associated nodes. Returns `(removed_subscriptions, removed_nodes)`.
     pub fn clean_expired_subscriptions(&self) -> Result<(usize, usize)> {
-        let expired_ids: Vec<String> = {
-            let subs = self.inner.subs.read();
-            subs.iter()
-                .filter(|s| s.is_expired())
-                .map(|s| s.id.clone())
-                .collect()
-        };
+        let expired_ids: Vec<String> = self
+            .subscriptions()
+            .iter()
+            .filter(|s| s.is_expired())
+            .map(|s| s.id.clone())
+            .collect();
         if expired_ids.is_empty() {
             return Ok((0, 0));
         }
@@ -2060,15 +2012,13 @@ impl AppService {
         {
             return Err(Error::other("部分过期订阅正在更新，请稍后再试"));
         }
-        {
-            let _write_lock = crate::mcp::owner::DirectoryWriteLock::acquire(&self.inner.paths)?;
-            let mut subs = self.inner.subs.write();
+        self.inner.config.edit_subscriptions(true, |subs, store| {
             for id in &expired_ids {
-                self.inner.store.delete_subscription(id)?;
+                store.delete_subscription(id)?;
             }
             subs.retain(|s| !expired_ids.iter().any(|expired| expired == &s.id));
-            self.bump_subscriptions_revision();
-        }
+            Ok((true, ()))
+        })?;
         let mut removed_node_ids = Vec::new();
         self.commit_model_change_domains(
             &[
@@ -2105,16 +2055,14 @@ impl AppService {
     }
 
     pub fn delete_subscription(&self, id: &str) -> Result<()> {
-        {
-            let _write_lock = crate::mcp::owner::DirectoryWriteLock::acquire(&self.inner.paths)?;
-            let mut subs = self.inner.subs.write();
+        self.inner.config.edit_subscriptions(true, |subs, store| {
             if self.is_busy(&format!("sub:{id}")) {
                 return Err(Error::other("订阅正在更新，请稍后再试"));
             }
-            self.inner.store.delete_subscription(id)?;
+            store.delete_subscription(id)?;
             subs.retain(|s| s.id != id);
-            self.bump_subscriptions_revision();
-        }
+            Ok((true, ()))
+        })?;
         let mut removed_ids = Vec::new();
         self.commit_model_change_domains(
             &[
@@ -2227,7 +2175,7 @@ impl AppService {
         id: &str,
     ) -> std::result::Result<Subscription, SubscriptionRefresh> {
         let key = format!("sub:{id}");
-        let subs = self.inner.subs.read();
+        let subs = self.subscriptions();
         let Some(subscription) = subs.iter().find(|s| s.id == id) else {
             return Err(SubscriptionRefresh::Missing);
         };
@@ -2257,7 +2205,7 @@ impl AppService {
         let user_agent = if !subscription.user_agent.is_empty() {
             subscription.user_agent.clone()
         } else if !settings.update_user_agent.is_empty() {
-            settings.update_user_agent
+            settings.update_user_agent.clone()
         } else {
             crate::subscription::DEFAULT_USER_AGENT.into()
         };
@@ -2381,13 +2329,7 @@ impl AppService {
     }
 
     pub fn refresh_all_subscriptions(&self) {
-        let ids: Vec<String> = self
-            .inner
-            .subs
-            .read()
-            .iter()
-            .map(|s| s.id.clone())
-            .collect();
+        let ids: Vec<String> = self.subscriptions().iter().map(|s| s.id.clone()).collect();
         if ids.is_empty() {
             self.toast(ToastLevel::Info, "还没有订阅");
             return;
@@ -2546,9 +2488,7 @@ impl AppService {
             import_dns,
         )?;
         let existing_sub = self
-            .inner
-            .subs
-            .read()
+            .subscriptions()
             .iter()
             .find(|s| s.id == subscription_id)
             .cloned();
@@ -3127,7 +3067,7 @@ impl AppService {
         let (urls, nodes) = split_shared_content(content);
         let mut result = SharedImport::default();
         for url in urls {
-            if self.inner.subs.read().iter().any(|sub| sub.url == url) {
+            if self.subscriptions().iter().any(|sub| sub.url == url) {
                 result.duplicates += 1;
             } else {
                 match self.add_subscription("", url) {
@@ -3193,7 +3133,7 @@ impl AppService {
     /// [`crate::model::NodeDraft::into_node`]; the returned id can be used to
     /// test or select the node right away.
     pub fn add_manual_node(&self, draft: NodeDraft) -> Result<String> {
-        let core = self.inner.settings.read().core;
+        let core = self.settings().core;
         let node = draft.into_node(core)?;
         let fingerprint = node.fingerprint();
         self.commit_model_change(|model| {
@@ -3578,7 +3518,7 @@ impl AppService {
     }
 
     pub fn export_links(&self, node_ids: &[String]) -> String {
-        let model = self.inner.model.read();
+        let model = self.model();
         let by_id: std::collections::HashMap<_, _> =
             model.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
         node_ids
@@ -3600,9 +3540,7 @@ impl AppService {
 
     fn node_share_link(&self, node_id: &str) -> Result<String> {
         let node = self
-            .inner
-            .model
-            .read()
+            .model()
             .node(node_id)
             .cloned()
             .ok_or_else(|| Error::other("节点不存在"))?;
@@ -3637,7 +3575,7 @@ impl AppService {
         if self.is_busy("latency") || self.is_busy("download") || self.is_busy("auto-probe") {
             return;
         }
-        let model = self.inner.model.read().clone();
+        let model = self.model();
         let node_ids: Vec<String> = match &scope {
             LatencyScope::All => model.nodes.iter().map(|n| n.id.clone()).collect(),
             LatencyScope::Node(id) => vec![id.clone()],
@@ -3970,10 +3908,11 @@ impl AppService {
     }
 
     pub fn set_daily_probe_budget_mb(&self, mb: u32) -> Result<()> {
-        let mut settings = self.settings();
-        settings.daily_probe_budget_mb = mb.min(4096);
-        self.save_settings(&settings)?;
-        Ok(())
+        let clamped = mb.min(4096);
+        self.try_edit_settings(|settings| {
+            settings.daily_probe_budget_mb = clamped;
+            Ok(())
+        })
     }
 
     pub(crate) fn record_health_sample(&self, sample: crate::runtime::health::ProbeSampleRecord) {
@@ -4156,7 +4095,7 @@ impl AppService {
             ErrStage, ProbeKind, ProbeSampleRecord, ReachabilityCheckStatus as S,
             ReachabilityReport, ServiceCheckResult,
         };
-        let nodes = self.model().nodes;
+        let nodes = self.model().nodes.clone();
         let now = now_unix();
         let regions = ["HK", "JP", "SG", "US", "TW", "DE", "KR"];
         for (idx, node) in nodes.iter().enumerate() {
@@ -4394,11 +4333,12 @@ impl AppService {
             .active_versions
             .insert(settings.core.as_str().into(), record.version.clone());
         // Merge only the installed version so edits made during the download survive.
-        let mut current = self.settings();
-        current
-            .active_versions
-            .insert(settings.core.as_str().into(), record.version);
-        self.save_settings(&current)?;
+        let core_key = settings.core.as_str().to_owned();
+        let installed_version = record.version;
+        self.try_edit_settings(|current| {
+            current.active_versions.insert(core_key, installed_version);
+            Ok(())
+        })?;
         Ok(())
     }
 
@@ -4465,7 +4405,7 @@ impl AppService {
         if self.inner.shutting_down.load(Ordering::Acquire) {
             return;
         }
-        if self.inner.model.read().work_mode == WorkMode::Mesh {
+        if self.model().work_mode == WorkMode::Mesh {
             self.inner
                 .mesh_takeover_requested
                 .store(true, Ordering::Release);
@@ -4526,8 +4466,9 @@ impl AppService {
     }
 
     async fn start_core_task(&self) -> std::result::Result<(bool, bool, Option<bool>), String> {
-        let mut settings = self.settings();
-        let model = self.model();
+        let cfg = self.config_state();
+        let mut settings = (*cfg.settings).clone();
+        let model = cfg.model.clone();
         self.prepare_mesh_mode(&model)
             .await
             .map_err(|e| e.to_string())?;
@@ -4842,7 +4783,8 @@ impl AppService {
         let was_running = self.is_running();
         let service = self.clone();
         self.spawn(async move {
-            let (model, mut settings, rev_at_compile) = service.read_model_with_revisions();
+            let (model, base_settings, rev_at_compile) = service.read_model_with_revisions();
+            let mut settings = (*base_settings).clone();
             if let Err(error) = service.prepare_mesh_mode(&model).await {
                 let msg = error.to_string();
                 service.finish_apply_task(seq, false, false, false, false, Some(msg.clone()));
@@ -4902,7 +4844,7 @@ impl AppService {
                 }
                 service.flush_traffic_statistics().await;
             }
-            if automatic && !service.inner.settings.read().hot_reload {
+            if automatic && !service.settings().hot_reload {
                 service.finish_apply_task(
                     seq,
                     false,
@@ -5029,12 +4971,11 @@ impl AppService {
         self.set_busy("validate", true);
         let service = self.clone();
         self.spawn(async move {
-            let settings = service.inner.settings.read().clone();
-            let model = service.inner.model.read().clone();
+            let cfg = service.config_state();
             let result = service
                 .inner
                 .core
-                .prepare(&model, &settings, settings.core)
+                .prepare(&cfg.model, &cfg.settings, cfg.settings.core)
                 .await;
             service.set_busy("validate", false);
             match result {
@@ -5095,61 +5036,75 @@ impl AppService {
     // Settings
     // ------------------------------------------------------------------
 
-    pub fn update_settings(&self, mut new: Settings) {
-        let old = self.settings();
-        if self.model().work_mode == WorkMode::Mesh {
-            new.tun_enabled = old.tun_enabled;
-            new.system_proxy = old.system_proxy;
-        }
-        if self.is_busy("autostart") && new.autostart != old.autostart {
-            self.toast(ToastLevel::Info, "正在设置登录启动，请稍后重试");
+    pub fn edit_settings(&self, change: impl FnOnce(&mut Settings)) {
+        let outcome =
+            match self
+                .inner
+                .config
+                .edit_settings_validated(change, |old, new, current_model| {
+                    if self.is_busy("autostart") && new.autostart != old.autostart {
+                        return Err((ToastLevel::Info, "正在设置登录启动，请稍后重试".into()));
+                    }
+                    if new.lan_auth && !new.lan_account.valid() {
+                        return Err((ToastLevel::Warning, "请输入有效的局域网用户名和密码".into()));
+                    }
+                    if reqwest::header::HeaderValue::from_str(&new.update_user_agent).is_err() {
+                        return Err((
+                            ToastLevel::Warning,
+                            "User-Agent 含有无效字符，请重新输入".into(),
+                        ));
+                    }
+                    if new.listeners_changed(old) {
+                        let mut model = current_model.clone();
+                        new.sync_inbounds(&mut model);
+                        let listeners = crate::model::inbound::effective_inbounds(&model, new);
+                        if let Err(err) =
+                            crate::model::inbound::validate_listeners(&listeners, new.core, new)
+                        {
+                            return Err((ToastLevel::Warning, err.to_string()));
+                        }
+                        let mesh_profiles = self.inner.mesh.profiles();
+                        if listeners
+                            .iter()
+                            .filter_map(|i| i.listen_ports(new.core).ok())
+                            .flatten()
+                            .any(|port| {
+                                mesh_profiles
+                                    .iter()
+                                    .any(|p| p.outbound_port == port && port != 0)
+                            })
+                        {
+                            return Err((
+                                ToastLevel::Warning,
+                                "代理端口与组网出口端口冲突，请修改端口".into(),
+                            ));
+                        }
+                    }
+                    Ok(())
+                }) {
+                Ok(outcome) => outcome,
+                Err(config_store::SettingsValidationError::Toast(level, msg)) => {
+                    self.toast(level, msg);
+                    return;
+                }
+                Err(config_store::SettingsValidationError::Save(err)) => {
+                    self.toast(ToastLevel::Error, format!("保存设置失败：{err}"));
+                    return;
+                }
+            };
+        if !outcome.changed {
             return;
         }
-        if new.lan_auth && !new.lan_account.valid() {
-            self.toast(ToastLevel::Warning, "请输入有效的局域网用户名和密码");
-            return;
-        }
-        if reqwest::header::HeaderValue::from_str(&new.update_user_agent).is_err() {
-            self.toast(ToastLevel::Warning, "User-Agent 含有无效字符，请重新输入");
-            return;
-        }
-        if new.listeners_changed(&old) {
-            let mut model = self.model();
-            new.sync_inbounds(&mut model);
-            let listeners = crate::model::inbound::effective_inbounds(&model, &new);
-            if let Err(err) = crate::model::inbound::validate_listeners(&listeners, new.core, &new)
-            {
-                self.toast(ToastLevel::Warning, err.to_string());
-                return;
-            }
-            let mesh = self.inner.mesh.snapshot();
-            if listeners
-                .iter()
-                .filter_map(|i| i.listen_ports(new.core).ok())
-                .flatten()
-                .any(|port| {
-                    mesh.profiles
-                        .iter()
-                        .any(|p| p.outbound_port == port && port != 0)
-                })
-            {
-                self.toast(
-                    ToastLevel::Warning,
-                    "代理端口与组网出口端口冲突，请修改端口",
-                );
-                return;
-            }
-        }
-        if let Err(err) = self.save_settings(&new) {
-            self.toast(ToastLevel::Error, format!("保存设置失败：{err}"));
-            return;
-        }
-        if new.http_latency_mode != old.http_latency_mode {
+        self.apply_settings_side_effects(&outcome);
+        let old = &outcome.old;
+        let proposed = &outcome.proposed;
+        let saved = &outcome.saved;
+        if saved.http_latency_mode != old.http_latency_mode {
             let _ = self.inner.store.reset_health_http_history();
             let _ = self
                 .inner
                 .store
-                .set_stored_health_latency_mode(new.http_latency_mode);
+                .set_stored_health_latency_mode(saved.http_latency_mode);
             let now = now_unix();
             let views = {
                 let mut health = self.inner.health.lock();
@@ -5158,40 +5113,30 @@ impl AppService {
             };
             *self.inner.health_views.write() = Arc::new(views);
         }
-        if new.system_notifications != old.system_notifications {
+        if saved.system_notifications != old.system_notifications {
             if let Some(sender) = self.inner.notification_sender.read().as_ref() {
                 let _ = sender.send(NotificationEvent::Configure {
-                    enabled: new.system_notifications,
+                    enabled: saved.system_notifications,
                     user_initiated: true,
                 });
             }
         }
-        if new.mixed_port != old.mixed_port
-            || new.allow_lan != old.allow_lan
-            || new.separate_lan_port != old.separate_lan_port
-            || new.listen_host != old.listen_host
-            || new.tun_enabled != old.tun_enabled
-            || new.tun_strict_route != old.tun_strict_route
-        {
-            if let Err(err) = self.sync_model_settings(false) {
-                self.toast_save_error(&err);
-            }
-        }
-        if new.autostart != old.autostart {
+        if saved.autostart != old.autostart {
             let service = self.clone();
-            let new = new.clone();
-            let old = old.clone();
+            let new_login_enabled = saved.login_enabled();
+            let old_autostart = old.autostart;
             self.set_busy("autostart", true);
             self.spawn(async move {
                 let result = tokio::task::spawn_blocking(move || {
-                    system::autostart::set_enabled(new.login_enabled())
+                    system::autostart::set_enabled(new_login_enabled)
                 })
                 .await;
                 service.set_busy("autostart", false);
                 if !matches!(result, Ok(Ok(()))) {
-                    let mut current = service.settings();
-                    current.autostart = old.autostart;
-                    let _ = service.save_settings(&current);
+                    let _ = service.try_edit_settings(|current| {
+                        current.autostart = old_autostart;
+                        Ok(())
+                    });
                     service.notify(
                         ToastLevel::Error,
                         "设置登录启动失败，已恢复原设置，请检查系统权限",
@@ -5199,62 +5144,68 @@ impl AppService {
                 }
             });
         }
-        if new.system_proxy != old.system_proxy {
-            self.set_system_proxy(new.system_proxy);
+        if proposed.system_proxy != old.system_proxy {
+            self.set_system_proxy(proposed.system_proxy);
         }
-        if new.tun_enabled && !new.core.capabilities().native_tun {
+        if saved.tun_enabled && !saved.core.capabilities().native_tun {
             self.toast(
                 ToastLevel::Warning,
-                format!("{} 不支持 TUN，请更新内核", new.core.display_name()),
+                format!("{} 不支持 TUN，请更新内核", saved.core.display_name()),
             );
         }
-        if new.requires_core_restart(&old, &self.inner.model.read()) || new.language != old.language
-        {
+        if saved.requires_core_restart(old, &outcome.model) || saved.language != old.language {
             self.refresh_doctor();
         }
     }
 
+    pub fn update_settings(&self, new: Settings) {
+        self.edit_settings(|settings| *settings = new);
+    }
+
     pub fn set_language(&self, language: crate::settings::Language) {
-        let mut settings = self.settings();
-        let changed = settings.language != language;
-        settings.language = language;
-        let _ = self.save_settings(&settings);
+        let mut changed = false;
+        let _ = self.try_edit_settings(|settings| {
+            changed = settings.language != language;
+            settings.language = language;
+            Ok(())
+        });
         if changed {
             self.refresh_doctor();
         }
     }
 
     pub fn set_theme(&self, theme: crate::settings::ThemeMode) {
-        let mut settings = self.settings();
-        settings.theme = theme;
-        let _ = self.save_settings(&settings);
+        let _ = self.try_edit_settings(|settings| {
+            settings.theme = theme;
+            Ok(())
+        });
     }
 
     pub fn set_backdrop(&self, backdrop: crate::settings::BackdropStyle) {
-        let mut settings = self.settings();
-        settings.backdrop = backdrop;
-        if let Err(err) = self.save_settings(&settings) {
+        if let Err(err) = self.try_edit_settings(|settings| {
+            settings.backdrop = backdrop;
+            Ok(())
+        }) {
             self.toast(ToastLevel::Error, format!("保存窗口材质失败：{err}"));
         }
     }
 
     pub fn set_motion(&self, motion: crate::settings::MotionMode) {
-        let mut settings = self.settings();
-        settings.motion = motion;
-        if let Err(err) = self.save_settings(&settings) {
+        if let Err(err) = self.try_edit_settings(|settings| {
+            settings.motion = motion;
+            Ok(())
+        }) {
             self.toast(ToastLevel::Error, format!("保存动效设置失败：{err}"));
         }
     }
 
     pub fn set_core(&self, core: CoreKind) {
-        let mut settings = self.settings();
-        settings.core = core;
-        self.update_settings(settings);
+        self.edit_settings(|settings| settings.core = core);
     }
 
     /// Apply a TUN preference through the same validated restart path as the UI.
     pub fn set_tun_enabled(&self, enabled: bool) {
-        let mut settings = self.settings();
+        let settings = self.settings();
         let old_tun = settings.effective_tun();
         if enabled && !settings.core.capabilities().native_tun {
             self.toast(ToastLevel::Warning, "当前内核不支持 TUN，请更新内核");
@@ -5268,8 +5219,7 @@ impl AppService {
             return;
         }
         let running = self.is_running();
-        settings.tun_enabled = enabled;
-        self.update_settings(settings);
+        self.edit_settings(|settings| settings.tun_enabled = enabled);
         if self.settings().tun_enabled != enabled {
             return;
         }
@@ -5783,7 +5733,7 @@ impl AppService {
     }
 
     pub fn dns_issues(&self) -> Vec<String> {
-        dns::validate(&self.inner.model.read().dns)
+        dns::validate(&self.model().dns)
     }
 
     // ------------------------------------------------------------------
@@ -5817,7 +5767,7 @@ impl AppService {
     /// Only GUI startup and enabling hot reload proactively check the installed helper.
     async fn check_helper_update(&self) {
         let _guard = self.inner.helper_lock.lock().await;
-        if !self.inner.settings.read().hot_reload {
+        if !self.settings().hot_reload {
             return;
         }
         let Ok(current) = tokio::task::spawn_blocking(privilege::status).await else {
@@ -5865,7 +5815,7 @@ impl AppService {
         if !(status.supported
             && status.installed
             && status.needs_update
-            && self.inner.settings.read().hot_reload)
+            && self.settings().hot_reload)
         {
             return false;
         }
@@ -6036,9 +5986,7 @@ impl AppService {
         if self.model().work_mode == WorkMode::Mesh {
             return "xrose-tun".into();
         }
-        self.inner
-            .model
-            .read()
+        self.model()
             .inbounds
             .iter()
             .find(|inbound| inbound.kind == InboundKind::Tun && inbound.enabled)
@@ -6049,7 +5997,8 @@ impl AppService {
 
     /// Ensures the privileged helper is running before spawning an elevated TUN core.
     fn runtime_uses_tun(&self) -> bool {
-        self.model().work_mode == WorkMode::Mesh || self.inner.settings.read().effective_tun()
+        let cfg = self.config_state();
+        cfg.model.work_mode == WorkMode::Mesh || cfg.settings.effective_tun()
     }
 
     async fn ensure_tun_helper(&self) -> std::result::Result<(), String> {
@@ -6148,8 +6097,9 @@ impl AppService {
     }
 
     pub fn refresh_doctor(&self) {
-        let mut model = self.inner.model.read().clone();
-        let mut settings = self.inner.settings.read().clone();
+        let cfg = self.config_state();
+        let mut model = (*cfg.model).clone();
+        let mut settings = (*cfg.settings).clone();
         if model.work_mode == WorkMode::Mesh {
             if let Some(runtime) = self.inner.core.mesh_exit_runtime() {
                 if let Ok((effective, runtime_settings)) =
@@ -6196,11 +6146,13 @@ impl AppService {
             .adopt_existing(core, version, path)
         {
             Ok(record) => {
-                let mut settings = self.inner.settings.read().clone();
-                settings
-                    .active_versions
-                    .insert(core.as_str().into(), record.version.clone());
-                let _ = self.save_settings(&settings);
+                let version_str = record.version.clone();
+                let _ = self.try_edit_settings(|settings| {
+                    settings
+                        .active_versions
+                        .insert(core.as_str().into(), version_str);
+                    Ok(())
+                });
                 self.toast(
                     ToastLevel::Success,
                     format!(
@@ -6218,15 +6170,16 @@ impl AppService {
     pub fn remove_binary(&self, core: CoreKind, version: &str) {
         match self.inner.core.binaries().remove(core, version) {
             Ok(()) => {
-                let mut settings = self.inner.settings.read().clone();
-                if settings
-                    .active_version(core)
-                    .map(|v| v == version)
-                    .unwrap_or(false)
-                {
-                    settings.active_versions.remove(core.as_str());
-                    let _ = self.save_settings(&settings);
-                }
+                let _ = self.try_edit_settings(|settings| {
+                    if settings
+                        .active_version(core)
+                        .map(|v| v == version)
+                        .unwrap_or(false)
+                    {
+                        settings.active_versions.remove(core.as_str());
+                    }
+                    Ok(())
+                });
             }
             Err(err) => self.toast(ToastLevel::Error, format!("删除失败：{err}")),
         }
@@ -6243,17 +6196,18 @@ impl AppService {
         {
             return Err(Error::binary("此内核版本尚未安装，请重新选择或下载"));
         }
-        let mut settings = self.inner.settings.read().clone();
-        settings
-            .active_versions
-            .insert(core.as_str().into(), version.to_string());
-        self.save_settings(&settings)?;
-        Ok(())
+        let version = version.to_string();
+        self.try_edit_settings(|settings| {
+            settings
+                .active_versions
+                .insert(core.as_str().into(), version);
+            Ok(())
+        })
     }
 
     fn refresh_local_binaries(&self) {
         use crate::core::binary::{LocalBinaryStatus, probe_binary_info};
-        let settings = self.inner.settings.read();
+        let settings = self.settings();
         for core in CoreKind::all() {
             let current = LocalBinaryStatus::discover(core, settings.local_binary_path(core));
             let cache = self.inner.local_binaries.clone();
@@ -6292,7 +6246,7 @@ impl AppService {
     }
 
     pub fn select_local_binary(&self, core: CoreKind) -> Result<()> {
-        let mut settings = self.settings();
+        let settings = self.settings();
         let local = crate::core::binary::LocalBinaryStatus::discover(
             core,
             settings.local_binary_path(core),
@@ -6308,32 +6262,37 @@ impl AppService {
         if settings.active_version(core).is_none() {
             return Ok(());
         }
-        settings.active_versions.remove(core.as_str());
-        self.save_settings(&settings)
+        self.try_edit_settings(|settings| {
+            settings.active_versions.remove(core.as_str());
+            Ok(())
+        })
     }
 
     /// Picking a file activates the local row. Clearing only changes that row's file.
     pub fn set_binary_override(&self, core: CoreKind, path: Option<String>) -> Result<()> {
-        let mut settings = self.settings();
-        if let Some(path) = path {
-            let file = std::path::Path::new(&path);
+        if let Some(ref p) = path {
+            let file = std::path::Path::new(p);
             if !file.is_absolute() || !crate::core::binary::is_executable(file) {
                 return Err(Error::binary("请选择存在且可执行的内核文件"));
             }
             self.inner.core.binaries().register_local(core, file)?;
-            settings.binary_paths.insert(core.as_str().into(), path);
-            settings.active_versions.remove(core.as_str());
-        } else {
-            settings.binary_paths.remove(core.as_str());
-            if settings.active_version(core).is_none()
-                && let Some(path) = crate::core::binary::path_binary(core)
-            {
-                let _ = self.inner.core.binaries().register_local(core, &path);
-            } else {
-                let _ = self.inner.core.binaries().unregister_local(core);
-            }
         }
-        self.save_settings(&settings)?;
+        self.try_edit_settings(|settings| {
+            if let Some(path) = path {
+                settings.binary_paths.insert(core.as_str().into(), path);
+                settings.active_versions.remove(core.as_str());
+            } else {
+                settings.binary_paths.remove(core.as_str());
+                if settings.active_version(core).is_none()
+                    && let Some(path) = crate::core::binary::path_binary(core)
+                {
+                    let _ = self.inner.core.binaries().register_local(core, &path);
+                } else {
+                    let _ = self.inner.core.binaries().unregister_local(core);
+                }
+            }
+            Ok(())
+        })?;
         self.refresh_local_binaries();
         Ok(())
     }
@@ -6417,16 +6376,19 @@ impl AppService {
             }
             match result {
                 Ok(record) => {
-                    let mut settings = service.inner.settings.read().clone();
-                    settings
-                        .active_versions
-                        .insert(core.as_str().into(), record.version.clone());
-                    if let Err(err) = service.save_settings(&settings) {
+                    let version_str = record.version.clone();
+                    if let Err(err) = service.try_edit_settings(|settings| {
+                        settings
+                            .active_versions
+                            .insert(core.as_str().into(), version_str);
+                        Ok(())
+                    }) {
                         service.set_busy("install", false);
                         service.notify(ToastLevel::Error, format!("内核已下载，但启用失败：{err}"));
                         return;
                     }
-                    service.record_core_check(core, &settings, Ok(None));
+                    let current = service.settings();
+                    service.record_core_check(core, &current, Ok(None));
                     service.notify(
                         ToastLevel::Success,
                         format!("{} {} 安装完成", core.display_name(), record.version),
@@ -6505,7 +6467,7 @@ impl AppService {
         let service = self.clone();
         self.spawn(async move {
             let _lock = service.inner.rule_set_lock.lock().await;
-            let sets = crate::adapters::downloadable_rule_sets(&service.inner.model.read());
+            let sets = crate::adapters::downloadable_rule_sets(&service.model());
             let results = service.download_rule_sets(&sets).await;
             let updated = results.iter().filter(|r| r.status == "updated").count();
             let failed = results.iter().filter(|r| r.status == "failed").count();
@@ -6547,16 +6509,14 @@ impl AppService {
             return Ok(None);
         }
         let mut rules = RedactionRules::default();
-        {
-            let model = self.inner.model.read();
-            if model.dns.enabled && model.dns.fake_ip {
-                rules.fake_ip = model.dns.fake_ip_range.trim().parse().ok();
-            }
-            for node in &model.nodes {
-                rules.node(node);
-            }
+        let cfg = self.config_state();
+        if cfg.model.dns.enabled && cfg.model.dns.fake_ip {
+            rules.fake_ip = cfg.model.dns.fake_ip_range.trim().parse().ok();
         }
-        for sub in self.inner.subs.read().iter() {
+        for node in &cfg.model.nodes {
+            rules.node(node);
+        }
+        for sub in cfg.subscriptions.iter() {
             rules.subscription(sub);
         }
         self.inner.mesh.add_log_redactions(&mut rules);
@@ -6572,7 +6532,7 @@ impl AppService {
         for prefs in self.inner.mesh_peer_prefs.read().values() {
             rules.url_with_token(&prefs.tailremote_url);
         }
-        rules.secret(&self.inner.settings.read().lan_account.password);
+        rules.secret(&cfg.settings.lan_account.password);
         if let Some((_, secret)) = self.inner.core.vpn_api_endpoint() {
             rules.secret(&secret);
         }
@@ -6725,7 +6685,7 @@ impl AppService {
                 .core
                 .statistics_context()
                 .map(|(m, _, _)| m)
-                .unwrap_or_else(|| self.model());
+                .unwrap_or_else(|| (*self.model()).clone());
             let changed = self.inner.health.lock().observe_passive_singbox(
                 &connections,
                 &speeds,
@@ -7029,9 +6989,11 @@ impl AppService {
         self.bump_mesh_revision();
         self.mark_dirty();
         if let Some(enabled) = connect_on_startup {
-            let mut settings = self.settings();
-            settings.set_mesh_startup_profile(provider, &id, enabled);
-            self.save_settings(&settings).map_err(|err| {
+            self.try_edit_settings(|settings| {
+                settings.set_mesh_startup_profile(provider, &id, enabled);
+                Ok(())
+            })
+            .map_err(|err| {
                 Error::other(format!("组网配置已保存，但应用启动设置保存失败：{err}"))
             })?;
         }
@@ -7070,14 +7032,14 @@ impl AppService {
         self.remove_health_targets(&stale_health);
         self.bump_mesh_revision();
         self.mark_dirty();
-        let mut settings = self.settings();
-        if settings.startup_tailscale.as_deref() == Some(id) {
-            settings.startup_tailscale = None;
-        }
-        if settings.startup_easytier.as_deref() == Some(id) {
-            settings.startup_easytier = None;
-        }
-        self.update_settings(settings);
+        self.edit_settings(|settings| {
+            if settings.startup_tailscale.as_deref() == Some(id) {
+                settings.startup_tailscale = None;
+            }
+            if settings.startup_easytier.as_deref() == Some(id) {
+                settings.startup_easytier = None;
+            }
+        });
         Ok(())
     }
 
@@ -7604,9 +7566,7 @@ impl AppService {
                 let service = AppService { inner };
                 let global_hours = service.settings().subscription_update_hours;
                 let due: Vec<String> = service
-                    .inner
-                    .subs
-                    .read()
+                    .subscriptions()
                     .iter()
                     .filter(|s| s.due_for_update_with(global_hours))
                     .map(|s| s.id.clone())
@@ -7646,7 +7606,7 @@ impl AppService {
             let mesh = tokio::task::spawn_blocking(move || mesh_service.inner.mesh.shutdown());
             let proxy = tokio::task::spawn_blocking(move || proxy_service.close_system_proxy());
             let persist = tokio::task::spawn_blocking(move || {
-                let model = persist_service.inner.model.read().clone();
+                let model = persist_service.model();
                 let _ = persist_service.inner.store.save_active_profile(&model);
             });
             let gateways = gateways_service.stop_exit_gateways();
@@ -7777,7 +7737,7 @@ impl AppService {
             let model = core
                 .applied_model()
                 .filter(|_| service.is_running())
-                .unwrap_or_else(|| service.model());
+                .unwrap_or_else(|| (*service.model()).clone());
             if model.work_mode == WorkMode::Mesh {
                 if let Err(error) = service.mesh_diagnostic_config(&model, &service.settings()) {
                     service.toast(ToastLevel::Error, error.to_string());
@@ -8066,7 +8026,6 @@ fn rules_semantically_equal(a: &[crate::model::RouteRule], b: &[crate::model::Ro
 #[cfg(test)]
 mod tests {
     #[test]
-    #[ignore = "phase 2: snapshot must not wait for config writes"]
     fn snapshot_does_not_wait_for_config_write_blocked_in_storage() {
         let (service, _dir) = service();
         let conn = service.inner.store.lock_connection_for_test();
@@ -8238,11 +8197,9 @@ mod tests {
     fn mixed_paste_keeps_existing_subscription_and_deduplicates_nodes() {
         let (service, _dir) = service();
         let url = "https://feed.example/test";
-        service
-            .inner
-            .subs
-            .write()
-            .push(crate::subscription::Subscription::new("Fixture", url));
+        service.with_subscriptions_for_test(|subs| {
+            subs.push(crate::subscription::Subscription::new("Fixture", url));
+        });
         let content = format!("{url}\nsocks://node.example:1080#Fixture");
         service.import_shared_content(&content);
         service.import_shared_content(&content);
@@ -8334,7 +8291,7 @@ ZmFrZQ==
     #[test]
     fn rule_reorder_preserves_presets_and_noops_do_not_write() {
         let (service, dir) = service();
-        let initial = service.model().routing;
+        let initial = service.model().routing.clone();
         assert!(initial.rules.len() >= 3);
         let first = initial.rules[0].id.clone();
         let last = initial.rules.last().unwrap().id.clone();
@@ -8345,7 +8302,7 @@ ZmFrZQ==
                 .move_rule_to(&first, None, &last, Placement::After)
                 .unwrap()
         );
-        let after = service.model().routing;
+        let after = service.model().routing.clone();
         assert_eq!(after.rules.last(), Some(&disabled));
         assert_eq!(after.preset, initial.preset);
         assert_eq!(&after.rules[..after.rules.len() - 1], &initial.rules[1..]);
@@ -8491,7 +8448,7 @@ ZmFrZQ==
         let stored = service
             .inner
             .store
-            .load_profile(service.inner.active_profile.read().as_ref().unwrap())
+            .load_profile(service.active_profile_id().as_ref().unwrap())
             .unwrap()
             .unwrap();
         assert_eq!(stored.model.routing, service.model().routing);
@@ -8530,7 +8487,7 @@ ZmFrZQ==
         let stored = service
             .inner
             .store
-            .load_profile(service.inner.active_profile.read().as_ref().unwrap())
+            .load_profile(service.active_profile_id().as_ref().unwrap())
             .unwrap()
             .unwrap()
             .model;
@@ -8605,7 +8562,7 @@ ZmFrZQ==
                 .group
                 .is_none()
         );
-        let saved = service.model().routing;
+        let saved = service.model().routing.clone();
         rule.action = RouteAction::proxy_via("missing-group");
         assert!(service.upsert_rule_in_group(rule.clone(), None).is_err());
         let group_id = service.model().default_group_id().unwrap();
@@ -8645,9 +8602,7 @@ ZmFrZQ==
     fn notifications_queue_once_and_honor_preference_without_a_desktop() {
         let (service, _dir) = service();
         assert!(!service.settings().system_notifications);
-        let mut settings = service.settings();
-        settings.system_notifications = true;
-        service.update_settings(settings);
+        service.edit_settings(|settings| settings.system_notifications = true);
         let receiver = service.subscribe_notifications();
         assert!(matches!(
             receiver.try_recv().unwrap(),
@@ -8683,9 +8638,7 @@ ZmFrZQ==
                 .all(|t| !t.visible_in_app())
         );
 
-        let mut settings = service.settings();
-        settings.system_notifications = false;
-        service.update_settings(settings.clone());
+        service.edit_settings(|settings| settings.system_notifications = false);
         assert!(matches!(
             receiver.try_recv().unwrap(),
             NotificationEvent::Configure {
@@ -8708,8 +8661,7 @@ ZmFrZQ==
                 .filter(|t| t.message == "fixture")
                 .all(|t| !t.visible_in_app())
         );
-        settings.system_notifications = true;
-        service.update_settings(settings.clone());
+        service.edit_settings(|settings| settings.system_notifications = true);
         // Enabling must request authorization even when no toast is produced.
         assert!(matches!(
             receiver.try_recv().unwrap(),
@@ -8718,7 +8670,7 @@ ZmFrZQ==
                 user_initiated: true
             }
         ));
-        service.update_settings(settings);
+        service.edit_settings(|settings| settings.system_notifications = true);
         assert!(receiver.try_recv().is_err());
         // Delivery/permission errors must remain visible in-app and never recurse into native delivery.
         service.report_notification_error("fixture permission failure");
@@ -8862,14 +8814,14 @@ ZmFrZQ==
     #[test]
     fn startup_actions_run_once_on_manual_launch_and_preserve_proxy_mode() {
         let (service, _dir) = service();
-        let mut settings = service.settings();
-        settings.check_app_updates = false;
-        settings.hot_reload = false;
-        settings.startup_proxy = true;
-        settings.startup_tailscale = Some("missing-fixture".into());
-        settings.tun_enabled = true;
-        settings.system_proxy = false;
-        service.update_settings(settings);
+        service.edit_settings(|settings| {
+            settings.check_app_updates = false;
+            settings.hot_reload = false;
+            settings.startup_proxy = true;
+            settings.startup_tailscale = Some("missing-fixture".into());
+            settings.tun_enabled = true;
+            settings.system_proxy = false;
+        });
         service.with_model_for_test(|model| {
             model.work_mode = WorkMode::Proxy;
         });
@@ -8898,9 +8850,7 @@ ZmFrZQ==
     #[test]
     fn notification_controls_survive_pending_delivery_and_disabled_startup() {
         let (service, _dir) = service();
-        let mut settings = service.settings();
-        settings.system_notifications = false;
-        service.update_settings(settings.clone());
+        service.edit_settings(|settings| settings.system_notifications = false);
         let receiver = service.subscribe_notifications();
         assert!(matches!(
             receiver.try_recv().unwrap(),
@@ -8909,13 +8859,11 @@ ZmFrZQ==
                 user_initiated: false
             }
         ));
-        settings.system_notifications = true;
-        service.update_settings(settings.clone());
+        service.edit_settings(|settings| settings.system_notifications = true);
         for index in 0..40 {
             service.notify(ToastLevel::Info, format!("fixture {index}"));
         }
-        settings.system_notifications = false;
-        service.update_settings(settings);
+        service.edit_settings(|settings| settings.system_notifications = false);
         let events: Vec<_> = receiver.try_iter().collect();
         assert_eq!(events.len(), 42);
         assert!(matches!(
@@ -8945,7 +8893,7 @@ ZmFrZQ==
         let profile = service
             .inner
             .store
-            .load_profile(service.inner.active_profile.read().as_ref().unwrap())
+            .load_profile(service.active_profile_id().as_ref().unwrap())
             .unwrap()
             .unwrap();
         let saved = profile.model.node(&original.id).unwrap();
@@ -8961,7 +8909,7 @@ ZmFrZQ==
     #[test]
     fn custom_binary_failure_does_not_fall_back_to_network() {
         let (service, dir) = service();
-        let mut settings = service.settings();
+        let mut settings = (*service.settings()).clone();
         settings.binary_paths.insert(
             settings.core.as_str().into(),
             dir.path().join("missing").display().to_string(),
@@ -9190,13 +9138,13 @@ ZmFrZQ==
         let profile = service.model();
         let generation = service.inner.doctor_generation.load(Ordering::SeqCst);
         service.inner.reload.lock().dirty = true;
-        let mut settings = service.settings();
-        settings.privacy_mode = !settings.privacy_mode;
-        service.update_settings(settings.clone());
-        assert_eq!(service.settings(), settings);
+        let expected_privacy = !service.settings().privacy_mode;
+        service.edit_settings(|settings| settings.privacy_mode = expected_privacy);
+        let settings = service.settings();
+        assert_eq!(settings.privacy_mode, expected_privacy);
         assert_eq!(
             Settings::load(&service.paths().settings_file()).unwrap(),
-            settings
+            *settings
         );
         assert_eq!(service.model(), profile);
         assert_eq!(
@@ -10335,7 +10283,7 @@ ZmFrZQ==
         service.record_core_check(core, &settings, Ok(Some(candidate())));
         service.record_core_check(core, &settings, Err(Error::other("离线")));
         assert!(service.snapshot().settings_update_available());
-        let mut next = settings.clone();
+        let mut next = (*settings).clone();
         next.active_versions
             .insert(core.as_str().into(), "1.2.3".into());
         service.save_settings(&next).unwrap();
@@ -10366,13 +10314,16 @@ esac
         )
         .unwrap();
         std::fs::set_permissions(&fixture, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let mut settings = service.settings();
-        settings.core = CoreKind::SingBox;
-        settings.binary_paths.insert(
-            CoreKind::Xray.as_str().into(),
-            fixture.display().to_string(),
-        );
-        service.save_settings(&settings).unwrap();
+        service
+            .try_edit_settings(|settings| {
+                settings.core = CoreKind::SingBox;
+                settings.binary_paths.insert(
+                    CoreKind::Xray.as_str().into(),
+                    fixture.display().to_string(),
+                );
+                Ok(())
+            })
+            .unwrap();
         service.inner.rt.block_on(async {
             let core = &service.inner.core;
             let mut model = AppModel::default();
@@ -10705,9 +10656,7 @@ proxy-groups:
     #[test]
     fn strict_route_setting_persists_and_updates_tun_intent() {
         let (service, _dir) = service();
-        let mut settings = service.settings();
-        settings.tun_strict_route = false;
-        service.update_settings(settings);
+        service.edit_settings(|settings| settings.tun_strict_route = false);
         assert!(!service.settings().tun_strict_route);
         assert!(
             service
@@ -10833,7 +10782,7 @@ proxy-groups:
     fn switch_policy_roundtrips_without_starting_or_changing_the_manual_choice() {
         use crate::model::{FallbackScope, NodeSwitchPolicy, SwitchMode};
         let (service, _dir) = service();
-        let mut model = service.model();
+        let mut model = (*service.model()).clone();
         model.work_mode = WorkMode::Proxy;
         let a = Node::new("A", Protocol::Socks, "a.example", 1080);
         let b = Node::new("B", Protocol::Socks, "b.example", 1080);
@@ -11068,9 +11017,7 @@ proxy-groups:
     #[test]
     fn settings_update_model_ports() {
         let (service, _dir) = service();
-        let mut settings = service.settings();
-        settings.mixed_port = 10888;
-        service.update_settings(settings);
+        service.edit_settings(|settings| settings.mixed_port = 10888);
         let model = service.model();
         let mixed = model
             .inbounds
@@ -11083,9 +11030,9 @@ proxy-groups:
     #[test]
     fn domain_strategy_persists_without_changing_rules_or_fallback() {
         let (service, _dir) = service();
-        let before = service.model().routing;
+        let before = service.model().routing.clone();
         service.set_domain_strategy(crate::model::DomainStrategy::AsIs);
-        let after = service.model().routing;
+        let after = service.model().routing.clone();
         assert_eq!(after.domain_strategy, crate::model::DomainStrategy::AsIs);
         assert_eq!(after.rules, before.rules);
         assert_eq!(after.rule_groups, before.rule_groups);
@@ -11257,7 +11204,7 @@ proxy-groups:
 
         for preset in crate::dns::DnsPreset::all() {
             service.set_dns_preset(preset);
-            let dns = service.model().dns;
+            let dns = service.model().dns.clone();
             assert!(!dns.enabled, "{preset:?}");
             assert_eq!(dns.hosts, hosts, "{preset:?}");
             assert!(
@@ -11326,7 +11273,7 @@ proxy-groups:
                 .contains(&"+.msftconnecttest.com".to_string())
         );
 
-        let before_invalid = service.model().dns.fake_ip_filter;
+        let before_invalid = service.model().dns.fake_ip_filter.clone();
         assert!(
             service
                 .add_fake_ip_filter_entries("https://invalid.example/path")
@@ -11393,9 +11340,12 @@ proxy-groups:
             .find(|row| row.tag == "geoip-cn")
             .unwrap();
         assert!(before.updated_at.is_some());
-        let mut settings = service.settings();
-        settings.proxy_resource_updates = true;
-        service.save_settings(&settings).unwrap();
+        service
+            .try_edit_settings(|settings| {
+                settings.proxy_resource_updates = true;
+                Ok(())
+            })
+            .unwrap();
         service
             .commit_model_change(|model| {
                 model.add_nodes([Node::new("Fixture", Protocol::Socks, "proxy.example", 1080)]);
@@ -11405,6 +11355,7 @@ proxy-groups:
             })
             .unwrap();
         let model = service.model();
+        let settings = service.settings();
         service.inner.rt.block_on(async {
             let _manual_download = service.inner.rule_set_lock.lock().await;
             tokio::time::timeout(
@@ -11471,7 +11422,7 @@ proxy-groups:
     #[test]
     fn quick_route_switch_preserves_same_preset_rules_and_ignores_busy_core() {
         let (service, _dir) = service();
-        let mut model = service.model();
+        let mut model = (*service.model()).clone();
         model.routing.preset = RoutePreset::Custom;
         service.replace_model_for_test(model.clone());
         service.switch_route_preset(RoutePreset::Custom);
@@ -11489,8 +11440,9 @@ proxy-groups:
     fn subscription_merge_dedupes() {
         let (service, _dir) = service();
         let subscription = Subscription::new("sub", "https://example.com/sub");
-        service.store().save_subscription(&subscription).unwrap();
-        service.inner.subs.write().push(subscription.clone());
+        service
+            .update_subscription_settings(subscription.clone())
+            .unwrap();
         let content = "vless://11111111-2222-3333-4444-555555555555@a.example.com:443?security=tls#A\nvless://11111111-2222-3333-4444-555555555555@a.example.com:443?security=tls#A";
         let parsed = parse_subscription(content);
         let outcome = service
@@ -11659,7 +11611,7 @@ proxy-groups:
         use crate::runtime::health::{ErrStage, ProbeKind, ProbeSampleRecord, ReachabilityReport};
         use crate::runtime::reachability::ReachabilityOutcome;
         let (service, _dir) = service();
-        let mut model = service.model();
+        let mut model = (*service.model()).clone();
         let node = Node::new("Demo", Protocol::Vless, "example.com", 443);
         let node_id = node.id.clone();
         model.add_nodes([node]);
@@ -11846,9 +11798,9 @@ proxy-groups:
         );
 
         // Switching latency mode in Settings immediately clears cross-mode HTTP history.
-        let mut settings = reopened.settings();
-        settings.http_latency_mode = HttpLatencyMode::FullHandshake;
-        reopened.update_settings(settings);
+        reopened.edit_settings(|settings| {
+            settings.http_latency_mode = HttpLatencyMode::FullHandshake;
+        });
         let switched = reopened
             .snapshot()
             .node_health

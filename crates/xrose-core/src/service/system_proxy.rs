@@ -38,7 +38,7 @@ impl AppService {
     }
 
     pub fn proxy_env_command(&self) -> crate::Result<system::proxy::shell::ProxyEnvCommand> {
-        system::proxy::shell::for_default_shell(&self.inner.settings.read())
+        system::proxy::shell::for_default_shell(&self.settings())
     }
 
     pub fn set_system_proxy(&self, enabled: bool) {
@@ -290,19 +290,11 @@ impl AppService {
         if self.inner.mesh_proxy_suspended.load(Ordering::Acquire) {
             return;
         }
-        let result = {
-            let mut settings = self.inner.settings.write();
-            settings.system_proxy = enabled;
-            #[cfg(windows)]
-            if matches!(
-                _change,
-                Some(Change::Enable | Change::Refresh | Change::Restore)
-            ) {
-                settings.resume_system_proxy = enabled;
-            }
-            settings.save(&self.inner.paths.settings_file())
-        };
-        if let Err(err) = result {
+        let update_resume = matches!(
+            _change,
+            Some(Change::Enable | Change::Refresh | Change::Restore)
+        );
+        if let Err(err) = self.inner.config.record_proxy_state(enabled, update_resume) {
             self.toast(ToastLevel::Error, format!("保存系统代理状态失败：{err}"));
         }
     }
@@ -319,7 +311,7 @@ impl AppService {
             .inner
             .core
             .applied_model()
-            .unwrap_or_else(|| self.model());
+            .unwrap_or_else(|| (*self.model()).clone());
         let pac_url = if system::pac::use_pac(
             settings.pac_enabled,
             model.work_mode,
@@ -437,7 +429,7 @@ mod tests {
     fn exit_and_crash_cleanup_preserve_choice_but_manual_disable_clears_it() {
         let dir = tempfile::tempdir().unwrap();
         let service = AppService::with_paths(AppPaths::from_root(dir.path())).unwrap();
-        service.inner.settings.write().startup_proxy = true;
+        service.with_settings_for_test(|s| s.startup_proxy = true);
         service.record_proxy_state(true, Some(Change::Enable));
         service.inner.proxy_requests.lock().managed = true;
         assert!(!service.inner.paths.proxy_snapshot().exists());
@@ -458,7 +450,7 @@ mod tests {
     fn settings_save_does_not_clobber_a_newer_proxy_choice() {
         let dir = tempfile::tempdir().unwrap();
         let service = AppService::with_paths(AppPaths::from_root(dir.path())).unwrap();
-        let mut stale = service.settings();
+        let mut stale = (*service.settings()).clone();
         stale.start_minimized = !stale.start_minimized;
         service.record_proxy_state(true, Some(Change::Enable));
         service.save_settings(&stale).unwrap();
@@ -472,8 +464,10 @@ mod tests {
     fn stopped_core_and_cancelled_request_do_not_touch_os_proxy() {
         let dir = tempfile::tempdir().unwrap();
         let service = AppService::with_paths(AppPaths::from_root(dir.path())).unwrap();
-        service.inner.settings.write().startup_proxy = true;
-        service.inner.settings.write().resume_system_proxy = true;
+        service.with_settings_for_test(|s| {
+            s.startup_proxy = true;
+            s.resume_system_proxy = true;
+        });
         service.resume_startup_proxy();
         assert!(!service.is_busy("proxy"));
         service.inner.proxy_requests.lock().next = Some(Change::Restore);

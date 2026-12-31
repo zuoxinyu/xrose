@@ -128,10 +128,7 @@ impl AppService {
                 return Err(Error::other("请先处理待合并的配置"));
             }
             let active = service
-                .inner
-                .active_profile
-                .read()
-                .clone()
+                .active_profile_id()
                 .ok_or_else(|| Error::other("请先选择本地配置"))?;
             let s = service.trust_context(&profile, None)?;
             let c = service.contact_for_peer(&s, &peer)?;

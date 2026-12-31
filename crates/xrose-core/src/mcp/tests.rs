@@ -275,9 +275,7 @@ fn isolated_home_directories_never_cross_talk() {
 #[test]
 fn readonly_preview_permission_matrix_and_group_in_use() {
     let (service, _dir) = make_service();
-    let mut settings = service.settings();
-    settings.privacy_mode = false;
-    service.update_settings(settings);
+    service.edit_settings(|settings| settings.privacy_mode = false);
 
     let active_id = service.snapshot().active_profile.unwrap();
     let rule_id = service.model().routing.rules[0].id.clone();
@@ -488,9 +486,7 @@ fn resources_privacy_mode_connections_logs_and_non_active_profile() {
     );
 
     // Ensure privacy_mode suppresses read.details.
-    let mut settings = service.settings();
-    settings.privacy_mode = true;
-    service.update_settings(settings);
+    service.edit_settings(|settings| settings.privacy_mode = true);
 
     let grant = service
         .create_mcp_grant("Inspector", all_scopes(), all_components())
@@ -661,9 +657,7 @@ fn resources_privacy_mode_connections_logs_and_non_active_profile() {
     );
 
     // Switch settings core to Xray while core is running -> unsupported for Clash connections.
-    let mut xray_settings = service.settings();
-    xray_settings.core = CoreKind::Xray;
-    service.update_settings(xray_settings);
+    service.edit_settings(|settings| settings.core = CoreKind::Xray);
     let conn_xray = dispatch(
         &rt,
         &service,
@@ -879,9 +873,7 @@ fn validation_failure_preserves_edits_and_rollback_lease_works() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.local_addr().unwrap().port()
     };
-    let mut settings = service.settings();
-    settings.mixed_port = free_port;
-    service.update_settings(settings);
+    service.edit_settings(|settings| settings.mixed_port = free_port);
 
     let mock_ok = mock_core_executable(false);
     service.adopt_binary(CoreKind::SingBox, "1.12.0", &mock_ok);

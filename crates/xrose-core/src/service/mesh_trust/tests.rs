@@ -124,7 +124,7 @@ fn paired_pull_approval_persistence_nonactive_source_and_revocation() {
     other.name = "private".into();
     model.routing.rules.push(other);
     let source = b.app.inner.store.save_active_profile(&model).unwrap();
-    *b.app.inner.active_profile.write() = Some(source.clone());
+    b.app.set_active_profile_for_test(Some(source.clone()));
     a.app.inner.rt.block_on(async {
         timeout(Duration::from_secs(15), async {
             pair(&a, &b).await;
@@ -164,7 +164,7 @@ fn paired_pull_approval_persistence_nonactive_source_and_revocation() {
                 .save_profile(&AppModel::default())
                 .unwrap();
             b.app.inner.store.set_active_profile(&new_id).unwrap();
-            *b.app.inner.active_profile.write() = Some(new_id);
+            b.app.set_active_profile_for_test(Some(new_id));
             let (tx, rx) = sockets().await;
             let choose = async {
                 let p = pending(&a.app).await;
@@ -392,7 +392,7 @@ fn easytier_reconnect_ephemeral_peer_id_preserves_pull_and_enforces_block() {
     let rule_key = format!("rule:{}", rule.id);
     model.routing.rules.push(rule);
     let source = b.app.inner.store.save_active_profile(&model).unwrap();
-    *b.app.inner.active_profile.write() = Some(source);
+    b.app.set_active_profile_for_test(Some(source));
 
     a.app.inner.rt.block_on(async {
         timeout(Duration::from_secs(15), async {

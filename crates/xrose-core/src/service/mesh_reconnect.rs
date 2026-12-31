@@ -276,9 +276,7 @@ impl AppService {
     pub fn cancel_mesh_reconnect(&self, id: &str) {
         self.inner.mesh_reconnect.lock().forget(id);
         if self
-            .inner
-            .model
-            .read()
+            .model()
             .mesh_mode
             .target
             .as_ref()
@@ -424,9 +422,10 @@ impl AppService {
                 .model()
                 .mesh_mode
                 .target
+                .as_ref()
                 .filter(|t| t.profile_id == profile.id)
             {
-                profile.exit_node = target.address;
+                profile.exit_node = target.address.clone();
             }
         }
         let profile_id = profile.id.clone();

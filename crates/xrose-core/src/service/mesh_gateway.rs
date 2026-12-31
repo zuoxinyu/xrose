@@ -157,7 +157,7 @@ impl AppService {
             }
         }
         let model = policy_model(&saved_model);
-        let mut settings = self.settings();
+        let mut settings = (*self.settings()).clone();
         if settings.core == CoreKind::Xray && host_captures_system(&saved_model, &settings) {
             return Err(Error::config(
                 "Xray 出口分流不能与本机 TUN 同时使用，请切换为 sing-box，或先关闭 TUN 并退出组网模式",

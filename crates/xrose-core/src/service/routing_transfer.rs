@@ -12,8 +12,9 @@ pub(super) struct PendingImport {
 
 impl AppService {
     pub fn preview_route_import(&self, text: &str) -> Result<(String, ImportSummary)> {
-        let profile = self.inner.active_profile.read().clone();
-        let plan = transfer::prepare(text, &self.inner.model.read())?;
+        let cfg = self.config_state();
+        let profile = cfg.profile_id.clone();
+        let plan = transfer::prepare(text, &cfg.model)?;
         let summary = plan.summary.clone();
         let id = crate::util::new_id("import");
         *self.inner.route_import.lock() = Some(PendingImport {
@@ -39,7 +40,7 @@ impl AppService {
             .take_if(|p| p.id == id)
             .ok_or_else(|| Error::config("导入预览已失效，请重新选择文件"))?;
         self.commit_model_change(|model| {
-            if pending.profile != *self.inner.active_profile.read() {
+            if pending.profile != self.active_profile_id() {
                 return Err(Error::config("当前配置已切换，请重新预览后导入"));
             }
             pending.plan.apply(model)
@@ -47,7 +48,7 @@ impl AppService {
     }
 
     pub fn export_route_text(&self, scope: &ExportScope) -> Result<String> {
-        transfer::export(&self.inner.model.read(), scope)
+        transfer::export(&self.model(), scope)
     }
 
     pub fn save_route_export(&self, scope: &ExportScope, path: &std::path::Path) -> Result<()> {
@@ -105,7 +106,7 @@ mod tests {
     fn review_and_cancel_do_not_write_and_confirmation_is_durable() {
         let dir = tempfile::tempdir().unwrap();
         let service = AppService::with_paths(AppPaths::from_root(dir.path())).unwrap();
-        let previous = service.model().routing;
+        let previous = service.model().routing.clone();
         let src = "[SwitchyOmega Conditions]\n*.example.org";
         let (first, _) = service.preview_route_import(src).unwrap();
         service.cancel_route_import(&first);
@@ -116,7 +117,7 @@ mod tests {
         assert!(service.commit_route_import(&id).unwrap());
         assert!(service.commit_route_import(&id).is_err());
         let model = service.model();
-        let profile_id = service.inner.active_profile.read().clone().unwrap();
+        let profile_id = service.active_profile_id().unwrap();
         let stored = service
             .inner
             .store

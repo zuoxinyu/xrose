@@ -211,7 +211,7 @@ impl AppService {
         if self.is_busy("core") {
             return Err(Error::other("内核忙，请稍后重试"));
         }
-        let core = self.inner.settings.read().core;
+        let core = self.settings().core;
         self.commit_model_change(|model| {
             if !model.group(group_id).is_some_and(|g| {
                 g.enabled
