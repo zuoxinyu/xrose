@@ -93,8 +93,9 @@ fn mock_core_executable(fail_check: bool) -> std::path::PathBuf {
     }
     #[cfg(windows)]
     {
-        use std::sync::OnceLock;
+        use std::sync::{Mutex, OnceLock};
         static MOCK_DIR: OnceLock<tempfile::TempDir> = OnceLock::new();
+        static BUILD_LOCK: Mutex<()> = Mutex::new(());
         let dir = MOCK_DIR.get_or_init(|| tempfile::tempdir().unwrap());
         let name = if fail_check {
             "mock-fail-sing-box.exe"
@@ -102,7 +103,9 @@ fn mock_core_executable(fail_check: bool) -> std::path::PathBuf {
             "mock-sing-box-v2.exe"
         };
         let exe = dir.path().join(name);
+        let _guard = BUILD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         if !exe.exists() {
+            let tmp_exe = dir.path().join(format!("{name}.tmp-build.exe"));
             let src = dir.path().join(if fail_check {
                 "mock_fail_v2.rs"
             } else {
@@ -160,7 +163,7 @@ fn main() {{
             let out = std::process::Command::new(rustc)
                 .arg(&src)
                 .arg("-o")
-                .arg(&exe)
+                .arg(&tmp_exe)
                 .output()
                 .unwrap();
             assert!(
@@ -168,6 +171,7 @@ fn main() {{
                 "rustc mock build failed: {}",
                 String::from_utf8_lossy(&out.stderr)
             );
+            std::fs::rename(&tmp_exe, &exe).unwrap();
         }
         exe
     }
