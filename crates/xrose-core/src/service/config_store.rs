@@ -427,6 +427,11 @@ impl ConfigStore {
         self.current.store(Arc::new(next));
         Ok(())
     }
+
+    #[cfg(test)]
+    pub(super) fn lock_writer_for_test(&self) -> parking_lot::MutexGuard<'_, ()> {
+        self.writer.lock()
+    }
 }
 
 impl AppService {
@@ -562,13 +567,18 @@ impl AppService {
             let _write_lock = crate::mcp::owner::DirectoryWriteLock::acquire(&self.inner.paths)?;
             let _guard = self.inner.config.writer.lock();
             let before = self.inner.config.state();
-            if restore_profile
-                && (before.rev.profile_id != expected_rev.profile_id
-                    || before.rev.profile_revision_token() != expected_rev.profile_revision_token())
-            {
+            let profile_matches = before.rev.generation == expected_rev.generation
+                && before.rev.profile_id == expected_rev.profile_id
+                && ConfigSubdomain::ALL
+                    .iter()
+                    .all(|&d| before.rev.get(d) == expected_rev.get(d));
+            if restore_profile && !profile_matches {
                 return Err(Error::other("回滚租约期间配置已被修改，已取消自动覆盖"));
             }
-            if restore_settings && before.rev.settings != expected_rev.settings {
+            if restore_settings
+                && (before.rev.generation != expected_rev.generation
+                    || before.rev.settings != expected_rev.settings)
+            {
                 return Err(Error::other("回滚租约期间设置已被修改，已取消自动覆盖"));
             }
             let mut next = (*before).clone();
@@ -777,5 +787,187 @@ mod tests {
 
         assert_eq!(service.model().dns.enabled, before);
         assert_eq!(service.revisions(), rev_before);
+    }
+
+    #[test]
+    fn concurrent_field_settings_edits_preserve_both_fields() {
+        let (service, _dir) = test_service();
+        let barrier = Arc::new(std::sync::Barrier::new(3));
+
+        let s1 = service.clone();
+        let b1 = barrier.clone();
+        let t1 = std::thread::spawn(move || {
+            b1.wait();
+            s1.try_edit_settings(|s| {
+                s.subscription_update_hours = 36;
+                Ok(())
+            })
+            .unwrap();
+        });
+
+        let s2 = service.clone();
+        let b2 = barrier.clone();
+        let t2 = std::thread::spawn(move || {
+            b2.wait();
+            s2.try_edit_settings(|s| {
+                s.update_user_agent = "XroseTestAgent/1.0".into();
+                Ok(())
+            })
+            .unwrap();
+        });
+
+        let s3 = service.clone();
+        let b3 = barrier.clone();
+        let t3 = std::thread::spawn(move || {
+            b3.wait();
+            s3.inner.config.record_proxy_state(true, true).unwrap();
+        });
+
+        t1.join().unwrap();
+        t2.join().unwrap();
+        t3.join().unwrap();
+
+        let current = service.settings();
+        assert_eq!(current.subscription_update_hours, 36);
+        assert_eq!(current.update_user_agent, "XroseTestAgent/1.0");
+        assert!(current.system_proxy);
+
+        let disk = Settings::load(&service.paths().settings_file()).unwrap();
+        assert_eq!(disk.subscription_update_hours, 36);
+        assert_eq!(disk.update_user_agent, "XroseTestAgent/1.0");
+        assert!(disk.system_proxy);
+    }
+
+    #[test]
+    fn edit_settings_syncs_model_inbounds_atomically() {
+        let (service, _dir) = test_service();
+        let rev_before = service.revisions();
+
+        service.edit_settings(|s| s.mixed_port = 18990);
+
+        let settings = service.settings();
+        assert_eq!(settings.mixed_port, 18990);
+        let model = service.model();
+        assert!(
+            model
+                .inbounds
+                .iter()
+                .any(|i| i.kind == crate::model::InboundKind::Mixed && i.port == 18990),
+            "expected mixed inbound port 18990 in memory model"
+        );
+
+        let rev_after = service.revisions();
+        assert!(rev_after.inbounds > rev_before.inbounds);
+        assert!(rev_after.settings > rev_before.settings);
+
+        let disk_settings = Settings::load(&service.paths().settings_file()).unwrap();
+        assert_eq!(disk_settings.mixed_port, 18990);
+
+        let active_id = service.active_profile_id().expect("active profile id");
+        let stored_model = service
+            .inner
+            .store
+            .load_profile(&active_id)
+            .unwrap()
+            .unwrap()
+            .model;
+        assert!(
+            stored_model
+                .inbounds
+                .iter()
+                .any(|i| i.kind == crate::model::InboundKind::Mixed && i.port == 18990),
+            "expected mixed inbound port 18990 in persisted profile"
+        );
+    }
+
+    #[test]
+    fn mcp_rollback_respects_baseline_and_preserves_concurrent_edits() {
+        let (service, _dir) = test_service();
+        let pre_model = service.model();
+        let pre_settings = service.settings();
+
+        // Case A: profile-only rollback restores the profile while keeping a concurrent settings edit.
+        service
+            .edit_model(&[ConfigSubdomain::Dns], |model| {
+                model.dns.enabled = !pre_model.dns.enabled;
+                Ok((true, ()))
+            })
+            .unwrap();
+        let expected_rev = service.revisions();
+
+        service.edit_settings(|s| s.subscription_update_hours = 48);
+        assert_eq!(service.settings().subscription_update_hours, 48);
+
+        service
+            .restore_pre_commit_state(
+                pre_model.clone(),
+                pre_settings.clone(),
+                &expected_rev,
+                true,
+                false,
+                false,
+                false,
+            )
+            .unwrap();
+        assert_eq!(service.model().dns.enabled, pre_model.dns.enabled);
+        assert_eq!(service.settings().subscription_update_hours, 48);
+
+        // Case B: a concurrent profile edit invalidates the rollback baseline and must not be clobbered.
+        let baseline_model = service.model();
+        service
+            .edit_model(&[ConfigSubdomain::Dns], |model| {
+                model.name = "after-mcp".into();
+                Ok((true, ()))
+            })
+            .unwrap();
+        let rev_after_mcp = service.revisions();
+
+        service
+            .commit_model_change_domains(&[ConfigSubdomain::Nodes], |model| {
+                model.name = "user-concurrent-edit".into();
+                Ok(true)
+            })
+            .unwrap();
+
+        let err = service
+            .restore_pre_commit_state(
+                baseline_model,
+                pre_settings,
+                &rev_after_mcp,
+                true,
+                false,
+                false,
+                false,
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("配置已被修改"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(service.model().name, "user-concurrent-edit");
+    }
+
+    #[test]
+    fn config_reads_do_not_wait_while_writer_is_blocked() {
+        let (service, _dir) = test_service();
+        let writer_guard = service.inner.config.lock_writer_for_test();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader_service = service.clone();
+        let reader = std::thread::spawn(move || {
+            let _ = reader_service.model();
+            let _ = reader_service.settings();
+            let _ = reader_service.subscriptions();
+            let _ = reader_service.profiles();
+            let _ = reader_service.revisions();
+            let _ = reader_service.snapshot();
+            let _ = tx.send(());
+        });
+
+        rx.recv_timeout(std::time::Duration::from_millis(500))
+            .expect("lock-free config reads blocked while ConfigStore writer was held");
+
+        drop(writer_guard);
+        reader.join().unwrap();
     }
 }
