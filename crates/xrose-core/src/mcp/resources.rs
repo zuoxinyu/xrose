@@ -1449,9 +1449,12 @@ pub(crate) fn read_resource(
             })
         }
         ResourceTarget::RuntimeLogs => {
+            let logs = service
+                .logs()
+                .recent(800, crate::settings::LogLevel::Trace, "");
             if visibility.is_masked() {
                 let mut counts: BTreeMap<(String, String), (usize, String)> = BTreeMap::new();
-                for entry in &snapshot.logs {
+                for entry in &logs {
                     let key = (
                         format!("{:?}", entry.stream).to_ascii_lowercase(),
                         format!("{:?}", entry.level).to_ascii_lowercase(),
@@ -1480,8 +1483,7 @@ pub(crate) fn read_resource(
                     "events": summaries,
                 })
             } else {
-                let tail: Vec<Value> = snapshot
-                    .logs
+                let tail: Vec<Value> = logs
                     .iter()
                     .rev()
                     .take(100)
