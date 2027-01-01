@@ -682,7 +682,7 @@ impl UiSnapshot {
             }
         }
         if self.process.phase.is_alive()
-            && self.settings.core == CoreKind::SingBox
+            && self.settings.core.capabilities().native_selector
             && !group.managed()
             && !group.manually_selectable()
         {
@@ -2997,7 +2997,7 @@ impl AppService {
             let original = model
                 .node(node_id)
                 .ok_or_else(|| Error::other("节点不存在，请刷新后重试"))?;
-            let node = draft.apply_to(original, CoreKind::SingBox)?;
+            let node = draft.apply(original)?;
             let fingerprint = node.fingerprint();
             if model
                 .nodes
@@ -3099,12 +3099,13 @@ impl AppService {
                     return Ok((false, None));
                 };
                 let mode_changed = next.work_mode != WorkMode::Proxy;
-                let filtered_entry_changed = settings.core == CoreKind::SingBox
+                let native_selector = settings.core.capabilities().native_selector;
+                let filtered_entry_changed = native_selector
                     && next
                         .nodes
                         .iter()
                         .any(|n| n.enabled && next.needs_filtered_chain_entry(n, group));
-                let live_mismatch = settings.core == CoreKind::SingBox
+                let live_mismatch = native_selector
                     && self.is_running()
                     && self
                         .inner
@@ -3152,17 +3153,23 @@ impl AppService {
         if mode_changed || filtered_entry_changed {
             self.mark_dirty();
             self.apply_config_silent();
-        } else if settings.core == CoreKind::SingBox {
-            // sing-box's selector supports instant switching through Clash API.
-            let client = ClashClient::new(settings.api_port, "");
+        } else if settings.core.capabilities().native_selector {
+            // Backends with native selectors support instant switching via DataPlane::select.
+            let dataplane = crate::adapters::dataplane_for(settings.core);
+            let running = crate::adapters::ExternalRunning::new(
+                settings.core,
+                settings.api_port,
+                settings.stats_port,
+                None,
+            );
             let tag = node.outbound_tag();
             let group_id = group_id.to_owned();
             let node_id = node.id.clone();
             let epoch = CoreEpoch::from_state(&self.process_state());
             let service = self.clone();
             self.spawn(async move {
-                match client.select(&group_tag, &tag).await {
-                    Ok(()) => {
+                match dataplane.select(&running, &group_tag, &tag).await {
+                    Ok(crate::adapters::ApplyMode::Live) => {
                         if epoch.is_some()
                             && epoch == CoreEpoch::from_state(&service.process_state())
                         {
@@ -3174,6 +3181,15 @@ impl AppService {
                             service.inner.telemetry.set_proxy_now(group_tag, tag);
                         }
                         service.publish_runtime_view();
+                    }
+                    Ok(crate::adapters::ApplyMode::Restart) => {
+                        if epoch.is_none()
+                            || epoch != CoreEpoch::from_state(&service.process_state())
+                        {
+                            return;
+                        }
+                        service.mark_dirty();
+                        service.apply_config_silent();
                     }
                     Err(err) => {
                         if epoch.is_none()
@@ -4021,7 +4037,7 @@ impl AppService {
         model: &AppModel,
         settings: &Settings,
     ) -> std::result::Result<(), String> {
-        if settings.core == CoreKind::Xray {
+        if settings.core.capabilities().bundled_geo_assets {
             let binary = self
                 .inner
                 .engine
@@ -4036,8 +4052,8 @@ impl AppService {
             )
             .with_host_defaults();
             ctx.mesh_exit = self.inner.engine.core().mesh_exit_runtime();
-            let compiled = crate::adapters::adapter_for(settings.core)
-                .compile(model, settings, &ctx)
+            let compiled = crate::adapters::dataplane_for(settings.core)
+                .compile_model(model, settings, &ctx)
                 .map_err(|e| e.to_string())?;
             return self
                 .ensure_xray_geo_task(&compiled.json, dir)
@@ -6767,7 +6783,7 @@ impl AppService {
         let epoch = CoreEpoch::from_state(&self.process_state());
         if epoch
             .as_ref()
-            .is_none_or(|epoch| epoch.core != CoreKind::SingBox)
+            .is_none_or(|epoch| !epoch.core.capabilities().clash_connections)
         {
             self.toast(ToastLevel::Warning, "请先启动支持连接管理的 sing-box 内核");
             return;
@@ -7482,7 +7498,7 @@ impl AppService {
                 if tick.is_multiple_of(5) {
                     if let Some((_, settings, _)) = service.inner.engine.core().statistics_context()
                     {
-                        if state.core == Some(CoreKind::SingBox) {
+                        if state.core.is_some_and(|core| core.capabilities().clash_api) {
                             let previous = inner.telemetry.proxies_arc();
                             if let Ok(response) =
                                 ClashClient::new(settings.api_port, "").proxies().await

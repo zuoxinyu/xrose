@@ -75,13 +75,12 @@ impl AppService {
         settings: &Settings,
     ) -> Result<()> {
         if host_captures_system(model, settings)
-            && self
-                .inner
-                .mesh
-                .lock_gateways()
-                .await
-                .values()
-                .any(|g| g.settings.core == CoreKind::Xray)
+            && self.inner.mesh.lock_gateways().await.values().any(|g| {
+                !g.settings
+                    .core
+                    .capabilities()
+                    .tun_coexists_with_exit_gateway
+            })
         {
             return Err(Error::config(
                 "Xray 出口分流不能与本机 TUN 同时运行，请将内核切换为 sing-box，或先断开提供出口分流的组网",
@@ -167,7 +166,9 @@ impl AppService {
         }
         let model = policy_model(&saved_model);
         let mut settings = (*self.settings()).clone();
-        if settings.core == CoreKind::Xray && host_captures_system(&saved_model, &settings) {
+        if !settings.core.capabilities().tun_coexists_with_exit_gateway
+            && host_captures_system(&saved_model, &settings)
+        {
             return Err(Error::config(
                 "Xray 出口分流不能与本机 TUN 同时使用，请切换为 sing-box，或先关闭 TUN 并退出组网模式",
             ));

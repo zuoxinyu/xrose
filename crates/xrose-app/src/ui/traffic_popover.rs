@@ -81,7 +81,9 @@ impl TrafficPopoverState {
     }
 
     fn http_port(&self) -> Option<u16> {
-        (self.core == CoreKind::Xray && self.socks_port > 0 && self.socks_port < u16::MAX)
+        (self.core.capabilities().split_mixed_inbound_ports
+            && self.socks_port > 0
+            && self.socks_port < u16::MAX)
             .then(|| self.socks_port + 1)
     }
 

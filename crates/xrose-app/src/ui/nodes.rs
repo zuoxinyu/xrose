@@ -16,7 +16,7 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme, Icon, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use xrose_core::model::{AppModel, CoreKind, Node, OutboundGroup, WorkMode};
+use xrose_core::model::{AppModel, Node, OutboundGroup, WorkMode};
 use xrose_core::runtime::{VpnChallengeKind, VpnEndpointRuntime, VpnEndpointState};
 use xrose_core::service::{HttpTestTarget, ToastLevel, UiSnapshot};
 use xrose_core::settings::Language;
@@ -115,7 +115,7 @@ impl AppView {
             .snapshot
             .selected_node(active_group.as_deref())
             .map(|n| n.id.clone());
-        let is_xray = self.snapshot.settings.core == CoreKind::Xray;
+        let restarts_on_select = !self.snapshot.settings.core.capabilities().native_selector;
         let is_core_busy = self.snapshot.busy.contains(&xrose_core::OpKind::Core);
 
         let mut body = div().flex().flex_col().gap_4().w_full();
@@ -708,7 +708,7 @@ impl AppView {
                                     p.primary,
                                     p.accent,
                                 ))
-                                .when(is_xray, |d| {
+                                .when(restarts_on_select, |d| {
                                     d.child(
                                         div()
                                             .flex()

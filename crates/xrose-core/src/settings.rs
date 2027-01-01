@@ -449,7 +449,7 @@ impl Settings {
     /// Whether changing these preferences affects the selected core's next run.
     /// Client preferences and controls applied through runtime APIs are excluded.
     pub(crate) fn requires_core_restart(&self, old: &Self, model: &crate::model::AppModel) -> bool {
-        use crate::model::{GroupKind, InboundKind};
+        use crate::model::InboundKind;
         if self.core != old.core {
             return true;
         }
@@ -507,40 +507,7 @@ impl Settings {
         {
             return true;
         }
-        let log_changed = match core {
-            CoreKind::Xray => self.log_level.xray() != old.log_level.xray(),
-            CoreKind::SingBox => self.log_level.singbox() != old.log_level.singbox(),
-        };
-        if log_changed
-            || match core {
-                CoreKind::Xray => self.stats_port != old.stats_port,
-                CoreKind::SingBox => self.api_port != old.api_port,
-            }
-        {
-            return true;
-        }
-        let automatic = model.groups.iter().filter(|g| {
-            g.enabled
-                && g.switch_mode() == crate::model::SwitchMode::GroupDefault
-                && g.members
-                    .iter()
-                    .filter_map(|id| model.node(id))
-                    .any(|n| n.usable_with(core))
-        });
-        match core {
-            CoreKind::Xray => {
-                automatic
-                    .clone()
-                    .any(|g| matches!(g.kind, GroupKind::UrlTest | GroupKind::Fallback))
-                    && (self.urltest_url != old.urltest_url
-                        || self.urltest_interval_secs.max(30) != old.urltest_interval_secs.max(30))
-            }
-            CoreKind::SingBox => {
-                automatic.clone().any(|g| {
-                    matches!(g.kind, GroupKind::UrlTest | GroupKind::Fallback) && g.url.is_none()
-                }) && self.urltest_url != old.urltest_url
-            }
-        }
+        crate::adapters::dataplane_for(core).settings_require_reload(self, old, model)
     }
 
     pub(crate) fn listeners_changed(&self, old: &Self) -> bool {

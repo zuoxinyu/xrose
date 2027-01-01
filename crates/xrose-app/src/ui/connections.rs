@@ -20,7 +20,7 @@ use xrose_core::failed_connections::{
 use xrose_core::flow::{
     ConnectionMetrics, ConnectionSort, ProcessLiveTraffic, is_protected_process,
 };
-use xrose_core::model::{CoreKind, RouteAction, RouteActionKind, WorkMode};
+use xrose_core::model::{RouteAction, RouteActionKind, WorkMode};
 use xrose_core::runtime::ClashConnection;
 use xrose_core::service::ToastLevel;
 use xrose_core::settings::{Language, LogLevel};
@@ -320,7 +320,8 @@ impl AppView {
                 .process
                 .core
                 .unwrap_or(self.snapshot.settings.core)
-                == CoreKind::SingBox;
+                .capabilities()
+                .clash_connections;
             let running = self.snapshot.process.phase.is_alive();
             let query = self.connection_search.read(cx).value().trim().to_string();
             let limit = self.connections_limit.max(CONNECTIONS_PAGE_STEP);
@@ -759,11 +760,12 @@ impl AppView {
             ConnectionsTab::Failed => {
                 let toolbar_controls = build_toolbar_controls(false, cx);
                 let host_offline = self.snapshot.failed_connections.host_offline;
-                let active_core = self
+                let active_caps = self
                     .snapshot
                     .process
                     .core
-                    .unwrap_or(self.snapshot.settings.core);
+                    .unwrap_or(self.snapshot.settings.core)
+                    .capabilities();
                 let low_log_level = self.snapshot.settings.log_level >= LogLevel::Warn;
                 header = header
                     .child(
@@ -782,14 +784,14 @@ impl AppView {
                             "Host network appears offline; new failure records are paused.",
                         )))
                     })
-                    .when(!host_offline && active_core == CoreKind::Xray, |d| {
+                    .when(!host_offline && !active_caps.rich_failure_telemetry, |d| {
                         d.child(div().text_xs().text_color(p.muted_fg).child(self.tr(
                             "Xray 仅从错误日志捕获拨号与 DNS 失败，暂不支持无响应挂起、规则拦截与进程归因。",
                             "Xray captures dial and DNS errors from logs only; stalled, blocked, and process metadata require sing-box.",
                         )))
                     })
                     .when(
-                        !host_offline && active_core == CoreKind::SingBox && low_log_level,
+                        !host_offline && active_caps.rich_failure_telemetry && low_log_level,
                         |d| {
                             d.child(div().text_xs().text_color(p.muted_fg).child(self.tr(
                                 "当前内核日志级别为 Warn/Error，域名嗅探与规则拦截记录可能不完整；设为 Info 可获取完整上下文。",

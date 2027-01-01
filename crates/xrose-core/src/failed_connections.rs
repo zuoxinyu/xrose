@@ -698,10 +698,7 @@ impl FailedConnectionTracker {
         if line.is_empty() {
             return;
         }
-        match core {
-            CoreKind::SingBox => self.observe_singbox_line(line, model, now),
-            CoreKind::Xray => self.observe_xray_line(line, model, now),
-        }
+        crate::adapters::dataplane_for(core).observe_failure_log(self, line, model, now);
     }
 
     pub fn observe_clash_connections(

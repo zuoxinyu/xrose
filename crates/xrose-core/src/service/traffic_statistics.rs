@@ -9,7 +9,6 @@ use std::sync::{
 use parking_lot::Mutex;
 
 use super::{AppService, OpKind, ToastLevel, published::PublishedArc};
-use crate::model::CoreKind;
 use crate::runtime::{ClashClient, XrayStatsClient};
 use crate::traffic_statistics::{
     self as stats, CoreEpoch, TrafficAccumulator, TrafficQuery, TrafficStatisticsView,
@@ -328,7 +327,7 @@ impl AppService {
                 && CoreEpoch::from_state(&self.inner.engine.core().state()).as_ref() == Some(&epoch)
         };
         let at = crate::util::now_unix;
-        let success = if epoch.core == CoreKind::SingBox {
+        let success = if epoch.core.capabilities().clash_api {
             match ClashClient::new(settings.api_port, "").connections().await {
                 Ok(response) if valid() => {
                     self.inner
@@ -349,7 +348,7 @@ impl AppService {
             .inner
             .engine
             .core()
-            .resolve_binary(CoreKind::Xray, &settings)
+            .resolve_binary(epoch.core, &settings)
         {
             match XrayStatsClient::new(binary, settings.stats_port)
                 .query()
@@ -434,6 +433,7 @@ mod tests {
     }
     #[test]
     fn query_merges_pending_without_double_counting_and_clear_invalidates_old_work() {
+        use crate::model::CoreKind;
         let dir = tempfile::tempdir().unwrap();
         let service = AppService::with_paths(AppPaths::from_root(dir.path())).unwrap();
         let epoch = CoreEpoch {

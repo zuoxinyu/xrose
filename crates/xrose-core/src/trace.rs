@@ -14,9 +14,7 @@ use tokio::net::{TcpStream, UdpSocket};
 use tokio_rustls::rustls;
 use url::Url;
 
-use crate::model::{
-    AppModel, CoreKind, DnsServer, MeshDnsMode, Node, Protocol, RouteActionKind, WorkMode,
-};
+use crate::model::{AppModel, DnsServer, MeshDnsMode, Node, Protocol, RouteActionKind, WorkMode};
 use crate::route::{self, ConnectionInfo};
 use crate::runtime::clash::{ClashClient, ClashConnection};
 use crate::service::AppService;
@@ -653,18 +651,19 @@ async fn run_inner(service: &AppService, session: &mut TraceSession) -> Result<(
     let mut preview = explain_route(&model, &info, mesh);
     if preview.needs_core
         && model.work_mode == crate::model::WorkMode::Direct
-        && settings.core == CoreKind::SingBox
+        && settings.core.capabilities().srs_rule_set
     {
         // The installed binary can inspect a cached rule set without running the core.
         // A missing cache or incompatible binary must remain an unknown decision.
-        if let Ok(binary) = core.resolve_binary(CoreKind::SingBox, &settings) {
+        if let Ok(binary) = core.resolve_binary(settings.core, &settings) {
             let dir = service.paths().rule_sets_dir();
+            let dataplane = crate::adapters::dataplane_for(settings.core);
             let mut matches = std::collections::BTreeMap::new();
             let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
             while let Some(rule) = preview.rule.as_ref().filter(|_| preview.needs_core) {
                 let Ok(Some(hit)) = tokio::time::timeout_at(
                     deadline,
-                    cached_set_match(&binary, &dir, &model, &rule.matchers, &info),
+                    dataplane.match_cached_rule_set(&binary, &dir, &model, &rule.matchers, &info),
                 )
                 .await
                 else {
@@ -911,7 +910,7 @@ async fn run_inner(service: &AppService, session: &mut TraceSession) -> Result<(
                             &settings,
                             socks,
                             &target,
-                            running && settings.core == CoreKind::SingBox,
+                            running && settings.core.capabilities().clash_connections,
                         )
                         .await
                     }
@@ -930,7 +929,7 @@ async fn run_inner(service: &AppService, session: &mut TraceSession) -> Result<(
                             &settings,
                             socks,
                             &target,
-                            running && settings.core == CoreKind::SingBox,
+                            running && settings.core.capabilities().clash_connections,
                         )
                         .await
                     }
@@ -949,7 +948,7 @@ async fn run_inner(service: &AppService, session: &mut TraceSession) -> Result<(
                             &settings,
                             socks,
                             &target,
-                            running && settings.core == CoreKind::SingBox,
+                            running && settings.core.capabilities().clash_connections,
                         )
                         .await
                     }
@@ -1222,68 +1221,6 @@ fn trace_command(program: impl AsRef<std::ffi::OsStr>) -> tokio::process::Comman
     command
 }
 
-/// Use sing-box's own rule-set decoder and matcher. Only a bounded status
-/// prefix is needed, even when one matching rule contains thousands of domains.
-async fn cached_set_match(
-    binary: &std::path::Path,
-    dir: &std::path::Path,
-    model: &AppModel,
-    matchers: &crate::model::Matchers,
-    info: &ConnectionInfo,
-) -> Option<bool> {
-    let mut targets = Vec::new();
-    if let Some(domain) = &info.domain {
-        targets.push(domain.clone());
-    }
-    if let Some(ip) = info.destination_ip {
-        let ip = ip.to_string();
-        if !targets.contains(&ip) {
-            targets.push(ip);
-        }
-    }
-    let tags = matchers
-        .rule_sets
-        .iter()
-        .cloned()
-        .chain(matchers.geosites.iter().map(|s| format!("geosite-{s}")))
-        .chain(matchers.geoips.iter().map(|s| format!("geoip-{s}")));
-    let mut complete = !targets.is_empty();
-    for tag in tags {
-        let Some(set) = crate::adapters::resolve_rule_set(model, &tag) else {
-            complete = false;
-            continue;
-        };
-        if tag.contains(['/', '\\']) {
-            return None;
-        }
-        let path = dir.join(format!("{tag}.srs"));
-        if !path.is_file() {
-            complete = false;
-            continue;
-        }
-        for target in &targets {
-            use std::process::Stdio;
-            let mut child = trace_command(binary)
-                .args(["rule-set", "match", "--format", set.format.as_str(), "--"])
-                .arg(&path)
-                .arg(target)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .spawn()
-                .ok()?;
-            let mut prefix = [0; 12];
-            let mut stderr = child.stderr.take()?;
-            if stderr.read_exact(&mut prefix).await.is_ok() && &prefix == b"match rules." {
-                return Some(true);
-            }
-            drop(stderr);
-            complete &= child.wait().await.ok()?.success();
-        }
-    }
-    complete.then_some(false)
-}
-
 fn explain_route(
     model: &AppModel,
     info: &ConnectionInfo,
@@ -1447,7 +1384,7 @@ async fn http_test(
             };
         }
     };
-    let excluded = if proxy.is_some() && settings.core == CoreKind::SingBox {
+    let excluded = if proxy.is_some() && settings.core.capabilities().clash_connections {
         ClashClient::new(settings.api_port, "")
             .connections()
             .await
@@ -1458,7 +1395,7 @@ async fn http_test(
         std::collections::BTreeSet::new()
     };
     let observe = async {
-        if proxy.is_some() && settings.core == CoreKind::SingBox {
+        if proxy.is_some() && settings.core.capabilities().clash_connections {
             poll_clash(
                 settings.api_port,
                 &target.host,

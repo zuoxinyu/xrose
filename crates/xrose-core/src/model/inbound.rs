@@ -129,7 +129,7 @@ impl Inbound {
             InboundKind::Tproxy | InboundKind::Redirect if !cfg!(target_os = "linux") => {
                 Ok(Vec::new())
             }
-            InboundKind::Mixed if core == super::CoreKind::Xray => {
+            InboundKind::Mixed if core.capabilities().split_mixed_inbound_ports => {
                 Ok(vec![self.port, mixed_http_port(core, self.port)?])
             }
             _ => Ok(vec![self.port]),
@@ -148,12 +148,11 @@ impl Inbound {
 }
 
 pub(crate) fn mixed_http_port(core: super::CoreKind, port: u16) -> crate::Result<u16> {
-    match core {
-        super::CoreKind::SingBox => Ok(port),
-        super::CoreKind::Xray => port
-            .checked_add(1)
-            .ok_or_else(|| crate::Error::config("Xray 混合端口需小于 65535，以便分配 HTTP 端口")),
+    if !core.capabilities().split_mixed_inbound_ports {
+        return Ok(port);
     }
+    port.checked_add(1)
+        .ok_or_else(|| crate::Error::config("Xray 混合端口需小于 65535，以便分配 HTTP 端口"))
 }
 
 /// Convenience used when replacing the inbound list from the UI.

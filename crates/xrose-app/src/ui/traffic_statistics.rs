@@ -12,7 +12,6 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme, Icon, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use xrose_core::model::CoreKind;
 use xrose_core::traffic_statistics::{
     self as stats, TrafficDimension, TrafficEntityKind, TrafficQuery, TrafficRow, TrafficWindow,
 };
@@ -319,7 +318,12 @@ impl AppView {
                 ),
         );
 
-        let xray_active = view.has_xray || self.snapshot.process.core == Some(CoreKind::Xray);
+        let xray_active = view.has_xray
+            || self
+                .snapshot
+                .process
+                .core
+                .is_some_and(|core| !core.capabilities().clash_connections);
         if help_open {
             panel = panel.child(
                 div()
@@ -343,7 +347,11 @@ impl AppView {
                     )))
                     .when(
                         view.has_singbox
-                            || self.snapshot.process.core == Some(CoreKind::SingBox),
+                            || self
+                                .snapshot
+                                .process
+                                .core
+                                .is_some_and(|core| core.capabilities().clash_connections),
                         |d| {
                             d.child(div().text_xs().text_color(p.muted_fg).child(self.tr(
                                 "分类根据连接采样汇总，短连接可能未被采样；无法确定归属的流量计入“未归因”。",

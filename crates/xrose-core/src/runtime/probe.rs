@@ -197,7 +197,7 @@ pub(crate) async fn resolve_probe_route(
         };
         // Resolve only the entry hop before timing the request; later hops dial
         // through the entry tunnel rather than the host TUN.
-        if core == CoreKind::Xray {
+        if core.capabilities().probe_preresolves_entry_hop {
             if let Some(node) =
                 entry_hop.filter(|node| node.server.parse::<std::net::IpAddr>().is_err())
             {
@@ -364,32 +364,13 @@ impl Probe {
             }
             ProbeRoute::Direct => crate::adapters::compile_direct_probe(core, port),
         };
-        if let Some(interface) = interface {
-            match core {
-                CoreKind::Xray => {
-                    crate::adapters::xray::bind_probe_interface(&mut config, &interface);
-                }
-                CoreKind::SingBox => {
-                    if bypass_tun {
-                        crate::adapters::singbox::bind_probe_interface(
-                            &mut config,
-                            &interface,
-                            is_direct,
-                        );
-                    } else {
-                        crate::adapters::singbox::apply_probe_outbound_interface(
-                            &mut config,
-                            &crate::adapters::ResolvedOutboundInterface::Explicit(interface),
-                        );
-                    }
-                }
-            }
-        } else if core == CoreKind::SingBox && policy.mode == OutboundInterfaceMode::SystemRouting {
-            crate::adapters::singbox::apply_probe_outbound_interface(
-                &mut config,
-                &crate::adapters::ResolvedOutboundInterface::SystemRouting,
-            );
-        }
+        crate::adapters::dataplane_for(core).configure_probe_interface(
+            &mut config,
+            interface.as_deref(),
+            bypass_tun,
+            is_direct,
+            policy.mode,
+        );
         drop(listener);
         let client = probe_client_with_timeout(port, route.latency_timeout())?;
         let (child, _directory, diagnostics) =

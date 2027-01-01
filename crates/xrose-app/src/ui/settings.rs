@@ -631,7 +631,10 @@ impl AppView {
                         .iter()
                         .map(|c| c.display_name().into())
                         .collect(),
-                    usize::from(settings.core == CoreKind::SingBox),
+                    CoreKind::all()
+                        .iter()
+                        .position(|&c| c == settings.core)
+                        .unwrap_or(0),
                 )
                 .on_change(cx.listener(|this, index: &usize, _, cx| {
                     this.service.set_core(CoreKind::all()[*index]);
@@ -688,7 +691,7 @@ impl AppView {
             ))
             .child(divider(&p));
 
-        for (idx, core) in [CoreKind::SingBox, CoreKind::Xray].into_iter().enumerate() {
+        for (idx, core) in CoreKind::all().into_iter().rev().enumerate() {
             if idx > 0 {
                 core_card = core_card.child(divider(&p));
             }
@@ -1156,7 +1159,7 @@ impl AppView {
                     .when(port_dirty, |d| d.child(Button::new("save-ports").primary().label(self.tr("应用", "Apply")).disabled(port_valid.is_none())
                         .on_click(cx.listener(|this, _, _, cx| { if let Some(port) = valid_port(this.port_input.read(cx).value().as_ref()) { this.modify_settings(cx, |s| s.mixed_port = port); } }))))))
             .when(port_dirty && port_valid.is_none(), |d| d.child(div().text_sm().text_color(p.danger_text).child(self.tr("端口必须是 1–65535", "Enter a port from 1 to 65535"))))
-            .when(settings.core == CoreKind::Xray, |d| d.child(div().text_xs().text_color(p.muted_fg).child(self.tr("Xray：SOCKS 使用此端口，HTTP 使用下一端口", "Xray: SOCKS uses this port, HTTP uses the next port"))))
+            .when(settings.core.capabilities().split_mixed_inbound_ports, |d| d.child(div().text_xs().text_color(p.muted_fg).child(self.tr("Xray：SOCKS 使用此端口，HTTP 使用下一端口", "Xray: SOCKS uses this port, HTTP uses the next port"))))
             .child(setting_row(&p, self.tr("局域网", "LAN"), with_reload_note(lang, settings.hot_reload, "允许同一局域网的设备使用本机代理", "Allow devices on your LAN to use this proxy"),
                 toggle("allow-lan", self.tr("允许局域网连接", "Allow LAN connections"), settings.allow_lan).on_change(cx.listener(|this, checked, _, cx| this.modify_settings(cx, |s| s.allow_lan = *checked)))))
             .child(

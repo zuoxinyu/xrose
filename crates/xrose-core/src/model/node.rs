@@ -150,31 +150,20 @@ impl Protocol {
         }
     }
     pub fn supported_by(&self, core: crate::model::CoreKind) -> bool {
-        use crate::model::CoreKind;
-        if *self == Protocol::Openvpn {
-            return core.capabilities().openvpn;
-        }
-        if *self == Protocol::Openconnect {
-            return core.capabilities().openconnect;
-        }
-        if *self == Protocol::Wireguard {
-            return core.capabilities().wireguard;
-        }
-        if *self == Protocol::Anytls {
-            return core.capabilities().anytls;
-        }
-        match core {
-            CoreKind::Xray => !matches!(
-                self,
-                Protocol::Tuic
-                    | Protocol::Shadowtls
-                    | Protocol::Naive
-                    | Protocol::Ssh
-                    | Protocol::Snell
-                    | Protocol::Hysteria
-                    | Protocol::Masque
-            ),
-            CoreKind::SingBox => true,
+        let caps = core.capabilities();
+        match self {
+            Protocol::Openvpn => caps.openvpn,
+            Protocol::Openconnect => caps.openconnect,
+            Protocol::Wireguard => caps.wireguard,
+            Protocol::Anytls => caps.anytls,
+            Protocol::Tuic
+            | Protocol::Shadowtls
+            | Protocol::Naive
+            | Protocol::Ssh
+            | Protocol::Snell
+            | Protocol::Hysteria
+            | Protocol::Masque => caps.singbox_only_protocols,
+            _ => true,
         }
     }
     pub fn is_vpn(&self) -> bool {
@@ -1042,16 +1031,18 @@ impl Node {
         {
             return false;
         }
-        if core == crate::model::CoreKind::SingBox {
-            if matches!(
-                self.transport,
-                Transport::Xhttp { .. } | Transport::Kcp { .. }
-            ) {
-                return false;
-            }
-            if self.protocol == Protocol::Vless && self.credentials.has_vless_encryption() {
-                return false;
-            }
+        let caps = core.capabilities();
+        if !caps.xhttp_transport && matches!(self.transport, Transport::Xhttp { .. }) {
+            return false;
+        }
+        if !caps.kcp_transport && matches!(self.transport, Transport::Kcp { .. }) {
+            return false;
+        }
+        if !caps.vless_encryption
+            && self.protocol == Protocol::Vless
+            && self.credentials.has_vless_encryption()
+        {
+            return false;
         }
         true
     }
@@ -1651,7 +1642,7 @@ impl NodeDraft {
     pub const VLESS_FLOWS: &[&str] = &["", "xtls-rprx-vision", "xtls-rprx-vision-udp443"];
 
     /// Updates editable parameters while retaining identity and fields absent from the form.
-    pub fn apply_to(&self, original: &Node, _core: crate::model::CoreKind) -> crate::Result<Node> {
+    pub fn apply(&self, original: &Node) -> crate::Result<Node> {
         let mut node = self.into_node_with_core(None)?;
         node.id = original.id.clone();
         node.enabled = original.enabled;
@@ -1753,6 +1744,10 @@ impl NodeDraft {
         Ok(node)
     }
 
+    pub fn apply_to(&self, original: &Node, _core: crate::model::CoreKind) -> crate::Result<Node> {
+        self.apply(original)
+    }
+
     pub fn into_node(&self, core: crate::model::CoreKind) -> crate::error::Result<Node> {
         self.into_node_with_core(Some(core))
     }
@@ -1796,22 +1791,21 @@ impl NodeDraft {
                     protocol.display_name()
                 )));
             }
-            if core == crate::model::CoreKind::SingBox {
-                if self.transport == TransportKind::Xhttp {
-                    return Err(crate::error::Error::other(
-                        "sing-box 不支持 XHTTP 传输，请切换到 Xray 后再添加",
-                    ));
-                }
-                if self.transport == TransportKind::Kcp {
-                    return Err(crate::error::Error::other(
-                        "sing-box 不支持 mKCP 传输，请切换到 Xray 后再添加",
-                    ));
-                }
-                if has_vless_encryption {
-                    return Err(crate::error::Error::other(
-                        "sing-box 不支持 VLESS Encryption，请留空或切换到 Xray",
-                    ));
-                }
+            let caps = core.capabilities();
+            if !caps.xhttp_transport && self.transport == TransportKind::Xhttp {
+                return Err(crate::error::Error::other(
+                    "sing-box 不支持 XHTTP 传输，请切换到 Xray 后再添加",
+                ));
+            }
+            if !caps.kcp_transport && self.transport == TransportKind::Kcp {
+                return Err(crate::error::Error::other(
+                    "sing-box 不支持 mKCP 传输，请切换到 Xray 后再添加",
+                ));
+            }
+            if !caps.vless_encryption && has_vless_encryption {
+                return Err(crate::error::Error::other(
+                    "sing-box 不支持 VLESS Encryption，请留空或切换到 Xray",
+                ));
             }
         }
 
