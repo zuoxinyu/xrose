@@ -440,7 +440,7 @@ impl OpGuard {
         self.held.lock().iter().any(OpKind::is_core_admission)
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub(crate) fn for_test(kind: OpKind) -> Self {
         let (tx, _rx) = tokio::sync::watch::channel(());
         let registry = OpRegistry::new(tx);
@@ -506,5 +506,151 @@ impl Drop for SharedOpGuard {
                 let _ = self.registry.reload_wake.send_replace(());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multi_key_try_acquire_is_atomic_and_drop_wakes_reload() {
+        let (tx, mut rx) = tokio::sync::watch::channel(());
+        let _ = rx.borrow_and_update();
+        let registry = OpRegistry::new(tx);
+
+        let core_guard = registry
+            .try_acquire_one(OpKind::Core)
+            .expect("core should be free");
+        assert!(core_guard.holds_core_admission());
+        assert!(registry.contains(&OpKind::Core));
+        assert!(
+            registry
+                .try_acquire(&[OpKind::Mesh, OpKind::Core])
+                .is_none(),
+            "conflicting Core must prevent Mesh from being acquired"
+        );
+        assert!(!registry.contains(&OpKind::Mesh));
+
+        drop(core_guard);
+        assert!(registry.snapshot().is_empty());
+        assert!(
+            rx.has_changed().unwrap(),
+            "dropping Core guard must wake reload_wake"
+        );
+
+        let test_guard = OpGuard::for_test(OpKind::Core);
+        assert!(test_guard.holds_core_admission());
+        let non_core = OpGuard::for_test(OpKind::Stun);
+        assert!(!non_core.holds_core_admission());
+    }
+
+    #[test]
+    fn probe_group_mutually_excludes_all_probe_kinds() {
+        let (tx, _rx) = tokio::sync::watch::channel(());
+        let registry = OpRegistry::new(tx);
+
+        for held_kind in OpKind::PROBE_GROUP {
+            let guard = registry
+                .try_acquire_probe(held_kind.clone(), &[], [])
+                .expect("probe group should be free");
+            assert!(registry.snapshot().is_probing());
+            for other_kind in OpKind::PROBE_GROUP {
+                assert!(
+                    registry
+                        .try_acquire_probe(other_kind.clone(), &[], [])
+                        .is_none(),
+                    "{held_kind:?} must exclude {other_kind:?}"
+                );
+            }
+            drop(guard);
+            assert!(!registry.snapshot().is_probing());
+        }
+    }
+
+    #[test]
+    fn subkeys_and_release_if_manage_partial_and_conditional_releases() {
+        let (tx, _rx) = tokio::sync::watch::channel(());
+        let registry = OpRegistry::new(tx);
+
+        let guard = registry
+            .try_acquire_probe(
+                OpKind::Latency,
+                &[],
+                [
+                    OpKind::LatencyTarget("node-a".into()),
+                    OpKind::LatencyTarget("node-b".into()),
+                ],
+            )
+            .unwrap();
+        guard.add_subkey(OpKind::DownloadTarget("node-c".into()));
+        let snap = registry.snapshot();
+        assert!(snap.has_latency_target("node-a"));
+        assert!(snap.has_latency_target("node-b"));
+        assert!(snap.has_download_target("node-c"));
+
+        guard.release_key(&OpKind::LatencyTarget("node-a".into()));
+        let snap = registry.snapshot();
+        assert!(!snap.has_latency_target("node-a"));
+        assert!(snap.has_latency_target("node-b"));
+        assert!(snap.contains(&OpKind::Latency));
+
+        assert!(!guard.release_if(|| false));
+        assert!(registry.contains(&OpKind::Latency));
+
+        drop(guard);
+        assert!(registry.snapshot().is_empty());
+    }
+
+    #[test]
+    fn shared_op_guard_refcounts_overlapping_holders() {
+        let (tx, _rx) = tokio::sync::watch::channel(());
+        let registry = OpRegistry::new(tx);
+
+        let first = registry.track_shared(OpKind::Doctor);
+        let second = registry.track_shared(OpKind::Doctor);
+        assert!(registry.contains(&OpKind::Doctor));
+
+        drop(first);
+        assert!(
+            registry.contains(&OpKind::Doctor),
+            "second overlapping holder must keep Doctor active"
+        );
+
+        drop(second);
+        assert!(!registry.contains(&OpKind::Doctor));
+    }
+
+    #[tokio::test]
+    async fn acquire_async_canonicalizes_mesh_before_core_and_wakes_on_drop() {
+        let (tx, _rx) = tokio::sync::watch::channel(());
+        let registry = OpRegistry::new(tx);
+
+        let blocker = registry.try_acquire_one(OpKind::Core).unwrap();
+        let reg = Arc::clone(&registry);
+        let waiter = tokio::spawn(async move {
+            let guard = reg.acquire_async(&[OpKind::Core, OpKind::Mesh]).await;
+            let held = guard.held.lock().clone();
+            assert_eq!(held, vec![OpKind::Mesh, OpKind::Core]);
+            assert!(reg.contains(&OpKind::Mesh));
+            assert!(reg.contains(&OpKind::Core));
+            guard
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(
+            !registry.contains(&OpKind::Mesh),
+            "blocked acquire_async must not hold Mesh while waiting for Core"
+        );
+
+        drop(blocker);
+        let acquired = tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
+            .await
+            .expect("acquire_async should wake promptly")
+            .unwrap();
+        assert!(registry.contains(&OpKind::Mesh));
+        assert!(registry.contains(&OpKind::Core));
+        drop(acquired);
+        assert!(registry.snapshot().is_empty());
     }
 }
