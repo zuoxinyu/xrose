@@ -315,12 +315,17 @@ impl AppService {
         if self.inner.shutting_down.load(Ordering::Acquire) {
             return Err(denied());
         }
-        let (generation, local) = self.inner.mesh.trust_session(profile).ok_or_else(denied)?;
+        let (generation, local) = self
+            .inner
+            .mesh
+            .controller()
+            .trust_session(profile)
+            .ok_or_else(denied)?;
         if expected.is_some_and(|g| g != generation) {
             return Err(denied());
         }
-        let p = self.inner.mesh.profile(profile)?;
-        let snapshot = self.inner.mesh.snapshot();
+        let p = self.inner.mesh.controller().profile(profile)?;
+        let snapshot = self.inner.mesh.controller().snapshot();
         let net = snapshot
             .networks
             .iter()
@@ -353,7 +358,7 @@ impl AppService {
         if peer_id.is_empty() {
             return Err(denied());
         }
-        let snapshot = self.inner.mesh.snapshot();
+        let snapshot = self.inner.mesh.controller().snapshot();
         let net = snapshot
             .networks
             .iter()
@@ -367,11 +372,12 @@ impl AppService {
         if net.provider == MeshProvider::Tailscale {
             return self
                 .inner
-                .mesh_trust
+                .mesh
+                .trust()
                 .contact(Some(&s.profile), |_, d| d.peer == peer_id);
         }
         {
-            let vault = self.inner.mesh_trust.vault.read();
+            let vault = self.inner.mesh.trust().vault.read();
             if vault.locked {
                 return Err(unavailable());
             }
@@ -389,7 +395,7 @@ impl AppService {
                 return Err(denied());
             }
         }
-        let contact = self.inner.mesh_trust.contact(Some(&s.profile), |_, d| {
+        let contact = self.inner.mesh.trust().contact(Some(&s.profile), |_, d| {
             device_matches_mesh_peer(MeshProvider::EasyTier, &d.peer, &d.locator, target)
         })?;
         let ambiguous_online = net.peers.iter().any(|other| {
@@ -414,7 +420,7 @@ impl AppService {
     ) -> Result<T> {
         // The same directory lock is taken before profile writes. No UI lock spans disk I/O.
         // Contention timeout is retryable and must not mark an intact vault corrupted.
-        let state = &self.inner.mesh_trust;
+        let state = &self.inner.mesh.trust();
         let _write = DirectoryWriteLock::acquire(&self.inner.paths)?;
         let (revision, mut records) = {
             let current = state.vault.read();
@@ -471,7 +477,7 @@ impl AppService {
 
     pub(super) fn reset_trust_store(&self) -> Result<()> {
         let _write = DirectoryWriteLock::acquire(&self.inner.paths)?;
-        let state = &self.inner.mesh_trust;
+        let state = &self.inner.mesh.trust();
         let _delivery = state.delivery_guard.write();
         state.vault.write().locked = true;
         state.close();
@@ -484,7 +490,7 @@ impl AppService {
     }
 
     pub(super) fn network_for_trust(&self, s: &Session, pairing: bool) -> Result<Network> {
-        let state = &self.inner.mesh_trust;
+        let state = &self.inner.mesh.trust();
         if !pairing {
             return state.network(s);
         }
@@ -510,7 +516,7 @@ impl AppService {
 
     pub(super) fn check_contact(&self, s: &Session, c: &Contact) -> Result<Contact> {
         let now = self.trust_context(&s.profile, Some(s.generation))?;
-        let vault = self.inner.mesh_trust.vault.read();
+        let vault = self.inner.mesh.trust().vault.read();
         if vault.locked || c.profile != s.profile {
             return Err(denied());
         }
@@ -636,7 +642,8 @@ impl AppService {
         !c.device.cancel.is_cancelled()
             && self
                 .inner
-                .mesh_trust
+                .mesh
+                .trust()
                 .contact(Some(&c.profile), |id, d| {
                     id == c.id && d.pairing_id == c.device.pairing_id
                 })
@@ -705,7 +712,8 @@ impl AppService {
             Ok(())
         })?;
         self.inner
-            .mesh_trust
+            .mesh
+            .trust()
             .queue
             .lock()
             .pending
@@ -744,11 +752,15 @@ impl AppService {
             Ok((pid.clone(), peer, locator))
         })?;
         if grant.is_none() {
-            self.inner.tailremote_bridges.clear_peer(&profile, &peer);
+            self.inner
+                .mesh
+                .tailremote_bridges()
+                .clear_peer(&profile, &peer);
             if !locator.is_empty()
                 && let Some(net) = self
                     .inner
                     .mesh
+                    .controller()
                     .snapshot()
                     .networks
                     .into_iter()
@@ -756,13 +768,17 @@ impl AppService {
             {
                 for p in net.peers {
                     if p.id != peer && p.addresses.iter().any(|a| locator.contains(a)) {
-                        self.inner.tailremote_bridges.clear_peer(&profile, &p.id);
+                        self.inner
+                            .mesh
+                            .tailremote_bridges()
+                            .clear_peer(&profile, &p.id);
                     }
                 }
             }
         }
         self.inner
-            .mesh_trust
+            .mesh
+            .trust()
             .queue
             .lock()
             .pending
@@ -771,7 +787,7 @@ impl AppService {
     }
 
     pub(in crate::service) fn invalidate_trust(&self, profile: &str) -> Result<()> {
-        let state = &self.inner.mesh_trust;
+        let state = &self.inner.mesh.trust();
         state.queue.lock().cancel(profile);
         if !state.vault.read().records.networks.contains_key(profile) {
             return Ok(());
@@ -787,8 +803,14 @@ impl AppService {
     }
 
     pub(in crate::service) fn refresh_trust(&self) {
-        let state = &self.inner.mesh_trust;
-        let live = |id: &str, g: u64| self.inner.mesh.trust_session(id).is_some_and(|s| s.0 == g);
+        let state = &self.inner.mesh.trust();
+        let live = |id: &str, g: u64| {
+            self.inner
+                .mesh
+                .controller()
+                .trust_session(id)
+                .is_some_and(|s| s.0 == g)
+        };
         {
             let mut q = state.queue.lock();
             q.windows
@@ -813,6 +835,7 @@ impl AppService {
             let changed = self
                 .inner
                 .mesh
+                .controller()
                 .profile(&id)
                 .and_then(|p| profile_stamp(&p))
                 .ok()

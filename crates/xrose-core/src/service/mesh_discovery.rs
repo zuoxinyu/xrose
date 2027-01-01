@@ -181,7 +181,7 @@ fn current(
     local: Bind,
     remote: IpAddr,
 ) -> Option<crate::mesh::MeshProfileView> {
-    let mesh = inner.mesh.snapshot();
+    let mesh = inner.mesh.controller().snapshot();
     let net = match local.1 {
         Some(generation) if generation == session.generation => {
             network_for(&mesh, local.0, remote)?
@@ -201,8 +201,7 @@ fn current(
 
 fn hello(inner: &Inner, p: &crate::mesh::MeshProfileView) -> Hello {
     let mut hello = Hello::local(p.advertised_subnets.clone());
-    {
-        let tr = inner.tailremote.read();
+    inner.mesh.with_tailremote_read(|tr| {
         if tr.running && (tr.url.is_some() || tr.direct_enabled) {
             let port = tr.port.unwrap_or(if tr.direct_enabled {
                 crate::tailremote::DEFAULT_DIRECT_PORT
@@ -215,7 +214,7 @@ fn hello(inner: &Inner, p: &crate::mesh::MeshProfileView) -> Hello {
                 hello.tailremote_direct = direct;
             }
         }
-    }
+    });
     hello
 }
 
@@ -232,18 +231,23 @@ async fn incoming(
             return;
         }
         let auth = sync::accept_relay(&mut s, |user, password| {
-            inner.mesh.relay_session(user, password)
+            inner.mesh.controller().relay_session(user, password)
         });
         let Ok(Ok(session)) = timeout_at(deadline, auth).await else {
             return;
         };
         session
     } else {
-        let mesh = inner.mesh.snapshot();
+        let mesh = inner.mesh.controller().snapshot();
         let Some(n) = network_for(&mesh, local.0, remote) else {
             return;
         };
-        let Some(session) = inner.mesh.discovery_sessions().remove(&n.profile_id) else {
+        let Some(session) = inner
+            .mesh
+            .controller()
+            .discovery_sessions()
+            .remove(&n.profile_id)
+        else {
             return;
         };
         if local.1 != Some(session.generation) {
@@ -260,7 +264,11 @@ async fn incoming(
             return;
         };
         if let sync::Command::Trust { pairing } = command {
-            if inner.mesh.trust_session(&session.profile).map(|(g, _)| g)
+            if inner
+                .mesh
+                .controller()
+                .trust_session(&session.profile)
+                .map(|(g, _)| g)
                 != Some(session.generation)
             {
                 return;
@@ -275,7 +283,8 @@ async fn incoming(
         let offer = || {
             current(&inner, &session, local, remote)?;
             inner
-                .mesh_sync
+                .mesh
+                .sync()
                 .offer
                 .lock()
                 .as_ref()
@@ -310,17 +319,17 @@ fn listen(listener: TcpListener, local: Bind, weak: Weak<Inner>) -> JoinHandle<(
 
 impl AppService {
     pub(super) fn sync_target(&self, profile: &str, peer: &str) -> Result<Target> {
-        let sessions = self.inner.mesh.discovery_sessions();
-        let wanted = targets(&self.inner.mesh.snapshot(), &sessions);
-        let known = self.inner.mesh_sync.discovered.read();
+        let sessions = self.inner.mesh.controller().discovery_sessions();
+        let wanted = targets(&self.inner.mesh.controller().snapshot(), &sessions);
+        let known = self.inner.mesh.sync().discovered.read();
         wanted
             .into_iter()
             .find(|t| t.profile == profile && t.peer == peer && known.contains_key(t))
             .ok_or_else(|| Error::other("设备已离线或尚未发现 Xrose，请重新选择"))
     }
     pub(super) fn annotate_peers(&self, mesh: &mut MeshSnapshot) {
-        let sessions = self.inner.mesh.discovery_sessions();
-        let known = self.inner.mesh_sync.discovered.read();
+        let sessions = self.inner.mesh.controller().discovery_sessions();
+        let known = self.inner.mesh.sync().discovered.read();
         let mut found = BTreeMap::new();
         if !known.is_empty() {
             for target in targets(mesh, &sessions) {
@@ -346,7 +355,7 @@ impl AppService {
             .ok()
             .and_then(|listener| {
                 listener.set_nonblocking(true).ok()?;
-                self.inner.mesh.sync_port.store(
+                self.inner.mesh.controller().sync_port.store(
                     listener.local_addr().ok()?.port(),
                     std::sync::atomic::Ordering::Release,
                 );
@@ -362,8 +371,8 @@ impl AppService {
             let mut failed = BTreeSet::new();
             loop {
                 let Some(inner) = weak.upgrade() else { break };
-                let sessions = inner.mesh.discovery_sessions();
-                let mesh = inner.mesh.snapshot();
+                let sessions = inner.mesh.controller().discovery_sessions();
+                let mesh = inner.mesh.controller().snapshot();
                 let wanted = targets(&mesh, &sessions);
                 let binds = binds(&mesh, &sessions);
                 // Drain a retired listener before binding the same address for its successor.
@@ -392,6 +401,7 @@ impl AppService {
                             {
                                 inner
                                     .mesh
+                                    .controller()
                                     .sync_port
                                     .store(addr.port(), std::sync::atomic::Ordering::Release);
                             }
@@ -407,7 +417,7 @@ impl AppService {
                 }
                 while let Some(Ok((key, answer))) = probes.try_join_next() {
                     if wanted.contains(&key) {
-                        let mut cache = inner.mesh_sync.discovered.write();
+                        let mut cache = inner.mesh.sync().discovered.write();
                         if let Some(hello) = answer {
                             cache.insert(key, hello);
                         } else {
@@ -416,12 +426,13 @@ impl AppService {
                     }
                 }
                 inner
-                    .mesh_sync
+                    .mesh
+                    .sync()
                     .discovered
                     .write()
                     .retain(|k, _| wanted.contains(k));
                 retry.retain(|k, _| wanted.contains(k));
-                inner.mesh_sync.expire_shares(&sessions);
+                inner.mesh.sync().expire_shares(&sessions);
                 let now = Instant::now();
                 let mut due: Vec<_> = wanted
                     .into_iter()

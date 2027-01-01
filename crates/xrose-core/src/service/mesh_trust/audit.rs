@@ -65,7 +65,7 @@ fn persist(path: &Path, events: Vec<Option<Event>>) -> Result<()> {
 
 impl AppService {
     fn enqueue_audit(&self, event: Option<Event>) {
-        let sender = self.inner.mesh_trust.audit.tx.get_or_init(|| {
+        let sender = self.inner.mesh.trust().audit.tx.get_or_init(|| {
             let (tx, mut rx) = mpsc::channel(128);
             let paths = self.inner.paths.clone();
             self.spawn(async move {

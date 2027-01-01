@@ -77,8 +77,8 @@ impl AppService {
         if host_captures_system(model, settings)
             && self
                 .inner
-                .mesh_gateways
-                .lock()
+                .mesh
+                .lock_gateways()
                 .await
                 .values()
                 .any(|g| g.settings.core == CoreKind::Xray)
@@ -91,11 +91,10 @@ impl AppService {
     }
 
     pub(super) fn refresh_exit_gateway_status(&self) {
-        let Ok(gateways) = self.inner.mesh_gateways.try_lock() else {
+        let Some(gateways) = self.inner.mesh.try_lock_gateways() else {
             return;
         };
-        {
-            let mut errors = self.inner.mesh_connection_errors.write();
+        self.inner.mesh.with_connection_errors_mut(|errors| {
             for (id, gateway) in gateways.iter() {
                 if gateway.core.state().phase == ProcessPhase::Failed {
                     errors.insert(
@@ -110,7 +109,7 @@ impl AppService {
                     errors.remove(id);
                 }
             }
-        }
+        });
         self.publish_mesh_view();
     }
 
@@ -123,8 +122,8 @@ impl AppService {
             let gateway_id = format!("mesh-exit-{}", profile.id);
             if self
                 .inner
-                .mesh_gateways
-                .lock()
+                .mesh
+                .lock_gateways()
                 .await
                 .values()
                 .any(|g| references_gateway(&g.model, &gateway_id))
@@ -142,9 +141,12 @@ impl AppService {
         op: &OpGuard,
         profile: &MeshProfile,
     ) -> Result<()> {
-        let mut gateways = self.inner.mesh_gateways.lock().await;
+        let mut gateways = self.inner.mesh.lock_gateways().await;
         if !profile.advertise_exit_node || profile.exit_routing != ExitRoutingMode::Rules {
-            self.inner.mesh.set_exit_bridge(&profile.id, None);
+            self.inner
+                .mesh
+                .controller()
+                .set_exit_bridge(&profile.id, None);
             if let Some(gateway) = gateways.remove(&profile.id) {
                 gateway.core.stop(op).await?;
             }
@@ -153,7 +155,7 @@ impl AppService {
         let saved_model = self.model();
         if saved_model.work_mode == WorkMode::Mesh {
             if let Some(target) = &saved_model.mesh_mode.target {
-                let saved_profile = self.inner.mesh.profile(&target.profile_id)?;
+                let saved_profile = self.inner.mesh.controller().profile(&target.profile_id)?;
                 if saved_profile.exit_node != target.address
                     && references_gateway(&saved_model, &target.gateway_id)
                 {
@@ -201,7 +203,10 @@ impl AppService {
                 && !settings.requires_core_restart(&previous.settings, &model)
                 && previous.core.state().phase == ProcessPhase::Running
             {
-                self.inner.mesh.set_exit_bridge(&profile.id, Some(bridge));
+                self.inner
+                    .mesh
+                    .controller()
+                    .set_exit_bridge(&profile.id, Some(bridge));
                 return Ok(());
             }
         }
@@ -226,6 +231,7 @@ impl AppService {
         }
         self.inner
             .mesh
+            .controller()
             .set_exit_bridge(&profile.id, Some(bridge.clone()));
         if new_gateway {
             self.start_exit_node_switch_scheduler(core.clone());
@@ -250,21 +256,20 @@ impl AppService {
         if !force && !self.settings().hot_reload {
             return;
         }
-        self.inner
-            .exit_policy_revision
-            .fetch_add(1, Ordering::AcqRel);
+        self.inner.mesh.bump_exit_policy_revision();
         let Some(op) = self.inner.shell.ops().try_acquire_one(OpKind::ExitPolicy) else {
             return;
         };
         let service = self.clone();
         self.spawn(async move {
             loop {
-                let revision = service.inner.exit_policy_revision.load(Ordering::Acquire);
-                let _operation = service.inner.mesh.operation.lock().await;
-                let snapshot = service.inner.mesh.snapshot();
+                let revision = service.inner.mesh.exit_policy_revision();
+                let _operation = service.inner.mesh.controller().operation.lock().await;
+                let snapshot = service.inner.mesh.controller().snapshot();
                 let profiles: Vec<_> = service
                     .inner
                     .mesh
+                    .controller()
                     .profiles()
                     .iter()
                     .filter(|p| p.advertise_exit_node && p.exit_routing == ExitRoutingMode::Rules)
@@ -284,9 +289,7 @@ impl AppService {
                     }
                 }
                 // Claim release and generation check share the busy gate with producers.
-                if op.release_if(|| {
-                    revision == service.inner.exit_policy_revision.load(Ordering::Acquire)
-                }) {
+                if op.release_if(|| revision == service.inner.mesh.exit_policy_revision()) {
                     break;
                 }
             }
@@ -295,12 +298,12 @@ impl AppService {
 
     pub(super) async fn stop_exit_gateways(&self) {
         let taken = {
-            let mut gateways = self.inner.mesh_gateways.lock().await;
+            let mut gateways = self.inner.mesh.lock_gateways().await;
             std::mem::take(&mut *gateways)
         };
         let mut stops = Vec::with_capacity(taken.len());
         for (id, gateway) in taken {
-            self.inner.mesh.set_exit_bridge(&id, None);
+            self.inner.mesh.controller().set_exit_bridge(&id, None);
             stops.push(async move {
                 let _ = gateway.core.stop_for_shutdown().await;
             });
@@ -309,8 +312,11 @@ impl AppService {
     }
 
     pub(super) async fn stop_exit_gateway(&self, profile_id: &str) {
-        let gateway = self.inner.mesh_gateways.lock().await.remove(profile_id);
-        self.inner.mesh.set_exit_bridge(profile_id, None);
+        let gateway = self.inner.mesh.lock_gateways().await.remove(profile_id);
+        self.inner
+            .mesh
+            .controller()
+            .set_exit_bridge(profile_id, None);
         if let Some(gateway) = gateway {
             let _ = gateway.core.stop_for_shutdown().await;
         }

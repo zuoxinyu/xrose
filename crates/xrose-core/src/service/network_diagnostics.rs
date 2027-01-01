@@ -19,10 +19,17 @@ impl AppService {
                 applied.work_mode == WorkMode::Mesh
                     && applied.mesh_mode.target.as_ref() == Some(target)
             })
-            || !self.inner.mesh.snapshot().networks.iter().any(|network| {
-                network.profile_id == target.profile_id
-                    && network.phase == crate::mesh::MeshPhase::Connected
-            })
+            || !self
+                .inner
+                .mesh
+                .controller()
+                .snapshot()
+                .networks
+                .iter()
+                .any(|network| {
+                    network.profile_id == target.profile_id
+                        && network.phase == crate::mesh::MeshPhase::Connected
+                })
         {
             return Err(Error::config(
                 "组网出口尚未连接或系统流量接管未就绪，请连接后重新诊断",
@@ -45,7 +52,7 @@ impl AppService {
         system::net_diag::collect(
             &self.model(),
             &self.settings(),
-            &self.inner.mesh.snapshot(),
+            &self.inner.mesh.controller().snapshot(),
             &manager,
             &helper,
         )

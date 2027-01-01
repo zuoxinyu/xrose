@@ -388,10 +388,8 @@ impl AppService {
     pub fn mesh_peer_prefill(&self, profile: &str, peer: &str) -> MeshPeerPrefs {
         let mut prefs = self
             .inner
-            .mesh_peer_prefs
-            .read()
-            .get(&peer_pref_key(profile, peer))
-            .cloned()
+            .mesh
+            .with_peer_prefs_read(|map| map.get(&peer_pref_key(profile, peer)).cloned())
             .unwrap_or_default();
         sanitize_prefs(&mut prefs);
         prefs
@@ -403,21 +401,22 @@ impl AppService {
         peer: &str,
         update: impl FnOnce(&mut MeshPeerPrefs),
     ) -> Result<()> {
-        let mut map = self.inner.mesh_peer_prefs.write();
-        let mut next = map.clone();
-        let key = peer_pref_key(profile, peer);
-        let entry = next.entry(key.clone()).or_default();
-        update(entry);
-        sanitize_prefs(entry);
-        if !non_default(entry) {
-            next.remove(&key);
-        }
-        self.inner
-            .store
-            .save_mesh_peer_prefs(&next)
-            .map_err(|_| Error::other("连接偏好未保存，请检查数据目录权限后重试"))?;
-        *map = next;
-        drop(map);
+        self.inner.mesh.with_peer_prefs_mut(|map| {
+            let mut next = map.clone();
+            let key = peer_pref_key(profile, peer);
+            let entry = next.entry(key.clone()).or_default();
+            update(entry);
+            sanitize_prefs(entry);
+            if !non_default(entry) {
+                next.remove(&key);
+            }
+            self.inner
+                .store
+                .save_mesh_peer_prefs(&next)
+                .map_err(|_| Error::other("连接偏好未保存，请检查数据目录权限后重试"))?;
+            *map = next;
+            Ok::<(), Error>(())
+        })?;
         self.publish_mesh_view();
         Ok(())
     }
@@ -445,7 +444,10 @@ impl AppService {
             })?
         };
         self.update_peer_prefs(profile, peer, |entry| entry.tailremote_url = site)?;
-        self.inner.tailremote_bridges.clear_peer(profile, peer);
+        self.inner
+            .mesh
+            .tailremote_bridges()
+            .clear_peer(profile, peer);
         Ok(())
     }
 
@@ -454,22 +456,23 @@ impl AppService {
         let session = self
             .inner
             .mesh
+            .controller()
             .trust_session(profile)
             .ok_or_else(unavailable)?;
-        let mut mesh = self.inner.mesh.snapshot();
+        let mut mesh = self.inner.mesh.controller().snapshot();
         self.annotate_peers(&mut mesh);
         let prefs = self.mesh_peer_prefill(profile, peer);
         if self
             .inner
             .shutting_down
             .load(std::sync::atomic::Ordering::Acquire)
-            || self.inner.mesh.trust_session(profile).as_ref() != Some(&session)
+            || self.inner.mesh.controller().trust_session(profile).as_ref() != Some(&session)
         {
             return Err(unavailable());
         }
         resolve_binding(
             &mesh,
-            &self.inner.mesh_trust.devices_for_mesh(&mesh),
+            &self.inner.mesh.trust().devices_for_mesh(&mesh),
             profile,
             peer,
             session,
@@ -553,7 +556,7 @@ impl AppService {
         self.spawn(async move {
             let _op = _op;
             let status = crate::tailremote::query_status(&service.inner.paths).await;
-            *service.inner.tailremote.write() = status;
+            service.inner.mesh.set_tailremote(status);
             service.publish_mesh_view();
         });
     }
@@ -584,7 +587,7 @@ impl AppService {
             match result {
                 Ok(()) => {
                     let status = crate::tailremote::query_status(&service.inner.paths).await;
-                    *service.inner.tailremote.write() = status;
+                    service.inner.mesh.set_tailremote(status);
                     service.publish_mesh_view();
                     handle.complete("TailRemote 安装完成", None);
                     service.notify(ToastLevel::Success, "TailRemote 组件已安装并校验");
@@ -619,8 +622,9 @@ impl AppService {
             .and_then(|r| r);
             match res {
                 Ok(()) => {
-                    *service.inner.tailremote.write() =
-                        crate::tailremote::query_status(&service.inner.paths).await;
+                    service.inner.mesh.set_tailremote(
+                        crate::tailremote::query_status(&service.inner.paths).await,
+                    );
                     service.publish_mesh_view();
                     service.toast(ToastLevel::Success, "已卸载托管的 TailRemote 组件");
                 }
@@ -638,7 +642,7 @@ impl AppService {
             let _op = _op;
             match crate::tailremote::start_host(&service.inner.paths).await {
                 Ok(status) => {
-                    *service.inner.tailremote.write() = status;
+                    service.inner.mesh.set_tailremote(status);
                     service.publish_mesh_view();
                     service.toast(
                         ToastLevel::Info,
@@ -659,7 +663,7 @@ impl AppService {
             let _op = _op;
             match crate::tailremote::stop_host(&service.inner.paths).await {
                 Ok(status) => {
-                    *service.inner.tailremote.write() = status;
+                    service.inner.mesh.set_tailremote(status);
                     service.publish_mesh_view();
                     service.toast(
                         ToastLevel::Info,
@@ -712,28 +716,36 @@ impl AppService {
             let session = self
                 .inner
                 .mesh
+                .controller()
                 .discovery_sessions()
                 .remove(&profile)
                 .filter(|session| session.generation == binding.session.0)
                 .ok_or_else(|| Error::other("组网连接已变化，请重新选择目标设备"))?;
             let valid = move || {
                 weak.upgrade().is_some_and(|inner| {
-                    inner.mesh.snapshot().networks.iter().any(|net| {
-                        net.profile_id == profile
-                            && net.phase == MeshPhase::Connected
-                            && net.peers.iter().any(|p| {
-                                p.online
-                                    && p.id == peer
-                                    && p.addresses
-                                        .iter()
-                                        .any(|s| s.parse::<IpAddr>() == Ok(addr.ip()))
-                            })
-                    })
+                    inner
+                        .mesh
+                        .controller()
+                        .snapshot()
+                        .networks
+                        .iter()
+                        .any(|net| {
+                            net.profile_id == profile
+                                && net.phase == MeshPhase::Connected
+                                && net.peers.iter().any(|p| {
+                                    p.online
+                                        && p.id == peer
+                                        && p.addresses
+                                            .iter()
+                                            .any(|s| s.parse::<IpAddr>() == Ok(addr.ip()))
+                                })
+                        })
                 })
             };
             let port = self
                 .inner
-                .tailremote_bridges
+                .mesh
+                .tailremote_bridges()
                 .ensure_bridge(session, &binding.peer, addr, &binding.destination, valid)
                 .await?;
             format!("http://127.0.0.1:{port}")
@@ -748,8 +760,8 @@ impl AppService {
     }
 
     pub fn mesh_wake_peer(&self, profile_id: &str, peer_id: &str) {
-        let mesh = self.inner.mesh.snapshot();
-        let trust = self.inner.mesh_trust.devices_for_mesh(&mesh);
+        let mesh = self.inner.mesh.controller().snapshot();
+        let trust = self.inner.mesh.trust().devices_for_mesh(&mesh);
         if let Err(err) = external_records(&trust, profile_id, peer_id, None) {
             self.toast(ToastLevel::Error, err.to_string());
             return;
@@ -790,12 +802,11 @@ impl AppService {
     /// The dashboard needs only the presence of preferences. Fetch the
     /// editable values locally when the user opens the respective dialog.
     pub(super) fn peer_prefs_snapshot(&self) -> PeerPrefs {
-        self.inner
-            .mesh_peer_prefs
-            .read()
-            .keys()
-            .map(|key| (key.clone(), MeshPeerPrefs::default()))
-            .collect()
+        self.inner.mesh.with_peer_prefs_read(|map| {
+            map.keys()
+                .map(|key| (key.clone(), MeshPeerPrefs::default()))
+                .collect()
+        })
     }
 }
 

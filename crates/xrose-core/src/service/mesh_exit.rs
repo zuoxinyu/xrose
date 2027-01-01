@@ -46,13 +46,14 @@ impl AppService {
         let old = self
             .inner
             .mesh
+            .controller()
             .profile(&target.profile_id)
             .map_err(|_| Error::config("所选组网配置不存在，请重新选择"))?;
         if old.advertise_exit_node {
             return Err(Error::config("同一组网不能同时发布本机出口并使用远端出口"));
         }
 
-        let snapshot = self.inner.mesh.snapshot();
+        let snapshot = self.inner.mesh.controller().snapshot();
         if let Some((profile, peer, address)) = snapshot.exits().find(|(p, peer, addr)| {
             p.id == target.profile_id
                 && (peer.id == target.peer_id
@@ -113,7 +114,10 @@ impl AppService {
                 next.outbound_secret = MeshSecret(uuid::Uuid::new_v4().simple().to_string());
             }
             next.validate()?;
-            self.inner.mesh.save_exit_binding(next.clone())?;
+            self.inner
+                .mesh
+                .controller()
+                .save_exit_binding(next.clone())?;
             crate::mesh::controller::upsert_outbound_without_groups(
                 model,
                 crate::mesh::controller::outbound_node(&next),
@@ -145,10 +149,17 @@ impl AppService {
         };
         self.bump_revisions(&[ConfigSubdomain::Nodes]);
         self.bump_mesh_revision();
-        let active = self.inner.mesh.snapshot().networks.iter().any(|net| {
-            net.profile_id == prepared.next_profile.id
-                && !matches!(net.phase, MeshPhase::Disconnected | MeshPhase::Failed)
-        });
+        let active = self
+            .inner
+            .mesh
+            .controller()
+            .snapshot()
+            .networks
+            .iter()
+            .any(|net| {
+                net.profile_id == prepared.next_profile.id
+                    && !matches!(net.phase, MeshPhase::Disconnected | MeshPhase::Failed)
+            });
         if !active {
             return;
         }
@@ -170,9 +181,9 @@ impl AppService {
         let service = self.clone();
         self.spawn(async move {
             let _op = op;
-            let _guard = service.inner.mesh.operation.lock().await;
+            let _guard = service.inner.mesh.controller().operation.lock().await;
             let network = service.resource_network();
-            let mesh = &service.inner.mesh;
+            let mesh = &service.inner.mesh.controller();
             let provider = prepared.old_profile.provider;
             let peer_id = prepared.peer_id.as_str();
             let result: Result<()> = async {
@@ -242,7 +253,7 @@ impl AppService {
         let active_profile = self.active_profile_id();
         let service = self.clone();
         self.spawn(async move {
-            let _guard = service.inner.mesh.operation.lock().await;
+            let _guard = service.inner.mesh.controller().operation.lock().await;
             let result = service
                 .switch_mesh_exit(&profile_id, &peer_id, &group_id, active_profile.as_deref())
                 .await;
@@ -264,7 +275,7 @@ impl AppService {
         active: Option<&str>,
     ) -> Result<()> {
         let active = active.ok_or_else(|| Error::config("请先选择代理配置"))?;
-        let mesh = &self.inner.mesh;
+        let mesh = &self.inner.mesh.controller();
         mesh.refresh().await?;
         let snapshot = mesh.snapshot();
         let old = mesh.profile(profile_id)?;
@@ -462,7 +473,7 @@ mod tests {
         let r1_id = r1.id.clone();
         service.upsert_rule_in_group(r1, None).unwrap();
 
-        let saved_ts = service.inner.mesh.profile(&ts_id).unwrap();
+        let saved_ts = service.inner.mesh.controller().profile(&ts_id).unwrap();
         assert_eq!(saved_ts.exit_node, "100.64.0.11");
         assert!(saved_ts.outbound_port >= 1024);
         assert!(!saved_ts.outbound_secret.0.is_empty());
@@ -484,7 +495,13 @@ mod tests {
         let r2_id = r2.id.clone();
         service.upsert_rule_in_group(r2, None).unwrap();
         assert_eq!(
-            service.inner.mesh.profile(&ts_id).unwrap().outbound_port,
+            service
+                .inner
+                .mesh
+                .controller()
+                .profile(&ts_id)
+                .unwrap()
+                .outbound_port,
             first_port
         );
 
@@ -504,7 +521,13 @@ mod tests {
         let r4 = RouteRule::new("工作室 NAS", m4, RouteAction::mesh_via(studio));
         service.upsert_rule_in_group(r4, None).unwrap();
         assert_eq!(
-            service.inner.mesh.profile(&et_id).unwrap().exit_node,
+            service
+                .inner
+                .mesh
+                .controller()
+                .profile(&et_id)
+                .unwrap()
+                .exit_node,
             "10.144.0.11"
         );
 
@@ -595,7 +618,13 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            service.inner.mesh.profile(&ts_id).unwrap().exit_node,
+            service
+                .inner
+                .mesh
+                .controller()
+                .profile(&ts_id)
+                .unwrap()
+                .exit_node,
             "100.64.0.12"
         );
 
@@ -626,7 +655,7 @@ mod tests {
             ..Default::default()
         };
         let id = service.save_mesh_profile(profile.clone()).unwrap();
-        service.inner.mesh.set_trust_test_session(
+        service.inner.mesh.controller().set_trust_test_session(
             crate::mesh::MeshRuntimeView {
                 profile_id: id.clone(),
                 provider: MeshProvider::EasyTier,
@@ -661,15 +690,26 @@ mod tests {
         assert_eq!(prepared.next_profile.exit_node, "192.0.2.8");
         assert!(prepared.next_profile.outbound_port >= 1024);
         assert_eq!(
-            service.inner.mesh.profile(&id).unwrap().exit_node,
+            service
+                .inner
+                .mesh
+                .controller()
+                .profile(&id)
+                .unwrap()
+                .exit_node,
             "192.0.2.8"
         );
         assert!(model.node(&format!("mesh-exit-{id}")).is_some());
 
         // Unrelated connection edits must still be blocked while connected.
-        let mut mutated = service.inner.mesh.profile(&id).unwrap();
+        let mut mutated = service.inner.mesh.controller().profile(&id).unwrap();
         mutated.network_name = "changed-while-connected".into();
-        let err = service.inner.mesh.save_exit_binding(mutated).unwrap_err();
+        let err = service
+            .inner
+            .mesh
+            .controller()
+            .save_exit_binding(mutated)
+            .unwrap_err();
         assert!(err.to_string().contains("请先断开组网"));
     }
 }

@@ -203,6 +203,7 @@ impl AppService {
         let result = self
             .inner
             .mesh
+            .controller()
             .install_with_progress(&self.resource_network(), &cancel, |done, total, speed| {
                 handle.set_detail("正在下载并校验 SHA-256…");
                 handle.set_progress(done, total, speed);
@@ -284,10 +285,11 @@ impl AppService {
         let generation = self
             .inner
             .mesh
+            .controller()
             .discovery_sessions()
             .get(profile)?
             .generation;
-        let view = self.inner.mesh.snapshot();
+        let view = self.inner.mesh.controller().snapshot();
         let n = view.networks.iter().find(|n| {
             n.profile_id == profile
                 && n.provider == MeshProvider::Tailscale
@@ -300,7 +302,7 @@ impl AppService {
         {
             return None;
         }
-        let trust = self.inner.mesh_trust.devices();
+        let trust = self.inner.mesh.trust().devices();
         if trust.error.is_some()
             || trust
                 .devices
@@ -331,7 +333,8 @@ impl AppService {
         if crate::mesh::inbox::controlled_available()
             && self
                 .inner
-                .mesh_trust
+                .mesh
+                .trust()
                 .devices()
                 .devices
                 .iter()
@@ -377,7 +380,7 @@ impl AppService {
                 names.push(name.to_owned());
             }
         }
-        let mesh = self.inner.mesh.snapshot();
+        let mesh = self.inner.mesh.controller().snapshot();
         let peer_name = mesh
             .networks
             .iter()
@@ -429,6 +432,7 @@ impl AppService {
                 service
                     .inner
                     .mesh
+                    .controller()
                     .send_taildrop(&profile_id, &transfer_id, &peer_id, files)
                     .await
             };
@@ -468,6 +472,7 @@ impl AppService {
             let _ = service
                 .inner
                 .mesh
+                .controller()
                 .cancel_taildrop_send(&profile_id, &transfer_id)
                 .await;
         });
@@ -482,6 +487,7 @@ impl AppService {
             if let Err(err) = service
                 .inner
                 .mesh
+                .controller()
                 .cancel_taildrop_receive(&profile_id, &sender_id, &file_name)
                 .await
             {
@@ -494,7 +500,13 @@ impl AppService {
         let service = self.clone();
         let profile_id = profile_id.to_owned();
         self.spawn(async move {
-            if let Err(err) = service.inner.mesh.mark_taildrop_read(&profile_id).await {
+            if let Err(err) = service
+                .inner
+                .mesh
+                .controller()
+                .mark_taildrop_read(&profile_id)
+                .await
+            {
                 service.toast(ToastLevel::Error, err.to_string());
             }
         });
@@ -506,7 +518,7 @@ impl AppService {
         let mut completed = 0usize;
         let now_instant = Instant::now();
         let now_ts = super::now_unix();
-        let mut tracker = self.inner.taildrop_tracker.lock();
+        let mut tracker = self.inner.mesh.lock_taildrop_tracker();
 
         let connected_ts: HashSet<String> = networks
             .iter()

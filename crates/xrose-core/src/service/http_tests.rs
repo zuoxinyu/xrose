@@ -61,7 +61,7 @@ impl AppService {
                 let _mesh_guard = if matches!(target, HttpTestTarget::MeshExit { .. })
                     || route.uses_mesh_gateway()
                 {
-                    Some(service.inner.mesh.operation.lock().await)
+                    Some(service.inner.mesh.controller().operation.lock().await)
                 } else {
                     None
                 };
@@ -117,7 +117,7 @@ impl AppService {
 
     fn all_exit_targets(&self) -> Vec<HttpTestTarget> {
         let model = self.model();
-        let mesh = self.inner.mesh.snapshot();
+        let mesh = self.inner.mesh.controller().snapshot();
         let core = self.settings().core;
         let mut targets = vec![HttpTestTarget::Direct];
         targets.extend(
@@ -280,7 +280,7 @@ impl AppService {
                         let _mesh_guard = if matches!(target, HttpTestTarget::MeshExit { .. })
                             || route.uses_mesh_gateway()
                         {
-                            Some(service.inner.mesh.operation.lock().await)
+                            Some(service.inner.mesh.controller().operation.lock().await)
                         } else {
                             None
                         };
@@ -401,7 +401,7 @@ impl AppService {
                         let _mesh_guard = if matches!(target, HttpTestTarget::MeshExit { .. })
                             || route.uses_mesh_gateway()
                         {
-                            Some(service.inner.mesh.operation.lock().await)
+                            Some(service.inner.mesh.controller().operation.lock().await)
                         } else {
                             None
                         };
@@ -520,7 +520,7 @@ impl AppService {
         let profile = gateway_id
             .strip_prefix("mesh-exit-")
             .ok_or_else(|| Error::config("无效的组网出口网关标识"))?;
-        let snapshot = self.inner.mesh.snapshot();
+        let snapshot = self.inner.mesh.controller().snapshot();
         let peer = snapshot
             .exits()
             .find(|(p, peer, address)| {
@@ -529,12 +529,13 @@ impl AppService {
                     && self
                         .inner
                         .mesh
+                        .controller()
                         .profile(profile)
                         .is_ok_and(|p| p.exit_node == address.to_string())
             })
             .map(|(_, peer, _)| peer.id.clone())
             .ok_or_else(|| Error::config("请先选择并连接组网出口，再进行 HTTP 测速"))?;
-        let saved = self.inner.mesh.profile(profile)?;
+        let saved = self.inner.mesh.controller().profile(profile)?;
         connected_mesh_node(
             &saved,
             &snapshot,
@@ -582,8 +583,8 @@ impl AppService {
                 Ok(ProbeRoute::Hops(vec![node]))
             }
             HttpTestTarget::MeshExit { profile, peer } => {
-                let snapshot = self.inner.mesh.snapshot();
-                let saved = self.inner.mesh.profile(profile)?;
+                let snapshot = self.inner.mesh.controller().snapshot();
+                let saved = self.inner.mesh.controller().profile(profile)?;
                 connected_mesh_node(
                     &saved,
                     &snapshot,

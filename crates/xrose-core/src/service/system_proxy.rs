@@ -70,7 +70,7 @@ impl AppService {
         if !self.is_running()
             || self.inner.last_start_failed.load(Ordering::Relaxed)
             || self.model().work_mode == WorkMode::Mesh
-            || self.inner.mesh_proxy_suspended.load(Ordering::Acquire)
+            || self.inner.mesh.is_proxy_suspended()
             || self.inner.paths.proxy_snapshot().exists()
         {
             return;
@@ -108,9 +108,7 @@ impl AppService {
     }
 
     pub fn reapply_system_proxy(&self) {
-        if self.model().work_mode == WorkMode::Mesh
-            || self.inner.mesh_proxy_suspended.load(Ordering::Acquire)
-        {
+        if self.model().work_mode == WorkMode::Mesh || self.inner.mesh.is_proxy_suspended() {
             return;
         }
         let settings_enabled = self.settings().system_proxy;
@@ -133,9 +131,7 @@ impl AppService {
     }
 
     pub(super) async fn suspend_proxy_for_mesh(&self) -> Result<()> {
-        self.inner
-            .mesh_proxy_suspended
-            .store(true, Ordering::Release);
+        self.inner.mesh.set_proxy_suspended(true);
         if self.settings().system_proxy || self.inner.paths.proxy_snapshot().exists() {
             self.set_system_proxy(false);
             self.inner.shell.ops().wait_idle(&[OpKind::Proxy]).await;
@@ -153,10 +149,7 @@ impl AppService {
             return self.suspend_proxy_for_mesh().await;
         }
         self.restore_mesh_split_target(op).await?;
-        let suspended = self
-            .inner
-            .mesh_proxy_suspended
-            .swap(false, Ordering::AcqRel);
+        let suspended = self.inner.mesh.swap_proxy_suspended(false);
         if suspended && self.settings().system_proxy {
             self.set_system_proxy(true);
         } else {
@@ -299,7 +292,7 @@ impl AppService {
     }
 
     fn record_proxy_state(&self, enabled: bool, _change: Option<Change>) {
-        if self.inner.mesh_proxy_suspended.load(Ordering::Acquire) {
+        if self.inner.mesh.is_proxy_suspended() {
             return;
         }
         let update_resume = matches!(

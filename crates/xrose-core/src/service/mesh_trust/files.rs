@@ -99,7 +99,7 @@ impl AppService {
     fn taildrop_session(&self, s: &Session) -> Result<String> {
         supported()?;
         let fresh = self.trust_context(&s.profile, Some(s.generation))?;
-        if self.inner.mesh.profile(&s.profile)?.provider != MeshProvider::Tailscale
+        if self.inner.mesh.controller().profile(&s.profile)?.provider != MeshProvider::Tailscale
             || fresh.locator != s.locator
             || fresh.locator.len() != 1
         {
@@ -112,7 +112,7 @@ impl AppService {
         {
             return Err(denied());
         }
-        let snapshot = self.inner.mesh.snapshot();
+        let snapshot = self.inner.mesh.controller().snapshot();
         let net = snapshot
             .networks
             .iter()
@@ -133,10 +133,11 @@ impl AppService {
         let destination = self
             .inner
             .mesh
+            .controller()
             .profile(&s.profile)?
             .tailscale
             .effective_taildrop_directory(&self.inner.paths);
-        let snapshot = self.inner.mesh.snapshot();
+        let snapshot = self.inner.mesh.controller().snapshot();
         let shown = snapshot
             .networks
             .iter()
@@ -159,7 +160,8 @@ impl AppService {
             let s = service.trust_context(&profile, None)?;
             let c = service
                 .inner
-                .mesh_trust
+                .mesh
+                .trust()
                 .contact(Some(&profile), |_, d| d.peer == peer)?;
             let task = service.inner.shell.tasks().start(
                 TaskKind::TaildropSend,
@@ -220,7 +222,11 @@ impl AppService {
         let (ctx, pinned, local) = (s.clone(), c.device.peer.clone(), binding.clone());
         let selected = self
             .trust_blocking(move |service| {
-                Client::connect(&service.inner.mesh, &ctx.profile, ctx.generation)?;
+                Client::connect(
+                    service.inner.mesh.controller(),
+                    &ctx.profile,
+                    ctx.generation,
+                )?;
                 Selection::for_request(request_id, local, &pinned, &identity.node, files)
             })
             .await?;
@@ -252,7 +258,11 @@ impl AppService {
         // A cancelled async owner drops both the stop guard and the digest receiver.
         // A blocking worker can then neither send new chunks nor acknowledge FileDone.
         let transfer = self.trust_blocking(move |service| {
-            let mut client = Client::connect(&service.inner.mesh, &ctx.profile, ctx.generation)?;
+            let mut client = Client::connect(
+                service.inner.mesh.controller(),
+                &ctx.profile,
+                ctx.generation,
+            )?;
             let mut started = false;
             selected.send(
                 &mut client,
@@ -373,7 +383,11 @@ impl AppService {
         let (ctx, dir, owner) = (s.clone(), destination.clone(), c.clone());
         let directory = self
             .trust_blocking(move |service| {
-                Client::connect(&service.inner.mesh, &ctx.profile, ctx.generation)?;
+                Client::connect(
+                    service.inner.mesh.controller(),
+                    &ctx.profile,
+                    ctx.generation,
+                )?;
                 if service.file_destination(&ctx)? != dir {
                     return Err(denied());
                 }
@@ -436,8 +450,11 @@ impl AppService {
                     let (ctx, known) = (s.clone(), seen.clone());
                     let pending = self
                         .trust_blocking(move |service| {
-                            let mut client =
-                                Client::connect(&service.inner.mesh, &ctx.profile, ctx.generation)?;
+                            let mut client = Client::connect(
+                                service.inner.mesh.controller(),
+                                &ctx.profile,
+                                ctx.generation,
+                            )?;
                             client
                                 .list()?
                                 .into_iter()
@@ -463,14 +480,17 @@ impl AppService {
                     (s.clone(), c.clone(), destination.clone(), stopped.clone());
                 task.set_detail("正在保存已核验的文件…");
                 self.trust_blocking(move |service| {
-                    let mut client =
-                        Client::connect(&service.inner.mesh, &ctx.profile, ctx.generation)?;
+                    let mut client = Client::connect(
+                        service.inner.mesh.controller(),
+                        &ctx.profile,
+                        ctx.generation,
+                    )?;
                     for release in releases {
                         if stop.is_cancelled() {
                             return Err(denied());
                         }
                         let saved = release.deliver(&mut client, &directory, || {
-                            let guard = service.inner.mesh_trust.delivery_guard.read();
+                            let guard = service.inner.mesh.trust().delivery_guard.read();
                             service.check_file_peer(&ctx, &contact, false)?;
                             if stop.is_cancelled()
                                 || service.file_destination(&ctx)? != path
@@ -523,8 +543,11 @@ impl AppService {
             let ctx = s.clone();
             let files = service
                 .trust_blocking(move |service| {
-                    let mut client =
-                        Client::connect(&service.inner.mesh, &ctx.profile, ctx.generation)?;
+                    let mut client = Client::connect(
+                        service.inner.mesh.controller(),
+                        &ctx.profile,
+                        ctx.generation,
+                    )?;
                     client
                         .list()?
                         .into_iter()
@@ -565,7 +588,11 @@ impl AppService {
         let start_by = Instant::now() + Duration::from_secs(30);
         let ctx = s.clone();
         self.trust_blocking(move |service| {
-            let mut client = Client::connect(&service.inner.mesh, &ctx.profile, ctx.generation)?;
+            let mut client = Client::connect(
+                service.inner.mesh.controller(),
+                &ctx.profile,
+                ctx.generation,
+            )?;
             service.taildrop_session(&ctx)?;
             if Instant::now() >= start_by {
                 return Err(denied());
@@ -580,7 +607,7 @@ impl AppService {
             let name = file.name.clone();
             let release = client.manual_release(file, name)?;
             let saved = release.deliver(&mut client, &directory, || {
-                let guard = service.inner.mesh_trust.delivery_guard.read();
+                let guard = service.inner.mesh.trust().delivery_guard.read();
                 if service.file_destination(&ctx)? != path {
                     return Err(denied());
                 }

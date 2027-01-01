@@ -16,6 +16,7 @@ mod mesh_mode;
 #[cfg(test)]
 mod mesh_mode_tests;
 mod mesh_reconnect;
+mod mesh_service;
 pub mod mesh_sync;
 mod mesh_tools;
 pub use mesh_tools::MeshLaunchTarget;
@@ -46,7 +47,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Once};
 
-use parking_lot::{Mutex, RwLock};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tokio::runtime::Runtime;
 
@@ -752,23 +753,13 @@ impl Drop for ServiceRuntime {
 struct Inner {
     app_version: Arc<String>,
     local_binaries: Arc<PublishedCell<BTreeMap<String, crate::core::binary::LocalBinaryStatus>>>,
-    mesh_sync: mesh_sync::SyncState,
-    mesh_trust: mesh_trust::State,
-    mesh: crate::mesh::controller::MeshController,
-    published_mesh: arc_swap::ArcSwap<MeshView>,
-    mesh_reconnect: Mutex<mesh_reconnect::ReconnectState>,
+    mesh: mesh_service::MeshService,
     core_recovery: Mutex<recovery::CoreRecovery>,
     network_recovering: AtomicBool,
-    mesh_connection_errors: RwLock<BTreeMap<String, String>>,
     paths: AppPaths,
     config: config_store::ConfigStore,
     store: Arc<Store>,
     core: Arc<CoreManager>,
-    mesh_client_profile: Mutex<Option<crate::mesh::MeshProfile>>,
-    mesh_gateways: tokio::sync::Mutex<BTreeMap<String, mesh_gateway::ExitGateway>>,
-    mesh_proxy_suspended: AtomicBool,
-    mesh_takeover_requested: AtomicBool,
-    exit_policy_revision: AtomicU64,
     rt: ServiceRuntime,
     shutdown: Once,
     shutting_down: AtomicBool,
@@ -788,10 +779,6 @@ struct Inner {
     startup_started: AtomicBool,
     last_start_failed: AtomicBool,
     failed_proxy_probe: Mutex<Option<tray::ProbeTarget>>,
-    taildrop_tracker: Mutex<tasks::TaildropTracker>,
-    mesh_peer_prefs: RwLock<BTreeMap<String, crate::mesh::MeshPeerPrefs>>,
-    tailremote: RwLock<crate::tailremote::TailRemoteStatus>,
-    tailremote_bridges: mesh_tools::TailRemoteBridgeManager,
 }
 
 /// Cheap to clone; all state lives behind Arc.
@@ -849,17 +836,10 @@ impl AppService {
         }
         let rt = ServiceRuntime::new()?;
 
-        let mesh = crate::mesh::controller::MeshController::new(paths.clone(), store.clone())?;
-        let mesh_peer_prefs = mesh_tools::load_peer_prefs(&store);
-        let mesh_trust = mesh_trust::State::load(&store, &paths);
-        let initial_tailremote = crate::tailremote::TailRemoteStatus {
-            host_supported: crate::tailremote::host_supported(),
-            download_supported: crate::tailremote::release_asset().is_some(),
-            ..Default::default()
-        };
+        let mesh = mesh_service::MeshService::new(&paths, store.clone())?;
         let mut model = model;
         settings.sync_inbounds(&mut model);
-        mesh.sync_outbounds(&mut model);
+        mesh.controller().sync_outbounds(&mut model);
         let telemetry = telemetry::Telemetry::new(settings.traffic_statistics_enabled);
         let rule_set_updates = updates::cached_rule_set_updates(&paths.rule_sets_dir());
         let now = now_unix();
@@ -904,23 +884,13 @@ impl AppService {
         let inner = Arc::new(Inner {
             app_version: Arc::new(APP_VERSION.into()),
             local_binaries: Arc::new(PublishedCell::default()),
-            mesh_sync: Default::default(),
-            mesh_trust,
-            mesh_reconnect: Default::default(),
+            mesh,
             core_recovery: Default::default(),
             network_recovering: AtomicBool::new(false),
-            mesh_connection_errors: Default::default(),
-            mesh,
-            published_mesh: arc_swap::ArcSwap::from_pointee(MeshView::default()),
             paths,
             config,
             store,
             core,
-            mesh_client_profile: Mutex::new(None),
-            mesh_gateways: Default::default(),
-            mesh_proxy_suspended: AtomicBool::new(false),
-            mesh_takeover_requested: AtomicBool::new(false),
-            exit_policy_revision: AtomicU64::new(0),
             rt,
             shutdown: Once::new(),
             shutting_down: AtomicBool::new(false),
@@ -942,10 +912,6 @@ impl AppService {
             startup_started: AtomicBool::new(false),
             last_start_failed: AtomicBool::new(false),
             failed_proxy_probe: Mutex::new(None),
-            taildrop_tracker: Default::default(),
-            mesh_peer_prefs: RwLock::new(mesh_peer_prefs),
-            tailremote: RwLock::new(initial_tailremote),
-            tailremote_bridges: mesh_tools::TailRemoteBridgeManager::default(),
         });
         let service = Self {
             inner: inner.clone(),
@@ -1024,7 +990,7 @@ impl AppService {
     }
 
     pub fn mesh_profiles(&self) -> Vec<crate::mesh::MeshProfile> {
-        (*self.inner.mesh.profiles()).clone()
+        (*self.inner.mesh.controller().profiles()).clone()
     }
 
     pub fn mcp(&self) -> &Arc<crate::mcp::McpEngine> {
@@ -1106,7 +1072,7 @@ impl AppService {
 
     pub(super) fn publish_mesh_view(&self) {
         let privacy_mode = self.settings().privacy_mode;
-        let mut snapshot = self.inner.mesh.snapshot();
+        let mut snapshot = self.inner.mesh.controller().snapshot();
         self.annotate_peers(&mut snapshot);
         let suffixes = snapshot.magic_dns_suffixes();
         let mut exit_node_names = BTreeMap::new();
@@ -1128,13 +1094,13 @@ impl AppService {
                 );
             }
         }
-        let reconnecting = self.inner.mesh_reconnect.lock().pending(&snapshot);
-        let connection_errors = self.inner.mesh_connection_errors.read().clone();
+        let reconnecting = self.inner.mesh.with_reconnect(|r| r.pending(&snapshot));
+        let connection_errors = self.inner.mesh.connection_errors_clone();
         let peer_prefs = self.peer_prefs_snapshot();
-        let tailremote = self.inner.tailremote.read().clone();
+        let tailremote = self.inner.mesh.tailremote_clone();
         let sync = self.sync_view();
         let trust = self.trust_view();
-        self.inner.published_mesh.store(Arc::new(MeshView {
+        self.inner.mesh.store_published(MeshView {
             snapshot,
             exit_node_names,
             peer_prefs,
@@ -1143,7 +1109,7 @@ impl AppService {
             connection_errors,
             sync,
             trust,
-        }));
+        });
     }
 
     pub(super) fn publish_health_views(&self) {
@@ -1180,7 +1146,7 @@ impl AppService {
             }
         };
         UiSnapshot {
-            mesh: self.inner.published_mesh.load_full(),
+            mesh: self.inner.mesh.published_arc(),
             app_version: self.inner.app_version.clone(),
             settings: cfg.settings.clone(),
             model: cfg.model.clone(),
@@ -1601,9 +1567,9 @@ impl AppService {
             self.toast(ToastLevel::Warning, "切换配置前请先停止 core");
             return Err(Error::other("core 正在运行"));
         }
-        self.inner
-            .config
-            .switch_profile(id, |model| self.inner.mesh.sync_outbounds(model))?;
+        self.inner.config.switch_profile(id, |model| {
+            self.inner.mesh.controller().sync_outbounds(model)
+        })?;
         self.inner.validation.write().take();
         self.inner.compiled.write().take();
         self.inner.compiled_json.write().take();
@@ -1626,9 +1592,9 @@ impl AppService {
         if self.is_running() {
             return Err(Error::other("请先停止 core 再新建配置"));
         }
-        self.inner
-            .config
-            .create_profile(name.into(), |model| self.inner.mesh.sync_outbounds(model))?;
+        self.inner.config.create_profile(name.into(), |model| {
+            self.inner.mesh.controller().sync_outbounds(model)
+        })?;
         self.finish_idle_mode_switch();
         self.schedule_exit_gateway_refresh();
         Ok(())
@@ -3705,7 +3671,7 @@ impl AppService {
                 op.add_subkey(OpKind::DownloadTarget(node_id.clone()));
                 service.inner.probes.remove_download(&node_id);
                 let _mesh_guard = if route.uses_mesh_gateway() {
-                    Some(service.inner.mesh.operation.lock().await)
+                    Some(service.inner.mesh.controller().operation.lock().await)
                 } else {
                     None
                 };
@@ -4281,7 +4247,8 @@ impl AppService {
                 service.check_core_release(settings.core, false);
                 service.check_app_release(false);
             }
-            let (ids, missing) = resolve_startup_mesh(&settings, &service.inner.mesh.snapshot());
+            let (ids, missing) =
+                resolve_startup_mesh(&settings, &service.inner.mesh.controller().snapshot());
             for provider in missing {
                 service.notify(
                     ToastLevel::Warning,
@@ -4297,9 +4264,7 @@ impl AppService {
             return;
         }
         if self.model().work_mode == WorkMode::Mesh {
-            self.inner
-                .mesh_takeover_requested
-                .store(true, Ordering::Release);
+            self.inner.mesh.set_takeover_requested(true);
         }
         if self.is_running() {
             return;
@@ -4422,9 +4387,7 @@ impl AppService {
     }
 
     pub fn stop_core(&self) {
-        self.inner
-            .mesh_takeover_requested
-            .store(false, Ordering::Release);
+        self.inner.mesh.set_takeover_requested(false);
         let Some((op, ())) = self
             .inner
             .shell
@@ -4492,7 +4455,7 @@ impl AppService {
             return;
         }
         let core_running = self.is_running();
-        let mesh = self.inner.mesh.snapshot();
+        let mesh = self.inner.mesh.controller().snapshot();
         let mut disconnect_providers = Vec::new();
         let mut any_mesh_active = false;
         for state in &mesh.networks {
@@ -4512,21 +4475,25 @@ impl AppService {
                 any_mesh_active = true;
             }
         }
-        let has_reconnecting = !self.inner.mesh_reconnect.lock().pending(&mesh).is_empty();
+        let has_reconnecting = !self
+            .inner
+            .mesh
+            .with_reconnect(|r| r.pending(&mesh))
+            .is_empty();
         if core_running
             || any_mesh_active
             || has_reconnecting
             || self.inner.core_recovery.lock().pending()
         {
             self.inner.core_recovery.lock().cancel(false);
-            self.inner
-                .mesh_takeover_requested
-                .store(false, Ordering::Release);
+            self.inner.mesh.set_takeover_requested(false);
             for provider in [
                 crate::mesh::MeshProvider::Tailscale,
                 crate::mesh::MeshProvider::EasyTier,
             ] {
-                self.inner.mesh_reconnect.lock().forget_provider(provider);
+                self.inner
+                    .mesh
+                    .with_reconnect(|r| r.forget_provider(provider));
             }
             if has_reconnecting && !core_running && disconnect_providers.is_empty() {
                 return;
@@ -5005,7 +4972,7 @@ impl AppService {
                         {
                             return Err((ToastLevel::Warning, err.to_string()));
                         }
-                        let mesh_profiles = self.inner.mesh.profiles();
+                        let mesh_profiles = self.inner.mesh.controller().profiles();
                         if listeners
                             .iter()
                             .filter_map(|i| i.listen_ports(new.core).ok())
@@ -5798,9 +5765,7 @@ impl AppService {
     async fn prepare_helper_disruption(&self, op: &OpGuard, restore_after: bool) -> bool {
         if !restore_after && self.runtime_uses_tun() && !privilege::is_elevated() {
             self.inner.core_recovery.lock().cancel(false);
-            self.inner
-                .mesh_takeover_requested
-                .store(false, Ordering::Release);
+            self.inner.mesh.set_takeover_requested(false);
         }
         let stopped_core =
             self.is_running() && self.runtime_uses_tun() && !privilege::is_elevated();
@@ -5818,8 +5783,12 @@ impl AppService {
             }
         }
         {
-            let _mesh_op = self.inner.mesh.operation.lock().await;
-            self.inner.mesh.stop_all_for_helper_change().await;
+            let _mesh_op = self.inner.mesh.controller().operation.lock().await;
+            self.inner
+                .mesh
+                .controller()
+                .stop_all_for_helper_change()
+                .await;
         }
         stopped_core
     }
@@ -6466,19 +6435,20 @@ impl AppService {
         for sub in cfg.subscriptions.iter() {
             rules.subscription(sub);
         }
-        self.inner.mesh.add_log_redactions(&mut rules);
-        {
-            let tr = self.inner.tailremote.read();
+        self.inner.mesh.controller().add_log_redactions(&mut rules);
+        self.inner.mesh.with_tailremote_read(|tr| {
             if let Some(url) = &tr.url {
                 rules.url_with_token(url);
             }
             if let Some(url) = &tr.direct_url {
                 rules.url_with_token(url);
             }
-        }
-        for prefs in self.inner.mesh_peer_prefs.read().values() {
-            rules.url_with_token(&prefs.tailremote_url);
-        }
+        });
+        self.inner.mesh.with_peer_prefs_read(|map| {
+            for prefs in map.values() {
+                rules.url_with_token(&prefs.tailremote_url);
+            }
+        });
         rules.secret(&cfg.settings.lan_account.password);
         if let Some((_, secret)) = self.inner.core.vpn_api_endpoint() {
             rules.secret(&secret);
@@ -6840,7 +6810,11 @@ impl AppService {
         old: Option<&crate::mesh::ForwardRule>,
         rule: Option<crate::mesh::ForwardRule>,
     ) -> Result<()> {
-        let (old, next) = self.inner.mesh.forward_edit(profile, old, rule)?;
+        let (old, next) = self
+            .inner
+            .mesh
+            .controller()
+            .forward_edit(profile, old, rule)?;
         if old == next {
             return Ok(());
         }
@@ -6855,10 +6829,11 @@ impl AppService {
         let service = self.clone();
         let profile = profile.to_owned();
         self.spawn(async move {
-            let _guard = service.inner.mesh.operation.lock().await;
+            let _guard = service.inner.mesh.controller().operation.lock().await;
             let result = service
                 .inner
                 .mesh
+                .controller()
                 .apply_forward_edit(&profile, &old, &next)
                 .await;
             drop(op);
@@ -6915,11 +6890,11 @@ impl AppService {
         let auto_reconnect = profile.auto_reconnect;
         let id = {
             let _write_lock = crate::mcp::owner::DirectoryWriteLock::acquire(&self.inner.paths)?;
-            self.inner.mesh.save(profile)?
+            self.inner.mesh.controller().save(profile)?
         };
         self.refresh_trust();
         if !auto_reconnect {
-            self.inner.mesh_reconnect.lock().forget(&id);
+            self.inner.mesh.with_reconnect(|r| r.forget(&id));
         }
         self.commit_model_change_domains(
             &[
@@ -6929,7 +6904,7 @@ impl AppService {
             ],
             |model| {
                 let before = model.clone();
-                self.inner.mesh.sync_outbounds(model);
+                self.inner.mesh.controller().sync_outbounds(model);
                 Ok(*model != before)
             },
         )?;
@@ -6954,11 +6929,13 @@ impl AppService {
         }
         {
             let _write_lock = crate::mcp::owner::DirectoryWriteLock::acquire(&self.inner.paths)?;
-            self.inner.mesh.delete(id)?;
+            self.inner.mesh.controller().delete(id)?;
             self.invalidate_trust(id)?;
         }
-        self.inner.mesh_reconnect.lock().forget(id);
-        self.inner.mesh_connection_errors.write().remove(id);
+        self.inner.mesh.with_reconnect(|r| r.forget(id));
+        self.inner
+            .mesh
+            .with_connection_errors_mut(|errors| errors.remove(id));
         self.commit_model_change_domains(
             &[
                 ConfigSubdomain::Nodes,
@@ -7008,7 +6985,7 @@ impl AppService {
         self.mesh_action("install", String::new(), None);
     }
     pub fn mesh_vpn_portal_client_config(&self, id: &str) -> Result<String> {
-        self.inner.mesh.vpn_portal_client_config(id)
+        self.inner.mesh.controller().vpn_portal_client_config(id)
     }
 
     fn mesh_action(
@@ -7023,41 +7000,50 @@ impl AppService {
         let service = self.clone();
         self.spawn(async move {
             let _op = op;
-            let _operation = service.inner.mesh.operation.lock().await;
+            let _operation = service.inner.mesh.controller().operation.lock().await;
             let result: Result<()> = async {
                 match action {
                     "connect" => {
-                        service.inner.mesh_connection_errors.write().remove(&value);
-                        let profile = service.inner.mesh.profile(&value)?;
-                        service.inner.mesh_reconnect.lock().supersede(
-                            &service.inner.mesh.snapshot(),
-                            profile.provider,
-                            &value,
-                        );
-                        if !service.inner.mesh.snapshot().supported {
+                        service
+                            .inner
+                            .mesh
+                            .with_connection_errors_mut(|errors| errors.remove(&value));
+                        let profile = service.inner.mesh.controller().profile(&value)?;
+                        let snap = service.inner.mesh.controller().snapshot();
+                        service
+                            .inner
+                            .mesh
+                            .with_reconnect(|r| r.supersede(&snap, profile.provider, &value));
+                        if !snap.supported {
                             return Err(Error::other("当前平台不支持组网连接"));
                         }
                         if let Err(error) = service.ensure_helper().await {
                             if service.settings().mesh_startup_profile(profile.provider)
                                 == Some(value.as_str())
                             {
-                                service.inner.mesh_reconnect.lock().remember(
-                                    profile.provider,
-                                    &value,
-                                    profile.auto_reconnect,
-                                );
+                                service.inner.mesh.with_reconnect(|r| {
+                                    r.remember(profile.provider, &value, profile.auto_reconnect);
+                                });
                             }
                             return Err(Error::other(error));
                         }
                         if service.inner.system.helper_needs_update() {
-                            service.inner.mesh.verify_protocol().await?;
+                            service.inner.mesh.controller().verify_protocol().await?;
                         }
-                        if service.inner.mesh.snapshot().profiles.iter().any(|p| {
-                            p.id == value && p.provider == crate::mesh::MeshProvider::Tailscale
-                        }) && crate::mesh::tailscale::verify_binary(
-                            &crate::mesh::tailscale::archive_path(&service.inner.paths),
-                        )
-                        .is_err()
+                        if service
+                            .inner
+                            .mesh
+                            .controller()
+                            .snapshot()
+                            .profiles
+                            .iter()
+                            .any(|p| {
+                                p.id == value && p.provider == crate::mesh::MeshProvider::Tailscale
+                            })
+                            && crate::mesh::tailscale::verify_binary(
+                                &crate::mesh::tailscale::archive_path(&service.inner.paths),
+                            )
+                            .is_err()
                         {
                             service.inner.core.logs().push(
                                 LogStream::App,
@@ -7076,9 +7062,8 @@ impl AppService {
                         }
                         service
                             .inner
-                            .mesh_reconnect
-                            .lock()
-                            .remember(provider, &value, reconnect);
+                            .mesh
+                            .with_reconnect(|r| r.remember(provider, &value, reconnect));
                         return result;
                     }
                     "disconnect" | "logout" => {
@@ -7090,14 +7075,12 @@ impl AppService {
                             .as_ref()
                             .is_some_and(|t| t.provider == provider)
                         {
-                            service
-                                .inner
-                                .mesh_takeover_requested
-                                .store(false, Ordering::Release);
+                            service.inner.mesh.set_takeover_requested(false);
                         }
                         let gateway_profiles: Vec<_> = service
                             .inner
                             .mesh
+                            .controller()
                             .snapshot()
                             .networks
                             .iter()
@@ -7106,9 +7089,8 @@ impl AppService {
                             .collect();
                         service
                             .inner
-                            .mesh_reconnect
-                            .lock()
-                            .forget_provider(provider);
+                            .mesh
+                            .with_reconnect(|r| r.forget_provider(provider));
                         service.logs().push(
                             LogStream::App,
                             LogLevel::Info,
@@ -7118,9 +7100,9 @@ impl AppService {
                             for id in &gateway_profiles {
                                 service.invalidate_trust(id)?;
                             }
-                            service.inner.mesh.logout(provider).await?;
+                            service.inner.mesh.controller().logout(provider).await?;
                         } else {
-                            service.inner.mesh.disconnect(provider).await?;
+                            service.inner.mesh.controller().disconnect(provider).await?;
                         }
                         for id in gateway_profiles {
                             service.stop_exit_gateway(&id).await;
@@ -7130,6 +7112,7 @@ impl AppService {
                         service
                             .inner
                             .mesh
+                            .controller()
                             .probe(provider.unwrap(), value.clone())
                             .await?
                     }
@@ -7144,6 +7127,7 @@ impl AppService {
                     let state = service
                         .inner
                         .mesh
+                        .controller()
                         .snapshot()
                         .networks
                         .into_iter()
@@ -7193,10 +7177,9 @@ impl AppService {
     }
 
     fn mesh_connection_failed(&self, profile_id: &str, reason: String) {
-        self.inner
-            .mesh_connection_errors
-            .write()
-            .insert(profile_id.to_owned(), reason.clone());
+        self.inner.mesh.with_connection_errors_mut(|errors| {
+            errors.insert(profile_id.to_owned(), reason.clone());
+        });
         self.publish_mesh_view();
         self.notify(ToastLevel::Error, reason);
     }
@@ -7222,7 +7205,7 @@ impl AppService {
     }
 
     async fn reconcile_mesh_inner(&self, automatic: bool) -> Result<()> {
-        let mesh = self.inner.mesh.snapshot();
+        let mesh = self.inner.mesh.controller().snapshot();
         let states = &mesh.networks;
         self.reconcile_taildrop_tasks(states);
         let previous = self.inner.core.mesh_plan();
@@ -7249,12 +7232,10 @@ impl AppService {
         }
         if automatic
             && self.is_running()
-            && self.inner.mesh_reconnect.lock().coalesce(
-                &mesh,
-                &previous,
-                &plan,
-                std::time::Instant::now(),
-            )
+            && self
+                .inner
+                .mesh
+                .with_reconnect(|r| r.coalesce(&mesh, &previous, &plan, std::time::Instant::now()))
         {
             return Ok(());
         }
@@ -7266,7 +7247,7 @@ impl AppService {
         let result = self.apply_mesh_plan(plan.clone()).await;
         drop(claimed);
         if let Err(error) = result {
-            self.inner.mesh_reconnect.lock().plan_failed();
+            self.inner.mesh.with_reconnect(|r| r.plan_failed());
             // A failed replacement can leave the last verified TUN active. Only stop
             // workers which need a new exclusion. This is not a user disconnect.
             for state in states
@@ -7346,7 +7327,7 @@ impl AppService {
                     service.refresh_local_binaries();
                     service.refresh_exit_gateway_status();
                     if !wake.recovering
-                        && inner.mesh_takeover_requested.load(Ordering::Acquire)
+                        && inner.mesh.is_takeover_requested()
                         && service.model().work_mode == WorkMode::Mesh
                         && service
                             .model()
@@ -7356,6 +7337,7 @@ impl AppService {
                             .is_some_and(|target| {
                                 inner
                                     .mesh
+                                    .controller()
                                     .profile(&target.profile_id)
                                     .is_ok_and(|profile| profile.auto_reconnect)
                             })
@@ -7391,7 +7373,7 @@ impl AppService {
                         .ops()
                         .any_of(&[OpKind::Core, OpKind::Helper])
                     && !inner.shutting_down.load(Ordering::Acquire)
-                    && let Ok(_guard) = inner.mesh.operation.try_lock()
+                    && let Ok(_guard) = inner.mesh.controller().operation.try_lock()
                 {
                     // A failed status read is not proof that any worker stopped. Never
                     // remove TUN exclusions until the helper confirms the new topology.
@@ -7408,7 +7390,7 @@ impl AppService {
                     }
                 }
                 if tick.is_multiple_of(25) {
-                    let mesh_snapshot = inner.mesh.snapshot();
+                    let mesh_snapshot = inner.mesh.controller().snapshot();
                     let ts = now_unix();
                     for net in &mesh_snapshot.networks {
                         if net.phase != crate::mesh::MeshPhase::Connected {
@@ -7545,11 +7527,9 @@ impl AppService {
 
     fn shutdown_inner(&self) {
         self.inner.shutting_down.store(true, Ordering::SeqCst);
-        self.inner.mesh_trust.close();
+        self.inner.mesh.shutdown_local();
         self.inner.telemetry.stop_vpn_monitor();
         self.inner.shell.mcp().stop_owner();
-        self.inner.tailremote_bridges.clear_all();
-        self.inner.mesh_reconnect.lock().close();
         self.inner.core_recovery.lock().cancel(false);
         let mesh_service = self.clone();
         let proxy_service = self.clone();
@@ -7557,7 +7537,9 @@ impl AppService {
         let gateways_service = self.clone();
         let core_service = self.clone();
         self.inner.rt.block_on(async move {
-            let mesh = tokio::task::spawn_blocking(move || mesh_service.inner.mesh.shutdown());
+            let mesh = tokio::task::spawn_blocking(move || {
+                mesh_service.inner.mesh.controller().shutdown()
+            });
             let proxy = tokio::task::spawn_blocking(move || proxy_service.close_system_proxy());
             let persist = tokio::task::spawn_blocking(move || {
                 let model = persist_service.model();
@@ -8668,46 +8650,6 @@ ZmFrZQ==
         );
         service.delete_mesh_profile(&et.id).unwrap();
         assert!(service.settings().startup_easytier.is_none());
-    }
-
-    #[test]
-    fn service_forward_edits_preserve_profile_and_reject_stale_updates() {
-        use crate::mesh::{ForwardProtocol, MeshProfile, MeshProvider, ServiceForward};
-        let (service, _dir) = service();
-        let profile = MeshProfile {
-            provider: MeshProvider::Tailscale,
-            ..Default::default()
-        };
-        service.inner.mesh.save(profile.clone()).unwrap();
-        let rule = ServiceForward {
-            protocol: ForwardProtocol::Tcp,
-            port: 18080,
-            target: "127.0.0.1:8080".parse().unwrap(),
-            http: None,
-        };
-        service
-            .edit_mesh_service(&profile.id, None, Some(rule.clone()))
-            .unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while service.is_busy(&OpKind::Mesh) {
-            assert!(std::time::Instant::now() < deadline);
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        let saved = service.inner.mesh.profile(&profile.id).unwrap();
-        assert_eq!(saved.service_forwards, vec![rule.clone()]);
-        assert_eq!(saved.hostname, profile.hostname);
-        service
-            .edit_mesh_service(&profile.id, Some(&rule), None)
-            .unwrap();
-        while service.is_busy(&OpKind::Mesh) {
-            assert!(std::time::Instant::now() < deadline);
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert!(
-            service
-                .edit_mesh_service(&profile.id, Some(&rule), None)
-                .is_err()
-        );
     }
 
     #[test]

@@ -23,7 +23,7 @@ fn fixture(name: &str, remote: &str) -> Fixture {
         peers: vec!["tcp://192.0.2.1:11010".into()],
         ..Default::default()
     };
-    let id = app.inner.mesh.save(profile).unwrap();
+    let id = app.inner.mesh.controller().save(profile).unwrap();
     let view = MeshRuntimeView {
         profile_id: id.clone(),
         phase: MeshPhase::Connected,
@@ -37,7 +37,7 @@ fn fixture(name: &str, remote: &str) -> Fixture {
         }],
         ..Default::default()
     };
-    app.inner.mesh.set_trust_test_session(view, 7);
+    app.inner.mesh.controller().set_trust_test_session(view, 7);
     let ctx = app.trust_context(&id, None).unwrap();
     Fixture {
         app,
@@ -68,8 +68,14 @@ fn permit() -> OwnedSemaphorePermit {
 
 async fn pair(a: &Fixture, b: &Fixture) {
     let (tx, rx) = sockets().await;
-    let slot = a.app.inner.mesh_trust.pairing_slot(&a.ctx, false).unwrap();
-    assert!(b.app.inner.mesh_trust.pairing_slot(&b.ctx, true).is_err());
+    let slot = a
+        .app
+        .inner
+        .mesh
+        .trust()
+        .pairing_slot(&a.ctx, false)
+        .unwrap();
+    assert!(b.app.inner.mesh.trust().pairing_slot(&b.ctx, true).is_err());
     b.app.set_mesh_pairing_window(&b.ctx.profile, true);
     let approve = async {
         let (x, y) = tokio::join!(pending(&a.app), pending(&b.app));
@@ -128,7 +134,7 @@ fn paired_pull_approval_persistence_nonactive_source_and_revocation() {
     a.app.inner.rt.block_on(async {
         timeout(Duration::from_secs(15), async {
             pair(&a, &b).await;
-            let state = &a.app.inner.mesh_trust;
+            let state = &a.app.inner.mesh.trust();
             let c = state
                 .contact(Some(&a.ctx.profile), |_, d| d.peer == "peer-b")
                 .unwrap();
@@ -236,7 +242,7 @@ fn incomplete_pairing_never_authorizes_and_can_be_replaced() {
         grants: BTreeMap::new(),
     };
     a.app.record_pair(&a.ctx, &n.epoch, d.clone()).unwrap();
-    let state = &a.app.inner.mesh_trust;
+    let state = &a.app.inner.mesh.trust();
     assert!(state.contact(None, |_, _| true).is_err());
     // An aborted unconfirmed draft never blocks re-pairing when the remote resets its key.
     d.key = [5; 32];
@@ -249,8 +255,8 @@ fn incomplete_pairing_never_authorizes_and_can_be_replaced() {
     d.confirmed = true;
     a.app.record_pair(&a.ctx, &n.epoch, d).unwrap();
     let contact = state.contact(None, |_, _| true).unwrap();
-    let net = a.app.inner.mesh.snapshot().networks.remove(0);
-    a.app.inner.mesh.set_trust_test_session(net, 8);
+    let net = a.app.inner.mesh.controller().snapshot().networks.remove(0);
+    a.app.inner.mesh.controller().set_trust_test_session(net, 8);
     assert!(a.app.check_contact(&a.ctx, &contact).is_err());
     let new = a.app.trust_context(&a.ctx.profile, Some(8)).unwrap();
     assert!(a.app.check_contact(&new, &contact).is_ok());
@@ -308,7 +314,13 @@ fn remote_pair_rejection_retires_prompt_and_key_change_fails_fast() {
         timeout(Duration::from_secs(15), async {
             // 1. Remote rejection during SAS verification retires the local prompt.
             let (tx, rx) = sockets().await;
-            let slot = a.app.inner.mesh_trust.pairing_slot(&a.ctx, false).unwrap();
+            let slot = a
+                .app
+                .inner
+                .mesh
+                .trust()
+                .pairing_slot(&a.ctx, false)
+                .unwrap();
             b.app.set_mesh_pairing_window(&b.ctx.profile, true);
             let reject_b = async {
                 let (_, y) = tokio::join!(pending(&a.app), pending(&b.app));
@@ -328,7 +340,13 @@ fn remote_pair_rejection_retires_prompt_and_key_change_fails_fast() {
             // 2. Pair normally, then attempt pairing with a different peer key on the same peer id.
             pair(&a, &b).await;
             let (tx, rx) = sockets().await;
-            let slot = a.app.inner.mesh_trust.pairing_slot(&a.ctx, false).unwrap();
+            let slot = a
+                .app
+                .inner
+                .mesh
+                .trust()
+                .pairing_slot(&a.ctx, false)
+                .unwrap();
             c.app.set_mesh_pairing_window(&c.ctx.profile, true);
             let (out_a, _) = tokio::join!(
                 a.app.pair_channel(&a.ctx, tx, Some("peer-b"), slot, None),
@@ -355,7 +373,7 @@ fn easytier_reconnect_ephemeral_peer_id_preserves_pull_and_enforces_block() {
             peers: vec!["tcp://192.0.2.1:11010".into()],
             ..Default::default()
         };
-        let id = app.inner.mesh.save(profile).unwrap();
+        let id = app.inner.mesh.controller().save(profile).unwrap();
         let view = MeshRuntimeView {
             profile_id: id.clone(),
             phase: MeshPhase::Connected,
@@ -369,7 +387,7 @@ fn easytier_reconnect_ephemeral_peer_id_preserves_pull_and_enforces_block() {
             }],
             ..Default::default()
         };
-        app.inner.mesh.set_trust_test_session(view, 11);
+        app.inner.mesh.controller().set_trust_test_session(view, 11);
         let ctx = app.trust_context(&id, None).unwrap();
         Fixture {
             app,
@@ -397,7 +415,13 @@ fn easytier_reconnect_ephemeral_peer_id_preserves_pull_and_enforces_block() {
     a.app.inner.rt.block_on(async {
         timeout(Duration::from_secs(15), async {
             let (tx, rx) = sockets().await;
-            let slot = a.app.inner.mesh_trust.pairing_slot(&a.ctx, false).unwrap();
+            let slot = a
+                .app
+                .inner
+                .mesh
+                .trust()
+                .pairing_slot(&a.ctx, false)
+                .unwrap();
             b.app.set_mesh_pairing_window(&b.ctx.profile, true);
             let approve = async {
                 let (x, y) = tokio::join!(pending(&a.app), pending(&b.app));
@@ -415,9 +439,13 @@ fn easytier_reconnect_ephemeral_peer_id_preserves_pull_and_enforces_block() {
             paired.unwrap();
 
             // Simulate EasyTier reconnect where remote peer gets a fresh u32 peer_id ("9009").
-            let mut net = a.app.inner.mesh.snapshot().networks.remove(0);
+            let mut net = a.app.inner.mesh.controller().snapshot().networks.remove(0);
             net.peers[0].id = "9009".into();
-            a.app.inner.mesh.set_trust_test_session(net, 12);
+            a.app
+                .inner
+                .mesh
+                .controller()
+                .set_trust_test_session(net, 12);
             let reconnected_ctx = a.app.trust_context(&a.ctx.profile, Some(12)).unwrap();
             assert_eq!(a.app.trust_view().devices[0].peer, "9009");
             let contact = a.app.contact_for_peer(&reconnected_ctx, "9009").unwrap();
@@ -438,9 +466,13 @@ fn easytier_reconnect_ephemeral_peer_id_preserves_pull_and_enforces_block() {
 
             // Blocking the device must also block SSH target resolution after another peer_id rotation.
             a.app.remove_trust(&contact.id, true, None).unwrap();
-            let mut net = a.app.inner.mesh.snapshot().networks.remove(0);
+            let mut net = a.app.inner.mesh.controller().snapshot().networks.remove(0);
             net.peers[0].id = "9999".into();
-            a.app.inner.mesh.set_trust_test_session(net, 13);
+            a.app
+                .inner
+                .mesh
+                .controller()
+                .set_trust_test_session(net, 13);
             assert_eq!(a.app.trust_view().devices[0].peer, "9999");
             let err = a
                 .app

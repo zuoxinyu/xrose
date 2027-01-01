@@ -115,7 +115,7 @@ impl AppService {
             OpKind::MeshPair(profile.clone()),
             move |service| async move {
                 let s = service.trust_context(&profile, None)?;
-                let slot = service.inner.mesh_trust.pairing_slot(&s, false)?;
+                let slot = service.inner.mesh.trust().pairing_slot(&s, false)?;
                 let stream = service.trust_connect(&s, &peer, true).await?;
                 service
                     .pair_channel(&s, stream, Some(&peer), slot, None)
@@ -174,7 +174,7 @@ impl AppService {
             return;
         };
         if pairing {
-            let Ok(slot) = self.inner.mesh_trust.pairing_slot(&s, true) else {
+            let Ok(slot) = self.inner.mesh.trust().pairing_slot(&s, true) else {
                 return;
             };
             let _ = self
@@ -210,6 +210,7 @@ impl AppService {
         let target_peer = target.and_then(|id| {
             self.inner
                 .mesh
+                .controller()
                 .snapshot()
                 .networks
                 .into_iter()
@@ -355,7 +356,7 @@ impl AppService {
         {
             return Err(denied());
         }
-        let snapshot = self.inner.mesh.snapshot();
+        let snapshot = self.inner.mesh.controller().snapshot();
         let net = snapshot
             .networks
             .iter()
@@ -458,7 +459,8 @@ impl AppService {
         let mut ch = Channel::handshake(stream, false, &net.secret, None, false).await?;
         let c = self
             .inner
-            .mesh_trust
+            .mesh
+            .trust()
             .contact(Some(&s.profile), |_, d| d.key == ch.peer_key())?;
         let list: List = timeout(SHORT, ch.recv()).await.map_err(|_| denied())??;
         drop(permit);
@@ -470,7 +472,7 @@ impl AppService {
         {
             return Err(denied());
         }
-        let _slot = self.inner.mesh_trust.request_slot(&c.id, &list.request)?;
+        let _slot = self.inner.mesh.trust().request_slot(&c.id, &list.request)?;
         let action = if list.files {
             Action::Files
         } else {

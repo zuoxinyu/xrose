@@ -103,8 +103,8 @@ impl AppService {
                 s.show_tray_speed,
             )
         };
-        let easytier = self.inner.mesh.phase(MeshProvider::EasyTier);
-        let tailscale = self.inner.mesh.phase(MeshProvider::Tailscale);
+        let easytier = self.inner.mesh.controller().phase(MeshProvider::EasyTier);
+        let tailscale = self.inner.mesh.controller().phase(MeshProvider::Tailscale);
         let failed = self.inner.failed_proxy_probe.lock().clone();
         let failed_probe = failed.is_some() && failed == self.tray_probe_target();
         let mode = self.inner.core.applied_work_mode();
@@ -114,15 +114,21 @@ impl AppService {
                 .target
                 .as_ref()
                 .is_some_and(|target| {
-                    self.inner.mesh.snapshot().networks.iter().any(|network| {
-                        network.profile_id == target.profile_id
-                            && network.phase == MeshPhase::Connected
-                            && network.peers.iter().any(|peer| {
-                                target.matches_peer(&network.profile_id, network.provider, peer)
-                                    && peer.online
-                                    && peer.exit_selected
-                            })
-                    })
+                    self.inner
+                        .mesh
+                        .controller()
+                        .snapshot()
+                        .networks
+                        .iter()
+                        .any(|network| {
+                            network.profile_id == target.profile_id
+                                && network.phase == MeshPhase::Connected
+                                && network.peers.iter().any(|peer| {
+                                    target.matches_peer(&network.profile_id, network.provider, peer)
+                                        && peer.online
+                                        && peer.exit_selected
+                                })
+                        })
                 })
         } else {
             easytier == MeshPhase::Connected || tailscale == MeshPhase::Connected

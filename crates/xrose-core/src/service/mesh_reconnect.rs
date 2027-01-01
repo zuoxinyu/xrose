@@ -205,14 +205,12 @@ fn diagnosis(view: &MeshRuntimeView) -> Option<&'static str> {
 
 impl AppService {
     pub(super) async fn pause_mesh_worker(&self, state: &MeshRuntimeView, error: &crate::Error) {
-        self.inner
-            .mesh_connection_errors
-            .write()
-            .insert(state.profile_id.clone(), error.to_string());
-        self.inner
-            .mesh_reconnect
-            .lock()
-            .defer(state.provider, &state.profile_id, Instant::now());
+        self.inner.mesh.with_connection_errors_mut(|errors| {
+            errors.insert(state.profile_id.clone(), error.to_string());
+        });
+        self.inner.mesh.with_reconnect(|reconnect| {
+            reconnect.defer(state.provider, &state.profile_id, Instant::now());
+        });
         self.logs().push(
             LogStream::App,
             LogLevel::Warn,
@@ -221,7 +219,14 @@ impl AppService {
                 state.provider.label()
             ),
         );
-        if self.inner.mesh.disconnect(state.provider).await.is_err() {
+        if self
+            .inner
+            .mesh
+            .controller()
+            .disconnect(state.provider)
+            .await
+            .is_err()
+        {
             self.logs().push(
                 LogStream::App,
                 LogLevel::Error,
@@ -231,7 +236,7 @@ impl AppService {
     }
 
     pub(super) async fn poll_mesh_recovery(&self, observations: &mut Observations) -> Result<()> {
-        let mesh = &self.inner.mesh;
+        let mesh = self.inner.mesh.controller();
         let result = if observations.unconfirmed {
             mesh.poll_status().await
         } else {
@@ -274,7 +279,7 @@ impl AppService {
     }
 
     pub fn cancel_mesh_reconnect(&self, id: &str) {
-        self.inner.mesh_reconnect.lock().forget(id);
+        self.inner.mesh.with_reconnect(|r| r.forget(id));
         if self
             .model()
             .mesh_mode
@@ -282,23 +287,26 @@ impl AppService {
             .as_ref()
             .is_some_and(|t| t.profile_id == id)
         {
-            self.inner
-                .mesh_takeover_requested
-                .store(false, std::sync::atomic::Ordering::Release);
+            self.inner.mesh.set_takeover_requested(false);
         }
         self.logs()
             .push(LogStream::App, LogLevel::Info, "已取消指定组网的自动重连");
-        self.inner.mesh_connection_errors.write().remove(id);
+        self.inner
+            .mesh
+            .with_connection_errors_mut(|errors| errors.remove(id));
         self.publish_mesh_view();
     }
 
     /// Called after polling, with the mesh operation lock held. Slow starts run off the monitor.
     pub(super) fn schedule_mesh_reconnect(&self) {
-        if self.inner.mesh_reconnect.lock().targets.is_empty() {
+        if self.inner.mesh.with_reconnect(|r| r.targets.is_empty()) {
             return;
         }
-        let mesh = self.inner.mesh.snapshot();
-        let Some((provider, id)) = self.inner.mesh_reconnect.lock().next(&mesh, Instant::now())
+        let mesh = self.inner.mesh.controller().snapshot();
+        let Some((provider, id)) = self
+            .inner
+            .mesh
+            .with_reconnect(|r| r.next(&mesh, Instant::now()))
         else {
             return;
         };
@@ -320,10 +328,9 @@ impl AppService {
         let service = self.clone();
         self.spawn(async move {
             let _op = op;
-            let _operation = service.inner.mesh.operation.lock().await;
+            let _operation = service.inner.mesh.controller().operation.lock().await;
             let result = service.retry_mesh_connection(&_op, provider, &id).await;
-            let retry = {
-                let mut state = service.inner.mesh_reconnect.lock();
+            let retry = service.inner.mesh.with_reconnect(|state| {
                 let now = Instant::now();
                 state.defer(provider, &id, now);
                 state
@@ -331,18 +338,16 @@ impl AppService {
                     .get(&provider)
                     .filter(|t| t.id == id)
                     .map(|t| t.due.saturating_duration_since(now).as_secs().max(1))
-            };
+            });
             if let (Err(error), Some(delay)) = (result, retry) {
                 service.logs().push(
                     LogStream::App,
                     LogLevel::Warn,
                     format!("{} 组网重连失败，{delay} 秒后重试", provider.label()),
                 );
-                service
-                    .inner
-                    .mesh_connection_errors
-                    .write()
-                    .insert(id, error.to_string());
+                service.inner.mesh.with_connection_errors_mut(|errors| {
+                    errors.insert(id, error.to_string());
+                });
             }
             service.publish_mesh_view();
             drop(_op);
@@ -361,17 +366,24 @@ impl AppService {
         };
         self.inner
             .mesh
+            .controller()
             .poll_status()
             .await
             .map_err(|_| crate::Error::other("暂时无法获取组网状态，提权助手就绪后将自动重试"))?;
-        let mesh = self.inner.mesh.snapshot();
-        if !self.inner.mesh_reconnect.lock().pending(&mesh).contains(id) {
+        let mesh = self.inner.mesh.controller().snapshot();
+        if !self
+            .inner
+            .mesh
+            .with_reconnect(|r| r.pending(&mesh).contains(id))
+        {
             if mesh
                 .networks
                 .iter()
                 .any(|n| n.profile_id == id && n.phase == MeshPhase::Connected)
             {
-                self.inner.mesh_connection_errors.write().remove(id);
+                self.inner
+                    .mesh
+                    .with_connection_errors_mut(|errors| errors.remove(id));
             }
             return Ok(());
         }
@@ -387,20 +399,19 @@ impl AppService {
             LogLevel::Info,
             format!("正在自动恢复 {} 组网连接", provider.label()),
         );
-        self.start_mesh_worker(op, self.inner.mesh.profile(id)?, true)
+        self.start_mesh_worker(op, self.inner.mesh.controller().profile(id)?, true)
             .await?;
-        if !self
-            .inner
-            .mesh_reconnect
-            .lock()
-            .targets
-            .get(&provider)
-            .is_some_and(|target| target.id == id)
-        {
-            self.inner.mesh.disconnect(provider).await?;
+        if !self.inner.mesh.with_reconnect(|r| {
+            r.targets
+                .get(&provider)
+                .is_some_and(|target| target.id == id)
+        }) {
+            self.inner.mesh.controller().disconnect(provider).await?;
             return self.reconcile_mesh().await;
         }
-        self.inner.mesh_connection_errors.write().remove(id);
+        self.inner
+            .mesh
+            .with_connection_errors_mut(|errors| errors.remove(id));
         self.inner.core.logs().push(
             LogStream::App,
             LogLevel::Info,
@@ -413,6 +424,7 @@ impl AppService {
         let helper = self
             .inner
             .mesh
+            .controller()
             .helper_executable()
             .or_else(|| self.helper_status().executable);
         let current = std::env::current_exe().ok();
@@ -456,6 +468,7 @@ impl AppService {
         if let Err(error) = self
             .inner
             .mesh
+            .controller()
             .start_profile(profile, &self.resource_network(), None)
             .await
         {

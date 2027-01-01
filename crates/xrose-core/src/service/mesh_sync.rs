@@ -84,7 +84,8 @@ impl AppService {
     pub(super) fn sync_view(&self) -> SyncView {
         let (sharing_profile, sharing_mode) = self
             .inner
-            .mesh_sync
+            .mesh
+            .sync()
             .offer
             .lock()
             .as_ref()
@@ -94,7 +95,8 @@ impl AppService {
         SyncView {
             catalog: self
                 .inner
-                .mesh_sync
+                .mesh
+                .sync()
                 .draft
                 .lock()
                 .as_ref()
@@ -103,7 +105,8 @@ impl AppService {
             sharing_mode,
             review: self
                 .inner
-                .mesh_sync
+                .mesh
+                .sync()
                 .pending
                 .lock()
                 .as_ref()
@@ -112,18 +115,19 @@ impl AppService {
     }
     fn sync_capture(&self, cats: &BTreeSet<Category>) -> Bundle {
         let cfg = self.config_state();
-        let mesh = self.inner.mesh.profiles();
+        let mesh = self.inner.mesh.controller().profiles();
         Bundle::capture(&cfg.model, &cfg.subscriptions, &mesh, cats)
     }
     fn sync_baseline(&self) -> Bundle {
         let cfg = self.config_state();
-        let mesh = self.inner.mesh.profiles();
+        let mesh = self.inner.mesh.controller().profiles();
         Bundle::local(&cfg.model, &cfg.subscriptions, &mesh)
     }
     pub fn prepare_mesh_share(&self, profile: String) {
         let Some(generation) = self
             .inner
             .mesh
+            .controller()
             .discovery_sessions()
             .get(&profile)
             .map(|s| s.generation)
@@ -144,7 +148,7 @@ impl AppService {
                 profile,
                 rows: bundle.catalog(),
             });
-            *service.inner.mesh_sync.draft.lock() = Some(Arc::new(Draft {
+            *service.inner.mesh.sync().draft.lock() = Some(Arc::new(Draft {
                 generation,
                 created: Instant::now(),
                 view,
@@ -156,7 +160,8 @@ impl AppService {
     }
     pub fn close_mesh_share(&self, profile: &str) {
         self.inner
-            .mesh_sync
+            .mesh
+            .sync()
             .draft
             .lock()
             .take_if(|d| d.view.profile == profile);
@@ -188,6 +193,7 @@ impl AppService {
                 if !service
                     .inner
                     .mesh
+                    .controller()
                     .snapshot()
                     .networks
                     .iter()
@@ -197,7 +203,8 @@ impl AppService {
                 }
                 let draft = service
                     .inner
-                    .mesh_sync
+                    .mesh
+                    .sync()
                     .draft
                     .lock()
                     .as_ref()
@@ -225,6 +232,7 @@ impl AppService {
                     || !service
                         .inner
                         .mesh
+                        .controller()
                         .discovery_sessions()
                         .get(&profile)
                         .is_some_and(|s| s.generation == draft.generation)
@@ -233,7 +241,7 @@ impl AppService {
                 }
                 offer.generation = draft.generation;
                 service.close_mesh_share(&profile);
-                *service.inner.mesh_sync.offer.lock() = Some(Arc::new(offer));
+                *service.inner.mesh.sync().offer.lock() = Some(Arc::new(offer));
                 service.publish_mesh_view();
                 Ok(())
             })();
@@ -245,7 +253,8 @@ impl AppService {
     }
     pub fn mesh_share_code(&self, profile: &str) -> Option<String> {
         self.inner
-            .mesh_sync
+            .mesh
+            .sync()
             .offer
             .lock()
             .as_ref()
@@ -254,7 +263,8 @@ impl AppService {
     }
     pub fn stop_mesh_share(&self, profile: &str) {
         self.inner
-            .mesh_sync
+            .mesh
+            .sync()
             .offer
             .lock()
             .take_if(|o| o.profile == profile);
@@ -281,7 +291,8 @@ impl AppService {
                 if code.is_empty()
                     && !service
                         .inner
-                        .mesh_sync
+                        .mesh
+                        .sync()
                         .discovered
                         .read()
                         .get(&target)
@@ -300,8 +311,13 @@ impl AppService {
                 .inspect_err(|_| {
                     // Show the code field immediately if a cached open offer has ended.
                     if code.trim().is_empty()
-                        && let Some(hello) =
-                            service.inner.mesh_sync.discovered.write().get_mut(&target)
+                        && let Some(hello) = service
+                            .inner
+                            .mesh
+                            .sync()
+                            .discovered
+                            .write()
+                            .get_mut(&target)
                     {
                         hello.open_share = false;
                     }
@@ -339,7 +355,7 @@ impl AppService {
             peer,
             rows: incoming.review(&baseline),
         };
-        let mut pending = self.inner.mesh_sync.pending.lock();
+        let mut pending = self.inner.mesh.sync().pending.lock();
         if pending.is_some() {
             return Err(Error::other("请先处理待合并的配置"));
         }
@@ -355,7 +371,8 @@ impl AppService {
     }
     pub fn cancel_mesh_review(&self, id: &str) {
         self.inner
-            .mesh_sync
+            .mesh
+            .sync()
             .pending
             .lock()
             .take_if(|p| p.view.id == id);
@@ -367,7 +384,7 @@ impl AppService {
         };
         let service = self.clone();
         self.spawn(async move {
-            let _guard = service.inner.mesh.operation.lock().await;
+            let _guard = service.inner.mesh.controller().operation.lock().await;
             let result = service.commit_mesh_review(&id, &keys);
             service.publish_mesh_view();
             drop(op);
@@ -380,7 +397,8 @@ impl AppService {
     fn commit_mesh_review(&self, id: &str, keys: &BTreeSet<String>) -> Result<()> {
         let plan = self
             .inner
-            .mesh_sync
+            .mesh
+            .sync()
             .pending
             .lock()
             .as_ref()
@@ -393,6 +411,7 @@ impl AppService {
         let active_mesh = self
             .inner
             .mesh
+            .controller()
             .snapshot()
             .networks
             .into_iter()
@@ -403,7 +422,8 @@ impl AppService {
             if cfg.profile_id.as_ref() != Some(&plan.active)
                 || !self
                     .inner
-                    .mesh_sync
+                    .mesh
+                    .sync()
                     .pending
                     .lock()
                     .as_ref()
@@ -412,7 +432,7 @@ impl AppService {
                 return Err(Error::config("预览已失效，请重新接收配置"));
             }
             let (next_model, next_subs, mesh_changed) =
-                self.inner.mesh.with_profiles_write(|mesh| {
+                self.inner.mesh.controller().with_profiles_write(|mesh| {
                     let current = Bundle::local(&cfg.model, &cfg.subscriptions, mesh);
                     if current != plan.baseline {
                         return Err(Error::config("本机配置已更改，请重新接收并核对差异"));
@@ -466,7 +486,8 @@ impl AppService {
             self.refresh_trust();
         }
         self.inner
-            .mesh_sync
+            .mesh
+            .sync()
             .pending
             .lock()
             .take_if(|p| p.view.id == id);
@@ -494,7 +515,7 @@ mod tests {
             peer: "peer".into(),
             rows: bundle.review(&local),
         };
-        *service.inner.mesh_sync.pending.lock() = Some(Arc::new(Pending {
+        *service.inner.mesh.sync().pending.lock() = Some(Arc::new(Pending {
             view: Arc::new(view.clone()),
             active: service.active_profile_id().unwrap(),
             baseline: local,

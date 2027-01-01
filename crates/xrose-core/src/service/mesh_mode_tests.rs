@@ -51,13 +51,18 @@ fn target(profile: &MeshProfile) -> MeshExitTarget {
 fn system_exit_commit_preserves_split_target_and_proxy_group_selection() {
     let (service, _directory) = service();
     let profile = profile();
-    service.inner.mesh.save(profile.clone()).unwrap();
+    service
+        .inner
+        .mesh
+        .controller()
+        .save(profile.clone())
+        .unwrap();
     let original = service.model();
     let active = service.active_profile_id().unwrap();
     let target = target(&profile);
     service
         .commit_joint_config(|cfg| {
-            let committed = service.inner.mesh.commit_system_exit(
+            let committed = service.inner.mesh.controller().commit_system_exit(
                 profile.clone(),
                 &cfg.model,
                 target.clone(),
@@ -79,7 +84,13 @@ fn system_exit_commit_preserves_split_target_and_proxy_group_selection() {
     assert_eq!(selected.routing, original.routing);
     assert_eq!(selected.mesh_mode.target.as_ref(), Some(&target));
     assert_eq!(
-        service.inner.mesh.profile(&profile.id).unwrap().exit_node,
+        service
+            .inner
+            .mesh
+            .controller()
+            .profile(&profile.id)
+            .unwrap()
+            .exit_node,
         profile.exit_node
     );
     let stored = service
@@ -98,7 +109,7 @@ fn system_exit_commit_preserves_split_target_and_proxy_group_selection() {
     assert!(
         service
             .commit_joint_config(|cfg| {
-                let committed = service.inner.mesh.commit_system_exit(
+                let committed = service.inner.mesh.controller().commit_system_exit(
                     profile.clone(),
                     &cfg.model,
                     replacement,
@@ -115,7 +126,15 @@ fn system_exit_commit_preserves_split_target_and_proxy_group_selection() {
             .is_err()
     );
     assert_eq!(service.model(), selected);
-    assert_eq!(service.inner.mesh.profile(&profile.id).unwrap(), profile);
+    assert_eq!(
+        service
+            .inner
+            .mesh
+            .controller()
+            .profile(&profile.id)
+            .unwrap(),
+        profile
+    );
 }
 
 #[test]
@@ -189,8 +208,18 @@ fn release_schema_two_upgrades_without_enabling_mesh_takeover() {
 fn named_group_mesh_gateway_selection_remains_a_proxy_split_target() {
     let (service, _directory) = service();
     let profile = profile();
-    service.inner.mesh.save(profile.clone()).unwrap();
-    let gateway = service.inner.mesh.outbound_node(&profile.id).unwrap();
+    service
+        .inner
+        .mesh
+        .controller()
+        .save(profile.clone())
+        .unwrap();
+    let gateway = service
+        .inner
+        .mesh
+        .controller()
+        .outbound_node(&profile.id)
+        .unwrap();
     service
         .commit_model_change(|model| {
             model.add_nodes([gateway.clone()]);

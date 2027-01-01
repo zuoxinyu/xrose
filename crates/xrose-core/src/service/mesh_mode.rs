@@ -71,10 +71,10 @@ impl AppService {
         let Some(profile_id) = node_id.strip_prefix("mesh-exit-") else {
             return false;
         };
-        let Ok(profile) = self.inner.mesh.profile(profile_id) else {
+        let Ok(profile) = self.inner.mesh.controller().profile(profile_id) else {
             return false;
         };
-        let snapshot = self.inner.mesh.snapshot();
+        let snapshot = self.inner.mesh.controller().snapshot();
         let peer = snapshot
             .exits()
             .find(|(p, _, address)| p.id == profile_id && address.to_string() == profile.exit_node)
@@ -102,20 +102,20 @@ impl AppService {
         profile_id: &str,
         peer_id: &str,
     ) -> Result<()> {
-        let _operation = self.inner.mesh.operation.lock().await;
+        let _operation = self.inner.mesh.controller().operation.lock().await;
         self.ensure_helper().await.map_err(Error::other)?;
-        self.inner.mesh.refresh().await?;
+        self.inner.mesh.controller().refresh().await?;
         let old_model = self.model();
         let old_runtime = self.inner.core.mesh_exit_runtime();
-        let previous_client = self.inner.mesh_client_profile.lock().clone();
+        let previous_client = self.inner.mesh.client_profile_clone();
         let active = self
             .active_profile_id()
             .ok_or_else(|| Error::config("请先选择配置"))?;
-        let old_profile = self.inner.mesh.profile(profile_id)?;
+        let old_profile = self.inner.mesh.controller().profile(profile_id)?;
         if old_profile.advertise_exit_node {
             return Err(Error::config("同一组网不能同时发布本机出口并使用远端出口"));
         }
-        let snapshot = self.inner.mesh.snapshot();
+        let snapshot = self.inner.mesh.controller().snapshot();
         let previous_network = snapshot
             .networks
             .iter()
@@ -123,7 +123,7 @@ impl AppService {
                 n.provider == old_profile.provider
                     && !matches!(n.phase, MeshPhase::Disconnected | MeshPhase::Failed)
             })
-            .and_then(|n| self.inner.mesh.profile(&n.profile_id).ok())
+            .and_then(|n| self.inner.mesh.controller().profile(&n.profile_id).ok())
             .map(|profile| {
                 previous_client
                     .as_ref()
@@ -198,9 +198,14 @@ impl AppService {
         let was_running = self.is_running();
         let mut restored_previous_provider = false;
         let result = async {
-            self.inner.mesh.disconnect(backing.provider).await?;
             self.inner
                 .mesh
+                .controller()
+                .disconnect(backing.provider)
+                .await?;
+            self.inner
+                .mesh
+                .controller()
                 .start_profile(
                     runtime_profile.clone(),
                     &self.resource_network(),
@@ -226,12 +231,17 @@ impl AppService {
                 .as_ref()
                 .filter(|p| p.provider != backing.provider)
             {
-                let saved = self.inner.mesh.profile(&previous.id)?;
+                let saved = self.inner.mesh.controller().profile(&previous.id)?;
                 if saved.exit_node != previous.exit_node {
                     restored_previous_provider = true;
-                    self.inner.mesh.disconnect(saved.provider).await?;
                     self.inner
                         .mesh
+                        .controller()
+                        .disconnect(saved.provider)
+                        .await?;
+                    self.inner
+                        .mesh
+                        .controller()
                         .start_profile(saved, &self.resource_network(), None)
                         .await?;
                     self.reconcile_mesh().await?;
@@ -244,7 +254,7 @@ impl AppService {
             }
             let (edited_during_switch, committed) = self.commit_joint_config(|cfg| {
                 let edited = cfg.model != old_model;
-                let committed = self.inner.mesh.commit_system_exit(
+                let committed = self.inner.mesh.controller().commit_system_exit(
                     backing.clone(),
                     &cfg.model,
                     target,
@@ -267,15 +277,13 @@ impl AppService {
                     (edited, committed),
                 ))
             })?;
-            self.inner.mesh_reconnect.lock().remember(
-                backing.provider,
-                profile_id,
-                backing.auto_reconnect,
-            );
-            *self.inner.mesh_client_profile.lock() = Some(runtime_profile.clone());
+            self.inner.mesh.with_reconnect(|r| {
+                r.remember(backing.provider, profile_id, backing.auto_reconnect);
+            });
             self.inner
-                .mesh_takeover_requested
-                .store(true, std::sync::atomic::Ordering::Release);
+                .mesh
+                .set_client_profile(Some(runtime_profile.clone()));
+            self.inner.mesh.set_takeover_requested(true);
             self.finish_config_apply(&committed, &applied_settings);
             if edited_during_switch {
                 self.mark_dirty();
@@ -284,22 +292,34 @@ impl AppService {
         }
         .await;
         if let Err(error) = result {
-            let _ = self.inner.mesh.disconnect(backing.provider).await;
+            let _ = self
+                .inner
+                .mesh
+                .controller()
+                .disconnect(backing.provider)
+                .await;
             let mut restored = true;
             if let Some(profile) = previous_network {
                 restored &= self
                     .inner
                     .mesh
+                    .controller()
                     .start_profile(profile, &self.resource_network(), None)
                     .await
                     .is_ok();
             }
             if restored_previous_provider {
                 if let Some(previous) = previous_client {
-                    let _ = self.inner.mesh.disconnect(previous.provider).await;
+                    let _ = self
+                        .inner
+                        .mesh
+                        .controller()
+                        .disconnect(previous.provider)
+                        .await;
                     restored &= self
                         .inner
                         .mesh
+                        .controller()
                         .start_profile(previous, &self.resource_network(), None)
                         .await
                         .is_ok();
@@ -318,9 +338,7 @@ impl AppService {
             }
             restored &= self.reconcile_mesh().await.is_ok();
             if old_model.work_mode != WorkMode::Mesh {
-                self.inner
-                    .mesh_proxy_suspended
-                    .store(false, std::sync::atomic::Ordering::Release);
+                self.inner.mesh.set_proxy_suspended(false);
                 if self.settings().system_proxy {
                     self.set_system_proxy(true);
                 }
@@ -386,7 +404,7 @@ impl AppService {
             .as_ref()
             .ok_or_else(|| Error::config("尚未选择组网出口"))?;
         if profile.provider == MeshProvider::EasyTier
-            && self.inner.mesh.helper_executable().is_none()
+            && self.inner.mesh.controller().helper_executable().is_none()
         {
             return Err(Error::config(
                 "无法确认组网工作进程，请更新提权助手并重新连接组网",
@@ -396,7 +414,7 @@ impl AppService {
         node.id = target.gateway_id.clone();
         node.name = target.name.clone();
         node.enabled = true;
-        let snapshot = self.inner.mesh.snapshot();
+        let snapshot = self.inner.mesh.controller().snapshot();
         let has_ipv6 = |addrs: &[String]| {
             addrs.iter().any(|addr| {
                 addr.parse::<std::net::IpAddr>()
@@ -422,7 +440,7 @@ impl AppService {
                 .is_some_and(|peer| has_ipv6(&peer.addresses));
         Ok(MeshExitRuntime {
             node,
-            transport_process: self.inner.mesh.helper_executable(),
+            transport_process: self.inner.mesh.controller().helper_executable(),
             dns_address: if profile.provider == MeshProvider::Tailscale {
                 Some(
                     format!("{}:53", crate::mesh::DNS_ADDRESS)
@@ -451,9 +469,9 @@ impl AppService {
             .target
             .as_ref()
             .ok_or_else(|| Error::config("请先选择组网出口"))?;
-        let mut profile = self.inner.mesh.profile(&target.profile_id)?;
+        let mut profile = self.inner.mesh.controller().profile(&target.profile_id)?;
         profile.exit_node = target.address.clone();
-        let snapshot = self.inner.mesh.snapshot();
+        let snapshot = self.inner.mesh.controller().snapshot();
         let live_peer_id = snapshot
             .networks
             .iter()
@@ -473,11 +491,16 @@ impl AppService {
         });
         if !connected {
             self.ensure_helper().await.map_err(Error::other)?;
-            let _operation = self.inner.mesh.operation.lock().await;
-            self.inner.mesh.disconnect(profile.provider).await?;
+            let _operation = self.inner.mesh.controller().operation.lock().await;
+            self.inner
+                .mesh
+                .controller()
+                .disconnect(profile.provider)
+                .await?;
             let expected_peer = live_peer_id.as_deref().unwrap_or(&target.peer_id);
             self.inner
                 .mesh
+                .controller()
                 .start_profile(
                     profile.clone(),
                     &self.resource_network(),
@@ -489,16 +512,14 @@ impl AppService {
         self.inner
             .core
             .set_mesh_exit(Some(self.mesh_exit_runtime(model, &profile)?));
-        self.inner.mesh_reconnect.lock().remember(
-            profile.provider,
-            &profile.id,
-            profile.auto_reconnect,
-        );
-        *self.inner.mesh_client_profile.lock() = Some(profile);
+        self.inner.mesh.with_reconnect(|r| {
+            r.remember(profile.provider, &profile.id, profile.auto_reconnect);
+        });
+        self.inner.mesh.set_client_profile(Some(profile));
         Ok(())
     }
     pub(super) fn finish_idle_mode_switch(&self) {
-        if self.inner.mesh_client_profile.lock().is_none() {
+        if !self.inner.mesh.has_client_profile() {
             return;
         }
         let Some(_op) = self.inner.shell.ops().try_acquire_one(OpKind::Core) else {
@@ -513,20 +534,31 @@ impl AppService {
         });
     }
     pub(super) async fn restore_mesh_split_target(&self, op: &OpGuard) -> Result<()> {
-        let previous = self.inner.mesh_client_profile.lock().clone();
+        let previous = self.inner.mesh.client_profile_clone();
         if let Some(previous) = previous {
-            let _operation = self.inner.mesh.operation.lock().await;
-            let saved = self.inner.mesh.profile(&previous.id)?;
-            let still_connected = self.inner.mesh.snapshot().networks.iter().any(|n| {
-                n.profile_id == previous.id
-                    && !matches!(n.phase, MeshPhase::Disconnected | MeshPhase::Failed)
-                    && !n.user_stopped
-            });
+            let _operation = self.inner.mesh.controller().operation.lock().await;
+            let saved = self.inner.mesh.controller().profile(&previous.id)?;
+            let still_connected =
+                self.inner
+                    .mesh
+                    .controller()
+                    .snapshot()
+                    .networks
+                    .iter()
+                    .any(|n| {
+                        n.profile_id == previous.id
+                            && !matches!(n.phase, MeshPhase::Disconnected | MeshPhase::Failed)
+                            && !n.user_stopped
+                    });
             if still_connected && saved.exit_node != previous.exit_node {
-                self.inner.mesh.disconnect(saved.provider).await?;
+                self.inner
+                    .mesh
+                    .controller()
+                    .disconnect(saved.provider)
+                    .await?;
                 self.connect_mesh_worker(op, saved).await?;
             }
-            self.inner.mesh_client_profile.lock().take();
+            self.inner.mesh.take_client_profile();
         }
         self.inner.core.set_mesh_exit(None);
         Ok(())

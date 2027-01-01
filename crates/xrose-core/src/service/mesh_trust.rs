@@ -210,8 +210,8 @@ fn safe_name(s: &str) -> String {
 
 impl AppService {
     pub(super) fn trust_view(&self) -> TrustView {
-        let state = &self.inner.mesh_trust;
-        let mesh = self.inner.mesh.snapshot();
+        let state = &self.inner.mesh.trust();
+        let mesh = self.inner.mesh.controller().snapshot();
         let mut view = state.devices_for_mesh(&mesh);
         let now = Instant::now();
         let q = state.queue.lock();
@@ -254,7 +254,7 @@ impl AppService {
             RequestKind::Files { .. } => Action::Files,
         };
         let (tx, rx) = oneshot::channel();
-        let queue = &self.inner.mesh_trust.queue;
+        let queue = &self.inner.mesh.trust().queue;
         let view = PendingView {
             id: id.clone(),
             profile: profile.to_owned(),
@@ -292,21 +292,23 @@ impl AppService {
     }
 
     pub fn answer_mesh_trust(&self, id: &str, allow: bool, keys: BTreeSet<String>, remember: bool) {
-        let item = self.inner.mesh_trust.queue.lock().pending.remove(id);
+        let item = self.inner.mesh.trust().queue.lock().pending.remove(id);
         let Some(p) = item else { return };
         let now = Instant::now();
         if !allow {
-            self.inner
-                .mesh_trust
-                .queue
-                .lock()
-                .record_decision(&p.device, &p.view.kind, false, now);
+            self.inner.mesh.trust().queue.lock().record_decision(
+                &p.device,
+                &p.view.kind,
+                false,
+                now,
+            );
             self.publish_mesh_view();
             return;
         }
         let live = p.generation.is_none_or(|g| {
             self.inner
                 .mesh
+                .controller()
                 .trust_session(&p.view.profile)
                 .is_some_and(|s| s.0 == g)
         });
@@ -316,7 +318,8 @@ impl AppService {
             return;
         }
         self.inner
-            .mesh_trust
+            .mesh
+            .trust()
             .queue
             .lock()
             .record_decision(&p.device, &p.view.kind, true, now);
@@ -325,7 +328,7 @@ impl AppService {
     }
 
     pub fn set_mesh_pairing_window(&self, profile: &str, open: bool) {
-        let state = &self.inner.mesh_trust;
+        let state = &self.inner.mesh.trust();
         if !open {
             let mut queue = state.queue.lock();
             queue.windows.remove(profile);
