@@ -54,9 +54,9 @@ impl AppService {
     /// Apply the current privacy setting at copy time, even for older samples.
     pub fn network_report_text(&self) -> Option<String> {
         let settings = self.settings();
-        let report = self.inner.network_report.read().clone()?;
+        let report = self.inner.diagnostics.network_report_arc()?;
         let mut text = report.text(settings.privacy_mode);
-        if let Some(probe) = self.inner.nat_probe.read().as_ref() {
+        if let Some(probe) = self.inner.diagnostics.nat_probe_clone() {
             text.push('\n');
             text.push_str(
                 &probe
@@ -82,7 +82,7 @@ impl AppService {
             let _op = _op;
             let worker = service.clone();
             match tokio::task::spawn_blocking(move || worker.collect_network_report()).await {
-                Ok(report) => *service.inner.network_report.write() = Some(Arc::new(report)),
+                Ok(report) => service.inner.diagnostics.set_network_report(report),
                 Err(_) => service.toast(ToastLevel::Error, "读取系统网络状态失败，请重新检查"),
             }
         });
@@ -98,7 +98,7 @@ impl AppService {
         let Some(_op) = self.inner.shell.ops().try_acquire_one(OpKind::DnsProbe) else {
             return Ok(());
         };
-        *self.inner.dns_comparison.write() = None;
+        self.inner.diagnostics.clear_dns_comparison();
         let service = self.clone();
         self.spawn(async move {
             let _op = _op;
@@ -136,7 +136,7 @@ impl AppService {
                 settings.privacy_mode,
             )
             .await;
-            *service.inner.dns_comparison.write() = Some(Arc::new(result));
+            service.inner.diagnostics.set_dns_comparison(result);
         });
         Ok(())
     }

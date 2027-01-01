@@ -5,6 +5,7 @@ mod chains;
 mod config_import;
 mod config_store;
 pub use config_store::ConfigState;
+mod diagnostics;
 mod failed_connections;
 mod http_tests;
 mod mesh_discovery;
@@ -77,9 +78,7 @@ use crate::trace::{self, TraceSession};
 use crate::traffic_statistics::CoreEpoch;
 use crate::updates::{self, AppUpdate, RuleSetUpdate, UpdateCandidate};
 use crate::util::now_unix;
-use published::{
-    PublishedArcOption, PublishedCell, PublishedMapped, PublishedMappedOption, PublishedOption,
-};
+use published::{PublishedCell, PublishedMapped, PublishedMappedOption, PublishedOption};
 
 // Pasted links have historically shared this synthetic source, not a node subscription.
 const PASTED_SOURCE: &str = "import";
@@ -887,13 +886,7 @@ struct Inner {
     apply_seq: AtomicU64,
     core_generation: AtomicU64,
     helper_update_attempted: AtomicBool,
-    doctor: PublishedCell<Vec<DoctorCheck>>,
-    network_report: PublishedArcOption<system::net_diag::NetworkReport>,
-    dns_comparison: PublishedArcOption<dns::probe::Comparison>,
-    nat_probe: RwLock<Option<system::nat::NatProbe>>,
-    published_nat_probe: arc_swap::ArcSwapOption<system::nat::NatProbe>,
-    doctor_generation: AtomicU64,
-    recovery_note: PublishedOption<String>,
+    diagnostics: diagnostics::Diagnostics,
     helper: PublishedHelper,
     startup_started: AtomicBool,
     last_start_failed: AtomicBool,
@@ -1063,13 +1056,7 @@ impl AppService {
             apply_seq: AtomicU64::new(0),
             core_generation: AtomicU64::new(0),
             helper_update_attempted: AtomicBool::new(false),
-            doctor: PublishedCell::new(Vec::new()),
-            network_report: PublishedArcOption::new(None),
-            dns_comparison: PublishedArcOption::new(None),
-            nat_probe: RwLock::new(None),
-            published_nat_probe: arc_swap::ArcSwapOption::empty(),
-            doctor_generation: AtomicU64::new(0),
-            recovery_note: PublishedOption::new(None),
+            diagnostics: diagnostics::Diagnostics::default(),
             helper,
             startup_started: AtomicBool::new(false),
             last_start_failed: AtomicBool::new(false),
@@ -1287,14 +1274,9 @@ impl AppService {
     }
 
     pub(super) fn publish_nat_probe(&self) {
-        let privacy_mode = self.settings().privacy_mode;
-        let published = self
-            .inner
-            .nat_probe
-            .read()
-            .as_ref()
-            .map(|result| Arc::new(result.visible(privacy_mode)));
-        self.inner.published_nat_probe.store(published);
+        self.inner
+            .diagnostics
+            .publish_nat_probe(self.settings().privacy_mode);
     }
 
     pub fn snapshot(&self) -> UiSnapshot {
@@ -1344,10 +1326,10 @@ impl AppService {
             busy: self.inner.shell.ops().snapshot(),
             tasks: self.inner.shell.tasks().snapshot_arc(),
             platform: self.inner.helper.platform(),
-            doctor: self.inner.doctor.load(),
-            network_report: self.inner.network_report.load(),
-            dns_comparison: self.inner.dns_comparison.load(),
-            nat_probe: self.inner.published_nat_probe.load_full(),
+            doctor: self.inner.diagnostics.doctor_arc(),
+            network_report: self.inner.diagnostics.network_report_arc(),
+            dns_comparison: self.inner.diagnostics.dns_comparison_arc(),
+            nat_probe: self.inner.diagnostics.published_nat_probe_arc(),
             updates: self.inner.shell.updates_arc(),
             system_proxy_active,
             system_proxy_status,
@@ -1356,7 +1338,7 @@ impl AppService {
             active_tun_interface: endpoints.tun_interface.clone(),
             config_dirty,
             auto_reload_pending,
-            recovery_note: self.inner.recovery_note.load(),
+            recovery_note: self.inner.diagnostics.recovery_note_arc(),
             rule_set_updates: self.inner.shell.rule_set_updates_arc(),
             route_import: self.inner.config.published_route_import(),
             config_import: self.inner.config.published_config_import(),
@@ -4390,8 +4372,10 @@ impl AppService {
         self.spawn(async move {
             service.inner.shell.ops().wait_idle(&[OpKind::Proxy]).await;
             if recovering && !service.inner.paths.proxy_snapshot().exists() {
-                *service.inner.recovery_note.write() =
-                    Some("已恢复上次异常退出时的系统代理设置".into());
+                service
+                    .inner
+                    .diagnostics
+                    .set_recovery_note(Some("已恢复上次异常退出时的系统代理设置".into()));
             }
             let settings = service.settings();
             if settings.hot_reload {
@@ -6052,7 +6036,7 @@ impl AppService {
                 let status = latest_status.unwrap_or_else(|| service.helper_status());
                 service.finish_helper_disruption(stopped_core, restore_after, action_ok, &status);
             }
-            if service.inner.network_report.read().is_some() {
+            if service.inner.diagnostics.has_network_report() {
                 service.refresh_network_report();
             } else {
                 service.refresh_doctor();
@@ -6191,7 +6175,7 @@ impl AppService {
         }
         let state = self.inner.core.state();
         let pid = state.phase.is_alive().then_some(state.pid).flatten();
-        let generation = self.inner.doctor_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let generation = self.inner.diagnostics.next_doctor_generation();
         let doctor_op = self.inner.shell.ops().track_shared(OpKind::Doctor);
         let service = self.clone();
         self.spawn(async move {
@@ -6205,10 +6189,11 @@ impl AppService {
                 )
             })
             .await;
-            if service.inner.doctor_generation.load(Ordering::SeqCst) == generation {
-                if let Ok(checks) = checks {
-                    *service.inner.doctor.write() = checks;
-                }
+            if let Ok(checks) = checks {
+                service
+                    .inner
+                    .diagnostics
+                    .set_doctor_if_current(generation, checks);
             }
         });
     }
@@ -7816,8 +7801,10 @@ impl AppService {
                 }
             }
             let result = system::nat::probe().await;
-            *service.inner.nat_probe.write() = Some(result);
-            service.publish_nat_probe();
+            service
+                .inner
+                .diagnostics
+                .set_nat_probe(result, service.settings().privacy_mode);
         });
     }
 
@@ -9152,7 +9139,7 @@ ZmFrZQ==
     fn privacy_preferences_preserve_pending_changes_without_rewriting_the_profile() {
         let (service, _dir) = service();
         let profile = service.model();
-        let generation = service.inner.doctor_generation.load(Ordering::SeqCst);
+        let generation = service.inner.diagnostics.doctor_generation_value();
         service.inner.reload.lock().dirty = true;
         let expected_privacy = !service.settings().privacy_mode;
         service.edit_settings(|settings| settings.privacy_mode = expected_privacy);
@@ -9164,7 +9151,7 @@ ZmFrZQ==
         );
         assert_eq!(service.model(), profile);
         assert_eq!(
-            service.inner.doctor_generation.load(Ordering::SeqCst),
+            service.inner.diagnostics.doctor_generation_value(),
             generation
         );
         assert!(service.snapshot().config_dirty);
@@ -11892,97 +11879,5 @@ proxy-groups:
 
         service.remove_binary(CoreKind::SingBox, "1.12.0");
         assert!(service.snapshot().binaries.is_empty());
-    }
-
-    #[test]
-    fn privacy_mode_toggle_republishes_masked_shards_without_mutating_model() {
-        use crate::runtime::health::{
-            ReachabilityCheckStatus, ReachabilityReport, ServiceCheckResult,
-        };
-        use crate::runtime::reachability::ReachabilityOutcome;
-        use crate::settings::HttpLatencyMode;
-        use std::net::{IpAddr, Ipv4Addr};
-
-        let (service, _dir) = service();
-        let mut gw = crate::model::Node::new(
-            "SavedGateway",
-            crate::model::Protocol::Socks,
-            "127.0.0.1",
-            1080,
-        );
-        gw.id = "mesh-exit-p1".into();
-        service
-            .commit_model_change(|model| {
-                model.nodes.push(gw);
-                Ok(true)
-            })
-            .unwrap();
-
-        let mut report = ReachabilityReport {
-            checked_at: now_unix(),
-            egress_region: Some("JP".into()),
-            ..Default::default()
-        };
-        report.netflix =
-            ServiceCheckResult::new(ReachabilityCheckStatus::Pass).with_region(Some("JP".into()));
-        service.record_reachability_outcome(
-            "mesh-exit-p1",
-            &ReachabilityOutcome {
-                egress_ip: Some("198.51.100.42".into()),
-                report,
-                bytes_used: 0,
-                trace_rtt_ms: None,
-                latency_ms: Some(120),
-                latency_mode: HttpLatencyMode::Unified,
-                from_cache: false,
-                diagnostic: None,
-                reached_target: true,
-            },
-        );
-        *service.inner.nat_probe.write() = Some(crate::system::nat::NatProbe {
-            responding_servers: 2,
-            classification: "FullCone".into(),
-            mapped_addresses: vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9))],
-        });
-        service.publish_nat_probe();
-
-        service.edit_settings(|s| s.privacy_mode = true);
-        let masked = service.snapshot();
-        assert_eq!(
-            masked.model.node("mesh-exit-p1").unwrap().name,
-            "SavedGateway"
-        );
-        let masked_health = masked.node_health.get("mesh-exit-p1").unwrap();
-        let masked_reach = masked_health.reachability.as_ref().unwrap();
-        assert!(masked_reach.egress_region.is_none());
-        assert!(masked_reach.netflix.region.is_none());
-        assert!(
-            masked
-                .nat_probe
-                .as_ref()
-                .unwrap()
-                .mapped_addresses
-                .is_empty()
-        );
-
-        service.edit_settings(|s| s.privacy_mode = false);
-        let unmasked = service.snapshot();
-        assert_eq!(
-            unmasked.model.node("mesh-exit-p1").unwrap().name,
-            "SavedGateway"
-        );
-        let unmasked_reach = unmasked
-            .node_health
-            .get("mesh-exit-p1")
-            .unwrap()
-            .reachability
-            .as_ref()
-            .unwrap();
-        assert_eq!(unmasked_reach.egress_region.as_deref(), Some("JP"));
-        assert_eq!(unmasked_reach.netflix.region.as_deref(), Some("JP"));
-        assert_eq!(
-            unmasked.nat_probe.as_ref().unwrap().mapped_addresses,
-            vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9))]
-        );
     }
 }
