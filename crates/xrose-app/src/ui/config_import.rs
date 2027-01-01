@@ -279,7 +279,10 @@ impl AppView {
     ) -> Dialog {
         let p = palette(cx);
         let lang = self.lang();
-        let import_busy = self.snapshot.busy.iter().any(|k| k == "config-import");
+        let import_busy = self
+            .snapshot
+            .busy
+            .contains(&xrose_core::OpKind::ConfigImport);
         let busy = import_busy;
         let review = self.snapshot.config_import.clone();
         if let Some(view) = &review {

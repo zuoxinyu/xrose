@@ -16,7 +16,7 @@ const LATENCY_WIDTH: f32 = 72.;
 impl AppView {
     pub(super) fn dns_comparison_card(&self, cx: &mut Context<Self>) -> Div {
         let p = palette(cx);
-        let busy = self.snapshot.busy.iter().any(|s| s == "dns-probe");
+        let busy = self.snapshot.busy.contains(&xrose_core::OpKind::DnsProbe);
         let title = section_title(
             &p,
             self.tr("DNS 解析对比", "DNS comparison"),
@@ -143,7 +143,10 @@ impl AppView {
     pub(super) fn system_report_card(&self, cx: &mut Context<Self>) -> Div {
         let p = palette(cx);
         let report = self.snapshot.network_report.as_ref();
-        let busy = self.snapshot.busy.iter().any(|s| s == "network-report");
+        let busy = self
+            .snapshot
+            .busy
+            .contains(&xrose_core::OpKind::NetworkReport);
         let title = section_title(
             &p, self.tr("系统网络与环境诊断", "System network diagnostics"),
             self.tr("查看网卡、默认路由、系统 DNS 与代理、端口监听和提权助手状态",

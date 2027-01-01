@@ -35,7 +35,7 @@ pub mod util;
 
 pub use error::{Error, Result};
 pub use model::AppModel;
-pub use service::AppService;
+pub use service::{AppService, OpGuard, OpKind, OpSet, SharedOpGuard};
 pub use settings::Settings;
 
 /// Returns the `ring`-backed `rustls` crypto provider.

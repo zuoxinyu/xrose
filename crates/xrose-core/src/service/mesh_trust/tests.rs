@@ -59,7 +59,7 @@ async fn pending(s: &AppService) -> PendingView {
         if let Some(p) = s.trust_view().pending.into_iter().next() {
             return p;
         }
-        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(2)).await;
     }
 }
 fn permit() -> OwnedSemaphorePermit {

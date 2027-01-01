@@ -525,7 +525,7 @@ impl AppView {
                             .child(
                                 Button::new("ssh-dialog-submit")
                                     .primary()
-                                    .disabled(hidden || (connect_immediately && this.snapshot.busy.iter().any(|s| s == "mesh-ssh")))
+                                    .disabled(hidden || (connect_immediately && this.snapshot.busy.contains(&xrose_core::OpKind::MeshSsh)))
                                     .label(if connect_immediately {
                                         tr(lang, "打开终端", "Open terminal")
                                     } else {
@@ -719,7 +719,7 @@ impl AppView {
                             window.close_dialog(cx);
                         })))
                     .child(Button::new("remote-desktop-save").primary()
-                        .disabled(hidden || (launch && this.snapshot.busy.iter().any(|s| s == "mesh-desktop")))
+                        .disabled(hidden || (launch && this.snapshot.busy.contains(&xrose_core::OpKind::MeshDesktop)))
                         .label(if launch { tr(lang, "打开浏览器", "Open browser") } else { tr(lang, "保存", "Save") })
                         .on_click(cx.listener(|this, _, window, cx| this.submit_remote_desktop_dialog(window, cx))));
                 let close_view = cx.entity().downgrade();
@@ -770,7 +770,7 @@ impl AppView {
         }
         let p = palette(cx);
         let lang = self.lang();
-        let busy = self.snapshot.busy.iter().any(|b| b == "tailremote");
+        let busy = self.snapshot.busy.contains(&xrose_core::OpKind::TailRemote);
         let open = self.mesh_tailremote_popover_open;
 
         let status_color = if status.running {

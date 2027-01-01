@@ -95,11 +95,11 @@ impl AppService {
         if running {
             return;
         }
-        self.set_busy("proxy", true);
+        let op = self.inner.ops.try_acquire_one(OpKind::Proxy);
         let service = self.clone();
         self.inner
             .rt
-            .spawn_blocking(move || service.run_proxy_changes());
+            .spawn_blocking(move || service.run_proxy_changes(op));
     }
 
     pub fn reapply_system_proxy(&self) {
@@ -132,9 +132,7 @@ impl AppService {
             .store(true, Ordering::Release);
         if self.settings().system_proxy || self.inner.paths.proxy_snapshot().exists() {
             self.set_system_proxy(false);
-            while self.is_busy("proxy") {
-                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-            }
+            self.inner.ops.wait_idle(&[OpKind::Proxy]).await;
             if self.inner.paths.proxy_snapshot().exists() {
                 return Err(Error::other(
                     "系统代理未能还原，请先关闭系统代理后重试组网模式",
@@ -144,11 +142,11 @@ impl AppService {
         Ok(())
     }
 
-    pub(super) async fn update_mode_system_proxy(&self) -> Result<()> {
+    pub(super) async fn update_mode_system_proxy(&self, op: &OpGuard) -> Result<()> {
         if self.model().work_mode == WorkMode::Mesh {
             return self.suspend_proxy_for_mesh().await;
         }
-        self.restore_mesh_split_target().await?;
+        self.restore_mesh_split_target(op).await?;
         let suspended = self
             .inner
             .mesh_proxy_suspended
@@ -173,7 +171,8 @@ impl AppService {
         self.inner.proxy_requests.lock().stopping_core = false;
     }
 
-    fn run_proxy_changes(&self) {
+    fn run_proxy_changes(&self, op: Option<OpGuard>) {
+        let _op = op;
         let manager = self.inner.proxy.lock();
         loop {
             let next = {
@@ -182,7 +181,7 @@ impl AppService {
                     Some(enabled) if !requests.closing => enabled,
                     _ => {
                         requests.target = None;
-                        self.set_busy("proxy", false);
+                        drop(_op);
                         return;
                     }
                 }
@@ -469,7 +468,7 @@ mod tests {
             s.resume_system_proxy = true;
         });
         service.resume_startup_proxy();
-        assert!(!service.is_busy("proxy"));
+        assert!(!service.is_busy(&OpKind::Proxy));
         service.inner.proxy_requests.lock().next = Some(Change::Restore);
         assert!(!service.wait_for_proxy_listener());
         assert!(!service.inner.paths.proxy_snapshot().exists());
@@ -489,7 +488,7 @@ mod tests {
         let task = std::thread::spawn(move || {
             let snapshot = view.snapshot();
             tx.send((
-                snapshot.busy.iter().any(|key| key == "proxy"),
+                snapshot.busy.contains(&OpKind::Proxy),
                 snapshot.system_proxy_active,
             ))
             .unwrap();

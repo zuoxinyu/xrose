@@ -1,6 +1,7 @@
 //! Configurations are shared by explicit, expiring offers and committed after review.
 use super::{
-    AppService, ConfigSubdomain, ToastLevel, config_store::JointUpdate, mesh_discovery::Target,
+    AppService, ConfigSubdomain, OpKind, ToastLevel, config_store::JointUpdate,
+    mesh_discovery::Target,
 };
 use crate::{
     Error, Result,
@@ -131,10 +132,11 @@ impl AppService {
             return;
         };
         let service = self.clone();
-        if !self.inner.busy.write().insert("mesh-share".into()) {
+        let Some(_op) = self.inner.ops.try_acquire_one(OpKind::MeshShare) else {
             return;
-        }
+        };
         self.inner.rt.spawn_blocking(move || {
+            let _op = _op;
             let active = service.active_profile_id();
             let bundle = service.sync_capture(&Category::ALL.into());
             let view = Arc::new(ShareCatalog {
@@ -150,7 +152,6 @@ impl AppService {
                 bundle,
             }));
             service.publish_mesh_view();
-            service.set_busy("mesh-share", false);
         });
     }
     pub fn close_mesh_share(&self, profile: &str) {
@@ -179,9 +180,9 @@ impl AppService {
             return;
         }
         let service = self.clone();
-        if !self.inner.busy.write().insert("mesh-share".into()) {
+        let Some(op) = self.inner.ops.try_acquire_one(OpKind::MeshShare) else {
             return;
-        }
+        };
         self.inner.rt.spawn_blocking(move || {
             let result = (|| -> Result<()> {
                 if !service
@@ -236,7 +237,7 @@ impl AppService {
                 service.publish_mesh_view();
                 Ok(())
             })();
-            service.set_busy("mesh-share", false);
+            drop(op);
             if let Err(e) = result {
                 service.toast(ToastLevel::Error, e.to_string())
             }
@@ -270,9 +271,9 @@ impl AppService {
         self.receive_legacy(profile, peer, String::new());
     }
     fn receive_legacy(&self, profile: String, peer: String, code: String) {
-        if !self.inner.busy.write().insert("mesh-sync".into()) {
+        let Some(op) = self.inner.ops.try_acquire_one(OpKind::MeshSync) else {
             return;
-        }
+        };
         let service = self.clone();
         self.spawn(async move {
             let result = async {
@@ -313,7 +314,7 @@ impl AppService {
                 service.install_mesh_review(profile, peer, active, incoming)
             }
             .await;
-            service.set_busy("mesh-sync", false);
+            drop(op);
             if let Err(e) = result {
                 service.toast(ToastLevel::Error, e.to_string())
             }
@@ -361,15 +362,15 @@ impl AppService {
         self.publish_mesh_view();
     }
     pub fn merge_mesh_data(&self, id: String, keys: BTreeSet<String>) {
-        if !self.inner.busy.write().insert("mesh-sync".into()) {
+        let Some(op) = self.inner.ops.try_acquire_one(OpKind::MeshSync) else {
             return;
-        }
+        };
         let service = self.clone();
         self.spawn(async move {
             let _guard = service.inner.mesh.operation.lock().await;
             let result = service.commit_mesh_review(&id, &keys);
             service.publish_mesh_view();
-            service.set_busy("mesh-sync", false);
+            drop(op);
             match result {
                 Ok(()) => service.toast(ToastLevel::Success, "已合并所选配置"),
                 Err(e) => service.toast(ToastLevel::Error, e.to_string()),

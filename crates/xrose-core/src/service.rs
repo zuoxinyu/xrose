@@ -21,6 +21,8 @@ pub use mesh_tools::MeshLaunchTarget;
 pub mod mesh_trust;
 mod network_diagnostics;
 mod node_switch;
+mod ops;
+pub use ops::{OpGuard, OpKind, OpSet, SharedOpGuard};
 mod outbound_groups;
 mod published;
 mod recovery;
@@ -543,7 +545,7 @@ pub struct UiSnapshot {
     #[serde(default)]
     pub local_binaries: Arc<BTreeMap<String, crate::core::binary::LocalBinaryStatus>>,
     pub toasts: Arc<Vec<Toast>>,
-    pub busy: Arc<Vec<String>>,
+    pub busy: Arc<OpSet>,
     #[serde(default)]
     pub tasks: Arc<Vec<crate::tasks::BackgroundTask>>,
     pub platform: Arc<PlatformInfo>,
@@ -967,7 +969,7 @@ struct Inner {
     probe_budget: arc_swap::ArcSwap<ProbeBudgetCache>,
     downloads: PublishedCell<BTreeMap<String, crate::runtime::probe::DownloadResult>>,
     node_locations: PublishedCell<BTreeMap<String, NodeLocation>>,
-    busy: PublishedMapped<BTreeSet<String>, Vec<String>>,
+    ops: Arc<ops::OpRegistry>,
     toasts: PublishedToasts,
     proxy: Mutex<ProxyManager>,
     proxy_backend: system::ProxyBackend,
@@ -1163,6 +1165,8 @@ impl AppService {
             store.clone(),
             paths.clone(),
         );
+        let (reload_wake, _) = tokio::sync::watch::channel(());
+        let ops = ops::OpRegistry::new(reload_wake.clone());
         let inner = Arc::new(Inner {
             app_version: Arc::new(APP_VERSION.into()),
             local_binaries: Arc::new(PublishedCell::default()),
@@ -1201,7 +1205,7 @@ impl AppService {
             probe_budget,
             downloads: PublishedCell::new(BTreeMap::new()),
             node_locations: PublishedCell::new(BTreeMap::new()),
-            busy: PublishedMapped::new(BTreeSet::new(), |set| set.iter().cloned().collect()),
+            ops,
             toasts: PublishedToasts::default(),
             proxy_backend,
             #[cfg(target_os = "macos")]
@@ -1215,7 +1219,7 @@ impl AppService {
             }),
             compiled_json: PublishedOption::new(None),
             reload: reload::PublishedReload::default(),
-            reload_wake: tokio::sync::watch::channel(()).0,
+            reload_wake,
             reload_done_tx,
             apply_seq: AtomicU64::new(0),
             core_generation: AtomicU64::new(0),
@@ -1559,7 +1563,7 @@ impl AppService {
             binaries: self.inner.core.binaries().cached_list(),
             local_binaries: self.inner.local_binaries.load(),
             toasts: self.inner.toasts.active_arc(),
-            busy: self.inner.busy.load(),
+            busy: self.inner.ops.snapshot(),
             tasks: self.inner.tasks.snapshot_arc(),
             platform: self.inner.helper.platform(),
             doctor: self.inner.doctor.load(),
@@ -1632,9 +1636,9 @@ impl AppService {
         F: Fn(String, crate::settings::Language) -> Fut + Send + Sync + 'static,
         Fut: std::future::Future<Output = NodeLocation> + Send,
     {
-        if !self.inner.busy.write().insert("node-locations".into()) {
+        let Some(op) = self.inner.ops.try_acquire_one(OpKind::NodeLocations) else {
             return;
-        }
+        };
         let language = self.settings().language;
         let targets: BTreeMap<_, _> = self
             .model()
@@ -1664,7 +1668,7 @@ impl AppService {
                 .collect()
         };
         if targets.is_empty() {
-            self.set_busy("node-locations", false);
+            drop(op);
             self.toast(
                 ToastLevel::Info,
                 "没有可探测的服务器，节点可能已禁用或正在探测",
@@ -1673,6 +1677,7 @@ impl AppService {
         }
         let service = self.clone();
         self.spawn(async move {
+            let _op = op;
             use futures_util::{StreamExt, stream};
             let total = targets.len();
             let mut results = stream::iter(targets)
@@ -1686,7 +1691,7 @@ impl AppService {
                 found += usize::from(location.label.is_some());
                 service.inner.node_locations.write().insert(key, location);
             }
-            service.set_busy("node-locations", false);
+            drop(_op);
             service.toast(
                 if found == total {
                     ToastLevel::Success
@@ -1709,20 +1714,20 @@ impl AppService {
         self.inner.rt.spawn(future);
     }
 
-    fn set_busy(&self, key: &str, busy: bool) {
-        let mut set = self.inner.busy.write();
-        if busy {
-            set.insert(key.to_string());
-        } else {
-            set.remove(key);
-            if key == "core" {
-                self.inner.reload_wake.send_replace(());
-            }
-        }
+    pub fn is_busy(&self, kind: &OpKind) -> bool {
+        self.inner.ops.contains(kind)
     }
 
-    pub fn is_busy(&self, key: &str) -> bool {
-        self.inner.busy.read().contains(key)
+    pub fn try_acquire_op(&self, kind: OpKind) -> Option<OpGuard> {
+        self.inner.ops.try_acquire_one(kind)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold_busy_for_test(&self, kind: OpKind) -> OpGuard {
+        self.inner
+            .ops
+            .try_acquire_one(kind)
+            .expect("test busy operation already held")
     }
 
     pub fn subscribe_notifications(&self) -> std::sync::mpsc::Receiver<NotificationEvent> {
@@ -1967,7 +1972,7 @@ impl AppService {
     // ------------------------------------------------------------------
 
     pub fn switch_profile(&self, id: &str) -> Result<()> {
-        if self.is_busy("core") || self.is_busy("mesh-exit") {
+        if self.inner.ops.any_of(&[OpKind::Core, OpKind::MeshExit]) {
             return Err(Error::other("正在应用配置，请完成后再管理配置"));
         }
         if self.is_running() {
@@ -1988,7 +1993,7 @@ impl AppService {
     }
 
     pub fn create_profile(&self, name: impl Into<String>) -> Result<()> {
-        if self.is_busy("core") || self.is_busy("mesh-exit") {
+        if self.inner.ops.any_of(&[OpKind::Core, OpKind::MeshExit]) {
             return Err(Error::other("正在应用配置，请完成后再管理配置"));
         }
         if self.is_running() {
@@ -2003,7 +2008,7 @@ impl AppService {
     }
 
     pub fn delete_profile(&self, id: &str) -> Result<()> {
-        if self.is_busy("core") || self.is_busy("mesh-exit") {
+        if self.inner.ops.any_of(&[OpKind::Core, OpKind::MeshExit]) {
             return Err(Error::other("正在应用配置，请完成后再管理配置"));
         }
         if self.is_running() {
@@ -2076,7 +2081,7 @@ impl AppService {
 
     fn change_subscription(&self, id: &str, change: impl FnOnce(&mut Subscription)) -> Result<()> {
         self.inner.config.edit_subscriptions(false, |subs, store| {
-            if self.is_busy(&format!("sub:{id}")) {
+            if self.inner.ops.has_subscription(id) {
                 return Err(Error::other("订阅正在更新，请稍后再试"));
             }
             let index = subs
@@ -2188,7 +2193,7 @@ impl AppService {
     ) -> Result<()> {
         let disable_routing_cleanup =
             self.inner.config.edit_subscriptions(false, |subs, store| {
-                if self.is_busy(&format!("sub:{id}")) {
+                if self.inner.ops.has_subscription(id) {
                     return Err(Error::other("订阅正在更新，请稍后再试"));
                 }
                 let index = subs
@@ -2204,7 +2209,7 @@ impl AppService {
                 if import_dns {
                     for (other_idx, other) in subs.iter().enumerate() {
                         if other_idx != index && other.import_dns {
-                            if self.is_busy(&format!("sub:{}", other.id)) {
+                            if self.inner.ops.has_subscription(&other.id) {
                                 return Err(Error::other("其他订阅正在更新，请稍后再试"));
                             }
                             let mut next_other = other.clone();
@@ -2263,7 +2268,7 @@ impl AppService {
         }
         if expired_ids
             .iter()
-            .any(|id| self.is_busy(&format!("sub:{id}")))
+            .any(|id| self.inner.ops.has_subscription(id))
         {
             return Err(Error::other("部分过期订阅正在更新，请稍后再试"));
         }
@@ -2311,7 +2316,7 @@ impl AppService {
 
     pub fn delete_subscription(&self, id: &str) -> Result<()> {
         self.inner.config.edit_subscriptions(true, |subs, store| {
-            if self.is_busy(&format!("sub:{id}")) {
+            if self.inner.ops.has_subscription(id) {
                 return Err(Error::other("订阅正在更新，请稍后再试"));
             }
             store.delete_subscription(id)?;
@@ -2352,8 +2357,8 @@ impl AppService {
     }
 
     pub fn refresh_subscription(&self, id: &str) {
-        let subscription = match self.claim_subscription_refresh(id) {
-            Ok(subscription) => subscription,
+        let (subscription, op) = match self.claim_subscription_refresh(id) {
+            Ok(claimed) => claimed,
             Err(SubscriptionRefresh::Missing) => {
                 self.toast(ToastLevel::Error, "订阅不存在");
                 return;
@@ -2362,7 +2367,7 @@ impl AppService {
         };
         let service = self.clone();
         self.spawn(async move {
-            match service.execute_subscription_refresh(subscription).await {
+            match service.execute_subscription_refresh(subscription, op).await {
                 SubscriptionRefresh::NotModified { name } => {
                     service.toast(ToastLevel::Info, format!("“{name}”已是最新"));
                 }
@@ -2428,21 +2433,24 @@ impl AppService {
     fn claim_subscription_refresh(
         &self,
         id: &str,
-    ) -> std::result::Result<Subscription, SubscriptionRefresh> {
-        let key = format!("sub:{id}");
+    ) -> std::result::Result<(Subscription, OpGuard), SubscriptionRefresh> {
         let subs = self.subscriptions();
         let Some(subscription) = subs.iter().find(|s| s.id == id) else {
             return Err(SubscriptionRefresh::Missing);
         };
-        if !self.inner.busy.write().insert(key) {
+        let Some(op) = self
+            .inner
+            .ops
+            .try_acquire_one(OpKind::Subscription(id.to_owned()))
+        else {
             return Err(SubscriptionRefresh::Busy);
-        }
-        Ok(subscription.clone())
+        };
+        Ok((subscription.clone(), op))
     }
 
     async fn refresh_subscription_once(&self, id: &str) -> SubscriptionRefresh {
         match self.claim_subscription_refresh(id) {
-            Ok(subscription) => self.execute_subscription_refresh(subscription).await,
+            Ok((subscription, op)) => self.execute_subscription_refresh(subscription, op).await,
             Err(status) => status,
         }
     }
@@ -2450,8 +2458,8 @@ impl AppService {
     async fn execute_subscription_refresh(
         &self,
         subscription: Subscription,
+        _op: OpGuard,
     ) -> SubscriptionRefresh {
-        let key = format!("sub:{}", subscription.id);
         let settings = self.settings();
         let network = self
             .inner
@@ -2515,7 +2523,6 @@ impl AppService {
                 ) {
                     Ok(outcome) => outcome,
                     Err(error) => {
-                        self.set_busy(&key, false);
                         return SubscriptionRefresh::Failed {
                             name: subscription.name,
                             error: format!("保存订阅节点失败：{error}"),
@@ -2579,7 +2586,6 @@ impl AppService {
                 }
             }
         };
-        self.set_busy(&key, false);
         outcome
     }
 
@@ -2600,9 +2606,9 @@ impl AppService {
         self.spawn(async move {
             use futures_util::{StreamExt, stream};
             let results: Vec<_> = stream::iter(claimed)
-                .map(|subscription| {
+                .map(|(subscription, op)| {
                     let service = service.clone();
-                    async move { service.execute_subscription_refresh(subscription).await }
+                    async move { service.execute_subscription_refresh(subscription, op).await }
                 })
                 .buffer_unordered(4)
                 .collect()
@@ -3463,7 +3469,7 @@ impl AppService {
     }
 
     fn select_work_mode(&self, mode: WorkMode) -> Result<()> {
-        if self.is_busy("core") || self.is_busy("mesh-exit") {
+        if self.inner.ops.any_of(&[OpKind::Core, OpKind::MeshExit]) {
             return Err(Error::other("内核忙，请稍后重试"));
         }
         let core = self.settings().core;
@@ -3494,7 +3500,7 @@ impl AppService {
         if group_id.is_empty() && self.select_saved_mesh_gateway(node_id) {
             return;
         }
-        if self.is_busy("core") || self.is_busy("mesh-exit") {
+        if self.inner.ops.any_of(&[OpKind::Core, OpKind::MeshExit]) {
             return;
         }
         let settings = self.settings();
@@ -3808,17 +3814,6 @@ impl AppService {
     // Latency
     // ------------------------------------------------------------------
 
-    fn try_begin_probe(&self, key: &str) -> bool {
-        let mut busy = self.inner.busy.write();
-        if ["latency", "download", "reachability", "auto-probe"]
-            .iter()
-            .any(|k| busy.contains(*k))
-        {
-            return false;
-        }
-        busy.insert(key.to_owned())
-    }
-
     pub fn test_latency(&self, scope: LatencyScope) {
         self.test_latency_scope(scope, false);
     }
@@ -3828,7 +3823,11 @@ impl AppService {
     }
 
     fn test_latency_scope(&self, scope: LatencyScope, force_http: bool) {
-        if self.is_busy("latency") || self.is_busy("download") || self.is_busy("auto-probe") {
+        if self
+            .inner
+            .ops
+            .any_of(&[OpKind::Latency, OpKind::Download, OpKind::AutoProbe])
+        {
             return;
         }
         let model = self.model();
@@ -3873,19 +3872,23 @@ impl AppService {
             self.toast(ToastLevel::Warning, "没有可测试的节点");
             return;
         }
-        if !self.try_begin_probe("latency") {
+        let Some(op) = self.inner.ops.try_acquire_probe(
+            OpKind::Latency,
+            &[],
+            targets
+                .iter()
+                .map(|node| OpKind::LatencyTarget(node.id.clone())),
+        ) else {
             return;
-        }
+        };
         let total_count = targets.len();
-        for node in &targets {
-            self.set_busy(&format!("latency:{}", node.id), true);
-        }
         let latency_mode = settings.http_latency_mode;
         let interface_policy =
             crate::runtime::probe::ProbeInterfacePolicy::from_settings(&settings);
         let target = self.tray_probe_target();
         let service = self.clone();
         self.spawn(async move {
+            let op = op;
             use futures_util::{StreamExt, stream};
             let mut pending = stream::iter(targets)
                 .map(|node| {
@@ -3982,9 +3985,9 @@ impl AppService {
                 let _ = service.inner.store.set_latency(&entry);
                 service.inner.latency.write().insert(key.clone(), entry);
                 service.record_health_sample(sample);
-                service.set_busy(&format!("latency:{key}"), false);
+                op.release_key(&OpKind::LatencyTarget(key));
             }
-            service.set_busy("latency", false);
+            drop(op);
             if total_count > 1 {
                 service.toast(
                     ToastLevel::Info,
@@ -4004,7 +4007,11 @@ impl AppService {
     }
 
     pub fn test_downloads(&self, ids: &[String]) {
-        if self.is_busy("download") || self.is_busy("latency") || self.is_busy("auto-probe") {
+        if self
+            .inner
+            .ops
+            .any_of(&[OpKind::Download, OpKind::Latency, OpKind::AutoProbe])
+        {
             return;
         }
         let settings = self.settings();
@@ -4039,12 +4046,16 @@ impl AppService {
                 return;
             }
         };
-        if !self.try_begin_probe("download") {
+        let first_subkey = routes
+            .first()
+            .map(|(first_id, _)| OpKind::DownloadTarget(first_id.clone()));
+        let Some(op) = self
+            .inner
+            .ops
+            .try_acquire_probe(OpKind::Download, &[], first_subkey)
+        else {
             return;
-        }
-        if let Some((first_id, _)) = routes.first() {
-            self.set_busy(&format!("download:{first_id}"), true);
-        }
+        };
         let interface_policy =
             crate::runtime::probe::ProbeInterfacePolicy::from_settings(&settings);
         let target = self.tray_probe_target();
@@ -4054,7 +4065,7 @@ impl AppService {
             let count = routes.len();
             let mut successful = 0;
             for (node_id, route) in routes {
-                service.set_busy(&format!("download:{node_id}"), true);
+                op.add_subkey(OpKind::DownloadTarget(node_id.clone()));
                 service.inner.downloads.write().remove(&node_id);
                 let _mesh_guard = if route.uses_mesh_gateway() {
                     Some(service.inner.mesh.operation.lock().await)
@@ -4108,9 +4119,9 @@ impl AppService {
                     .downloads
                     .write()
                     .insert(node_id.clone(), entry);
-                service.set_busy(&format!("download:{node_id}"), false);
+                op.release_key(&OpKind::DownloadTarget(node_id));
             }
-            service.set_busy("download", false);
+            drop(op);
             if count > 1 {
                 service.toast(
                     ToastLevel::Info,
@@ -4550,7 +4561,7 @@ impl AppService {
             LogLevel::Info,
             format!("正在下载 {} 内核…", settings.core.display_name()),
         );
-        self.set_busy("install", true);
+        let install_op = self.inner.ops.acquire_async(&[OpKind::Install]).await;
         let result: Result<_> = async {
             let network = self.resource_network();
             let candidate = updates::check_core_update(settings.core, None, &network)
@@ -4599,7 +4610,7 @@ impl AppService {
             result
         }
         .await;
-        self.set_busy("install", false);
+        drop(install_op);
         let record = result?;
         settings
             .active_versions
@@ -4626,9 +4637,7 @@ impl AppService {
             self.recover_system_proxy();
         }
         self.spawn(async move {
-            while service.is_busy("proxy") {
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            }
+            service.inner.ops.wait_idle(&[OpKind::Proxy]).await;
             if recovering && !service.inner.paths.proxy_snapshot().exists() {
                 *service.inner.recovery_note.write() =
                     Some("已恢复上次异常退出时的系统代理设置".into());
@@ -4641,7 +4650,7 @@ impl AppService {
                 service.start_core();
                 #[cfg(windows)]
                 if settings.resume_system_proxy && !settings.system_proxy {
-                    while service.is_busy("core") {
+                    while service.is_busy(&OpKind::Core) {
                         if service.inner.shutting_down.load(Ordering::Acquire) {
                             return;
                         }
@@ -4655,9 +4664,7 @@ impl AppService {
                     && settings.proxy_resource_updates
                     && settings.update_proxy.as_str().is_empty()
                 {
-                    while service.is_busy("core") {
-                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                    }
+                    service.inner.ops.wait_idle(&[OpKind::Core]).await;
                 }
                 service.check_core_release(settings.core, false);
                 service.check_app_release(false);
@@ -4685,19 +4692,18 @@ impl AppService {
         if self.is_running() {
             return;
         }
-        {
-            let mut busy = self.inner.busy.write();
-            if !busy.insert("core".into()) {
-                return;
-            }
+        let Some((op, ())) = self.inner.ops.try_acquire_if(&[OpKind::Core], &[], || {
             self.inner.core_recovery.lock().cancel(false);
-        }
+            Some(())
+        }) else {
+            return;
+        };
         let seq = self.inner.apply_seq.fetch_add(1, Ordering::SeqCst) + 1;
         self.inner.last_start_failed.store(false, Ordering::Relaxed);
         if let Err(err) = self.sync_model_settings(true) {
             self.toast_save_error(&err);
             self.inner.last_start_failed.store(true, Ordering::Relaxed);
-            self.finish_apply_task(seq, false, false, false, false, Some(err.to_string()));
+            self.finish_apply_task(op, seq, false, false, false, false, Some(err.to_string()));
             return;
         }
         self.refresh_doctor();
@@ -4705,7 +4711,7 @@ impl AppService {
         self.spawn(async move {
             let rev_before = service.revisions();
             let (success, validation_failed, core_check_passed, message) =
-                match service.start_core_task().await {
+                match service.start_core_task(&op).await {
                     Ok((started, vfail, check_ok)) => (started, vfail, check_ok, None),
                     Err(error) => {
                         service.notify(ToastLevel::Error, error.clone());
@@ -4719,25 +4725,31 @@ impl AppService {
             if success {
                 service.inner.core_generation.fetch_add(1, Ordering::AcqRel);
             }
-            service.publish_finish_receipt(ApplyReceipt {
-                seq,
-                ok: success,
-                started: success,
-                rolled_back: false,
-                rollback_failed: false,
-                validation_failed,
-                restored: false,
-                restore_failed: false,
-                applied_global_rev: if success { rev_before.global } else { 0 },
-                applied_revision: success.then(|| rev_before.profile_revision_token()),
-                core_check_passed,
-                message,
-                finished_at: now_unix(),
-            });
+            service.publish_finish_receipt(
+                op,
+                ApplyReceipt {
+                    seq,
+                    ok: success,
+                    started: success,
+                    rolled_back: false,
+                    rollback_failed: false,
+                    validation_failed,
+                    restored: false,
+                    restore_failed: false,
+                    applied_global_rev: if success { rev_before.global } else { 0 },
+                    applied_revision: success.then(|| rev_before.profile_revision_token()),
+                    core_check_passed,
+                    message,
+                    finished_at: now_unix(),
+                },
+            );
         });
     }
 
-    async fn start_core_task(&self) -> std::result::Result<(bool, bool, Option<bool>), String> {
+    async fn start_core_task(
+        &self,
+        op: &OpGuard,
+    ) -> std::result::Result<(bool, bool, Option<bool>), String> {
         let cfg = self.config_state();
         let mut settings = (*cfg.settings).clone();
         let model = cfg.model.clone();
@@ -4769,7 +4781,7 @@ impl AppService {
         let result = self
             .inner
             .core
-            .start(&model, &settings, settings.core)
+            .start(op, &model, &settings, settings.core)
             .await;
         if model.work_mode != WorkMode::Mesh {
             if matches!(result, Err(Error::Process(_))) || result.as_ref().is_ok_and(|o| o.started)
@@ -4785,7 +4797,7 @@ impl AppService {
             self.reset_runtime_telemetry();
             self.sync_vpn_monitor();
             self.finish_config_apply(&model, &settings);
-            self.update_mode_system_proxy()
+            self.update_mode_system_proxy(op)
                 .await
                 .map_err(|e| e.to_string())?;
         }
@@ -4796,23 +4808,28 @@ impl AppService {
         self.inner
             .mesh_takeover_requested
             .store(false, Ordering::Release);
-        {
-            let mut busy = self.inner.busy.write();
-            let in_flight = busy.contains("core");
-            self.inner.core_recovery.lock().cancel(in_flight);
-            if in_flight || !self.is_running() {
-                return;
-            }
-            busy.insert("core".into());
-        }
+        let Some((op, ())) = self.inner.ops.try_acquire_if(&[OpKind::Core], &[], || {
+            self.inner.core_recovery.lock().cancel(false);
+            self.is_running().then_some(())
+        }) else {
+            self.inner
+                .core_recovery
+                .lock()
+                .cancel(self.is_busy(&OpKind::Core));
+            return;
+        };
         let seq = self.inner.apply_seq.fetch_add(1, Ordering::SeqCst) + 1;
-        self.inner.reload.lock().due = None;
+        {
+            let mut reload = self.inner.reload.lock();
+            reload.due = None;
+            reload.force_immediate = false;
+        }
         self.stop_managed_proxy();
         let service = self.clone();
         self.spawn(async move {
             service.poll_traffic_statistics().await;
             service.flush_traffic_statistics().await;
-            let result = service.inner.core.stop().await;
+            let result = service.inner.core.stop(&op).await;
             service.cleanup_tun_via_helper().await;
             let (ok, msg) = match result {
                 Ok(()) => {
@@ -4830,7 +4847,7 @@ impl AppService {
             if ok {
                 service.inner.core_generation.fetch_add(1, Ordering::AcqRel);
             }
-            service.finish_apply_task(seq, ok, false, false, false, msg);
+            service.finish_apply_task(op, seq, ok, false, false, false, msg);
         });
     }
 
@@ -4844,10 +4861,10 @@ impl AppService {
 
     /// Start or stop both proxy core and mesh networks from a single control.
     pub fn toggle_proxy_and_mesh(&self) {
-        if self.is_busy("core")
-            || self.is_busy("mesh")
-            || self.is_busy("mesh-exit")
-            || self.is_busy("power")
+        if self
+            .inner
+            .ops
+            .any_of(&[OpKind::Core, OpKind::Mesh, OpKind::MeshExit, OpKind::Power])
         {
             return;
         }
@@ -4894,21 +4911,23 @@ impl AppService {
             if !core_running && disconnect_providers.is_empty() {
                 return;
             }
-            if !self.inner.busy.write().insert("power".into()) {
+            let Some(power_op) = self.inner.ops.try_acquire_one(OpKind::Power) else {
                 return;
-            }
+            };
             if core_running {
                 self.stop_core();
             }
             let service = self.clone();
             self.spawn(async move {
+                let _power_op = power_op;
                 service
                     .disconnect_mesh_sequence(&disconnect_providers)
                     .await;
-                while service.is_busy("core") || service.is_busy("mesh") {
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                }
-                service.set_busy("power", false);
+                service
+                    .inner
+                    .ops
+                    .wait_idle(&[OpKind::Core, OpKind::Mesh])
+                    .await;
             });
             return;
         }
@@ -4924,20 +4943,22 @@ impl AppService {
         if !plan.start_core && plan.mesh_profile_ids.is_empty() {
             return;
         }
-        if !self.inner.busy.write().insert("power".into()) {
+        let Some(power_op) = self.inner.ops.try_acquire_one(OpKind::Power) else {
             return;
-        }
+        };
         if plan.start_core {
             self.start_core();
         }
         let service = self.clone();
         let mesh_ids = plan.mesh_profile_ids;
         self.spawn(async move {
+            let _power_op = power_op;
             service.connect_mesh_sequence(&mesh_ids).await;
-            while service.is_busy("core") || service.is_busy("mesh") {
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            }
-            service.set_busy("power", false);
+            service
+                .inner
+                .ops
+                .wait_idle(&[OpKind::Core, OpKind::Mesh])
+                .await;
         });
     }
 
@@ -4954,13 +4975,12 @@ impl AppService {
     async fn run_mesh_sequence<T>(&self, items: &[T], mut step: impl FnMut(&T)) {
         for item in items {
             // mesh_action has a shared operation gate; await each item rather than dropping the next request.
-            while self.is_busy("mesh") || self.is_busy("core") {
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            }
+            self.inner
+                .ops
+                .wait_idle(&[OpKind::Mesh, OpKind::Core])
+                .await;
             step(item);
-            while self.is_busy("mesh") {
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            }
+            self.inner.ops.wait_idle(&[OpKind::Mesh]).await;
         }
     }
 
@@ -4979,9 +4999,20 @@ impl AppService {
         &self,
     ) -> (u64, tokio::sync::watch::Receiver<ApplyReceipt>) {
         let rx = self.inner.reload_done_tx.subscribe();
+        let prev_seq = self.inner.apply_seq.load(Ordering::SeqCst);
         self.apply_config_silent();
-        let seq = self.inner.apply_seq.load(Ordering::SeqCst);
-        (seq, rx)
+        let after_seq = self.inner.apply_seq.load(Ordering::SeqCst);
+        if after_seq > prev_seq {
+            return (after_seq, rx);
+        }
+        {
+            let mut reload = self.inner.reload.lock();
+            reload.dirty = true;
+            reload.force_immediate = true;
+            reload.due = Some(std::time::Instant::now());
+        }
+        self.inner.reload_wake.send_replace(());
+        (prev_seq + 1, rx)
     }
 
     pub(crate) fn trigger_start_and_subscribe(
@@ -5002,13 +5033,14 @@ impl AppService {
         (seq, rx)
     }
 
-    fn publish_finish_receipt(&self, receipt: ApplyReceipt) {
-        self.set_busy("core", false);
+    fn publish_finish_receipt(&self, op: OpGuard, receipt: ApplyReceipt) {
+        drop(op);
         self.publish_apply_receipt(receipt);
     }
 
     fn finish_apply_task(
         &self,
+        op: OpGuard,
         seq: u64,
         ok: bool,
         started: bool,
@@ -5016,21 +5048,24 @@ impl AppService {
         rollback_failed: bool,
         message: Option<String>,
     ) {
-        self.publish_finish_receipt(ApplyReceipt {
-            seq,
-            ok,
-            started,
-            rolled_back,
-            rollback_failed,
-            validation_failed: false,
-            restored: rolled_back && !rollback_failed,
-            restore_failed: rollback_failed,
-            applied_global_rev: 0,
-            applied_revision: None,
-            core_check_passed: None,
-            message,
-            finished_at: now_unix(),
-        });
+        self.publish_finish_receipt(
+            op,
+            ApplyReceipt {
+                seq,
+                ok,
+                started,
+                rolled_back,
+                rollback_failed,
+                validation_failed: false,
+                restored: rolled_back && !rollback_failed,
+                restore_failed: rollback_failed,
+                applied_global_rev: 0,
+                applied_revision: None,
+                core_check_passed: None,
+                message,
+                finished_at: now_unix(),
+            },
+        );
     }
 
     fn apply_config_with_tun_cleanup(
@@ -5039,12 +5074,12 @@ impl AppService {
         automatic: bool,
         notify_success: bool,
     ) {
-        let Some(seq) = self.claim_config_apply(automatic) else {
+        let Some((op, seq)) = self.claim_config_apply(automatic) else {
             return;
         };
         if let Err(err) = self.sync_model_settings(true) {
             self.toast_save_error(&err);
-            self.finish_apply_task(seq, false, false, false, false, Some(err.to_string()));
+            self.finish_apply_task(op, seq, false, false, false, false, Some(err.to_string()));
             return;
         }
         self.refresh_doctor();
@@ -5055,7 +5090,7 @@ impl AppService {
             let mut settings = (*base_settings).clone();
             if let Err(error) = service.prepare_mesh_mode(&model).await {
                 let msg = error.to_string();
-                service.finish_apply_task(seq, false, false, false, false, Some(msg.clone()));
+                service.finish_apply_task(op, seq, false, false, false, false, Some(msg.clone()));
                 service.notify(ToastLevel::Error, msg);
                 return;
             }
@@ -5071,39 +5106,50 @@ impl AppService {
                 crate::adapters::adapter_for(settings.core).compile(&model, &settings, &ctx)
             {
                 let msg = err.to_string();
-                service.publish_finish_receipt(ApplyReceipt {
-                    seq,
-                    ok: false,
-                    started: false,
-                    rolled_back: false,
-                    rollback_failed: false,
-                    validation_failed: true,
-                    restored: false,
-                    restore_failed: false,
-                    applied_global_rev: 0,
-                    applied_revision: None,
-                    core_check_passed: Some(false),
-                    message: Some(msg.clone()),
-                    finished_at: now_unix(),
-                });
+                service.publish_finish_receipt(
+                    op,
+                    ApplyReceipt {
+                        seq,
+                        ok: false,
+                        started: false,
+                        rolled_back: false,
+                        rollback_failed: false,
+                        validation_failed: true,
+                        restored: false,
+                        restore_failed: false,
+                        applied_global_rev: 0,
+                        applied_revision: None,
+                        core_check_passed: Some(false),
+                        message: Some(msg.clone()),
+                        finished_at: now_unix(),
+                    },
+                );
                 service.notify(ToastLevel::Error, msg);
                 return;
             }
             if let Err(err) = service.ensure_core_binary(&mut settings).await {
                 let msg = format!("准备内核失败：{err}");
-                service.finish_apply_task(seq, false, false, false, false, Some(msg.clone()));
+                service.finish_apply_task(op, seq, false, false, false, false, Some(msg.clone()));
                 service.notify(ToastLevel::Error, msg);
                 return;
             }
             // Prepare dependencies even when applying a stopped configuration.
             if let Err(err) = service.ensure_rule_sets(&model, &settings).await {
-                service.finish_apply_task(seq, false, false, false, false, Some(err.clone()));
+                service.finish_apply_task(op, seq, false, false, false, false, Some(err.clone()));
                 service.notify(ToastLevel::Error, err);
                 return;
             }
             if was_running {
                 if let Err(err) = service.ensure_tun_helper().await {
-                    service.finish_apply_task(seq, false, false, false, false, Some(err.clone()));
+                    service.finish_apply_task(
+                        op,
+                        seq,
+                        false,
+                        false,
+                        false,
+                        false,
+                        Some(err.clone()),
+                    );
                     service.notify(ToastLevel::Error, err);
                     return;
                 }
@@ -5114,6 +5160,7 @@ impl AppService {
             }
             if automatic && !service.settings().hot_reload {
                 service.finish_apply_task(
+                    op,
                     seq,
                     false,
                     false,
@@ -5127,7 +5174,7 @@ impl AppService {
                 service
                     .inner
                     .core
-                    .reload_detailed(&model, &settings, async {
+                    .reload_detailed(&op, &model, &settings, async {
                         if cleanup_old_tun {
                             service.cleanup_tun_interface_via_helper().await;
                         }
@@ -5177,14 +5224,14 @@ impl AppService {
                         service.reset_runtime_telemetry();
                         service.sync_vpn_monitor();
                         service.finish_config_apply(&model, &settings);
-                        if let Err(error) = service.update_mode_system_proxy().await {
+                        if let Err(error) = service.update_mode_system_proxy(&op).await {
                             service.notify(ToastLevel::Error, error.to_string());
                         }
                         if notify_success {
                             service.toast(ToastLevel::Success, "配置已应用，内核已重载");
                         }
                     } else if !was_running && ok {
-                        if let Err(error) = service.update_mode_system_proxy().await {
+                        if let Err(error) = service.update_mode_system_proxy(&op).await {
                             service.notify(ToastLevel::Error, error.to_string());
                         }
                         service.finish_config_apply(&model, &settings);
@@ -5200,41 +5247,44 @@ impl AppService {
                         service.inner.core_generation.fetch_add(1, Ordering::AcqRel);
                     }
                     let validation_failed = detail.validation.as_ref().is_some_and(|v| !v.ok);
-                    service.publish_finish_receipt(ApplyReceipt {
-                        seq,
-                        ok: overall_ok,
-                        started: detail.started,
-                        rolled_back: detail.rolled_back,
-                        rollback_failed: detail.rollback_failed,
-                        validation_failed,
-                        restored: detail.rolled_back && !detail.rollback_failed,
-                        restore_failed: detail.rollback_failed,
-                        applied_global_rev: if overall_ok { rev_at_compile.global } else { 0 },
-                        applied_revision: overall_ok
-                            .then(|| rev_at_compile.profile_revision_token()),
-                        core_check_passed: detail.validation.as_ref().map(|v| v.ok),
-                        message: detail.message,
-                        finished_at: now_unix(),
-                    });
+                    service.publish_finish_receipt(
+                        op,
+                        ApplyReceipt {
+                            seq,
+                            ok: overall_ok,
+                            started: detail.started,
+                            rolled_back: detail.rolled_back,
+                            rollback_failed: detail.rollback_failed,
+                            validation_failed,
+                            restored: detail.rolled_back && !detail.rollback_failed,
+                            restore_failed: detail.rollback_failed,
+                            applied_global_rev: if overall_ok { rev_at_compile.global } else { 0 },
+                            applied_revision: overall_ok
+                                .then(|| rev_at_compile.profile_revision_token()),
+                            core_check_passed: detail.validation.as_ref().map(|v| v.ok),
+                            message: detail.message,
+                            finished_at: now_unix(),
+                        },
+                    );
                 }
                 Err(err) => {
                     let msg = format!("应用配置失败：{err}");
                     service.notify(ToastLevel::Error, msg.clone());
-                    service.finish_apply_task(seq, false, false, false, false, Some(msg));
+                    service.finish_apply_task(op, seq, false, false, false, false, Some(msg));
                 }
             }
         });
     }
 
     pub fn validate_config(&self) {
-        if self.is_busy("validate") {
+        let Some(op) = self.inner.ops.try_acquire_one(OpKind::Validate) else {
             return;
-        }
+        };
         if let Err(err) = self.sync_model_settings(false) {
+            drop(op);
             self.toast_save_error(&err);
             return;
         }
-        self.set_busy("validate", true);
         let service = self.clone();
         self.spawn(async move {
             let cfg = service.config_state();
@@ -5243,7 +5293,7 @@ impl AppService {
                 .core
                 .prepare(&cfg.model, &cfg.settings, cfg.settings.core)
                 .await;
-            service.set_busy("validate", false);
+            drop(op);
             match result {
                 Ok(outcome) => {
                     service.record_outcome(&outcome);
@@ -5308,7 +5358,7 @@ impl AppService {
                 .inner
                 .config
                 .edit_settings_validated(change, |old, new, current_model| {
-                    if self.is_busy("autostart") && new.autostart != old.autostart {
+                    if self.is_busy(&OpKind::Autostart) && new.autostart != old.autostart {
                         return Err((ToastLevel::Info, "正在设置登录启动，请稍后重试".into()));
                     }
                     if new.lan_auth && !new.lan_account.valid() {
@@ -5392,13 +5442,13 @@ impl AppService {
             let service = self.clone();
             let new_login_enabled = saved.login_enabled();
             let old_autostart = old.autostart;
-            self.set_busy("autostart", true);
+            let op = self.inner.ops.try_acquire_one(OpKind::Autostart);
             self.spawn(async move {
                 let result = tokio::task::spawn_blocking(move || {
                     system::autostart::set_enabled(new_login_enabled)
                 })
                 .await;
-                service.set_busy("autostart", false);
+                drop(op);
                 if !matches!(result, Ok(Ok(()))) {
                     let _ = service.try_edit_settings(|current| {
                         current.autostart = old_autostart;
@@ -5478,7 +5528,7 @@ impl AppService {
             self.toast(ToastLevel::Warning, "当前内核不支持 TUN，请更新内核");
             return;
         }
-        if self.is_busy("core") {
+        if self.is_busy(&OpKind::Core) {
             self.toast(ToastLevel::Info, "内核正在处理，请稍后再切换 TUN");
             return;
         }
@@ -5511,7 +5561,7 @@ impl AppService {
 
     /// Quick routing switch used by the tray, applying through a validated restart.
     pub fn switch_route_preset(&self, preset: RoutePreset) {
-        if self.is_busy("core") {
+        if self.is_busy(&OpKind::Core) {
             self.toast(ToastLevel::Info, "内核正在处理，请稍后再切换路由");
             return;
         }
@@ -6020,9 +6070,10 @@ impl AppService {
     /// Re-probes the helper in the background and updates the snapshot.
     pub fn refresh_helper_status(&self) {
         privilege::invalidate_status();
-        self.set_busy("doctor", true);
+        let doctor_op = self.inner.ops.track_shared(OpKind::Doctor);
         let service = self.clone();
         self.spawn(async move {
+            let _doctor_op = doctor_op;
             let status = tokio::task::spawn_blocking(privilege::status).await;
             if let Ok(status) = status {
                 *service.inner.helper.write() = status;
@@ -6040,10 +6091,10 @@ impl AppService {
         let Ok(current) = tokio::task::spawn_blocking(privilege::status).await else {
             return;
         };
-        if !self.claim_helper_update(&current) {
+        let Some(op) = self.claim_helper_update(&current) else {
             return;
-        }
-        let stopped_core = self.prepare_helper_disruption(true).await;
+        };
+        let stopped_core = self.prepare_helper_disruption(&op, true).await;
         self.toast(ToastLevel::Info, "正在更新提权助手，请完成系统授权");
         let outcome = tokio::task::spawn_blocking(privilege::update).await;
         let status = tokio::task::spawn_blocking(|| {
@@ -6053,8 +6104,7 @@ impl AppService {
         .await
         .unwrap_or(current);
         *self.inner.helper.write() = status.clone();
-        self.set_busy("helper", false);
-        self.inner.reload_wake.send_replace(());
+        drop(op);
         let action_ok = match outcome {
             Ok(Ok(message)) => {
                 self.toast(ToastLevel::Success, message);
@@ -6078,38 +6128,37 @@ impl AppService {
         self.finish_helper_disruption(stopped_core, true, action_ok, &status);
     }
 
-    fn claim_helper_update(&self, status: &HelperStatus) -> bool {
+    fn claim_helper_update(&self, status: &HelperStatus) -> Option<OpGuard> {
         if !(status.supported
             && status.installed
             && status.needs_update
             && self.settings().hot_reload)
         {
-            return false;
+            return None;
         }
-        let mut busy = self.inner.busy.write();
-        if busy.contains("helper")
-            || self
-                .inner
-                .helper_update_attempted
-                .swap(true, Ordering::SeqCst)
-        {
-            return false;
-        }
-        busy.insert("helper".into());
-        true
+        self.inner
+            .ops
+            .try_acquire_if(&[OpKind::Helper], &[], || {
+                (!self
+                    .inner
+                    .helper_update_attempted
+                    .swap(true, Ordering::SeqCst))
+                .then_some(())
+            })
+            .map(|(op, _)| op)
     }
 
     /// Called on a blocking worker with helper_lock held. A declined elevation
     /// prompt can be retried manually without prompting again on every use.
     fn update_outdated_helper(&self, status: HelperStatus) -> HelperStatus {
-        if !self.claim_helper_update(&status) {
+        let Some(op) = self.claim_helper_update(&status) else {
             return status;
-        }
+        };
         self.toast(ToastLevel::Info, "正在更新提权助手，请完成系统授权");
         let result = privilege::update();
         privilege::invalidate_status();
         let status = privilege::status();
-        self.set_busy("helper", false);
+        drop(op);
         match result {
             Ok(message) => self.toast(ToastLevel::Success, message),
             Err(err) => self.notify(
@@ -6120,7 +6169,7 @@ impl AppService {
         status
     }
 
-    async fn prepare_helper_disruption(&self, restore_after: bool) -> bool {
+    async fn prepare_helper_disruption(&self, op: &OpGuard, restore_after: bool) -> bool {
         if !restore_after && self.runtime_uses_tun() && !privilege::is_elevated() {
             self.inner.core_recovery.lock().cancel(false);
             self.inner
@@ -6134,7 +6183,7 @@ impl AppService {
             if !restore_after {
                 self.stop_managed_proxy();
             }
-            let _ = self.inner.core.stop().await;
+            let _ = self.inner.core.stop(op).await;
             self.cleanup_tun_via_helper().await;
             self.reset_runtime_telemetry();
             self.inner.core_generation.fetch_add(1, Ordering::AcqRel);
@@ -6195,14 +6244,14 @@ impl AppService {
         restore_after: bool,
         action: fn() -> Result<String>,
     ) {
-        if !self.inner.busy.write().insert("helper".into()) {
+        let Some(op) = self.inner.ops.try_acquire_one(OpKind::Helper) else {
             return;
-        }
+        };
         let service = self.clone();
         self.spawn(async move {
             let _guard = service.inner.helper_lock.lock().await;
             let stopped_core = if disrupts_helper {
-                service.prepare_helper_disruption(restore_after).await
+                service.prepare_helper_disruption(&op, restore_after).await
             } else {
                 false
             };
@@ -6232,8 +6281,7 @@ impl AppService {
                     service.notify(ToastLevel::Error, format!("{label}任务异常：{err}"));
                 }
             }
-            service.set_busy("helper", false);
-            service.inner.reload_wake.send_replace(());
+            drop(op);
             if disrupts_helper {
                 let status = latest_status.unwrap_or_else(|| service.helper_status());
                 service.finish_helper_disruption(stopped_core, restore_after, action_ok, &status);
@@ -6378,9 +6426,10 @@ impl AppService {
         let state = self.inner.core.state();
         let pid = state.phase.is_alive().then_some(state.pid).flatten();
         let generation = self.inner.doctor_generation.fetch_add(1, Ordering::SeqCst) + 1;
-        self.set_busy("doctor", true);
+        let doctor_op = self.inner.ops.track_shared(OpKind::Doctor);
         let service = self.clone();
         self.spawn(async move {
+            let _doctor_op = doctor_op;
             let checks = tokio::task::spawn_blocking(move || {
                 system::tun::diagnose_for_process(
                     &model,
@@ -6394,7 +6443,6 @@ impl AppService {
                 if let Ok(checks) = checks {
                     *service.inner.doctor.write() = checks;
                 }
-                service.set_busy("doctor", false);
             }
         });
     }
@@ -6563,11 +6611,12 @@ impl AppService {
     }
 
     pub fn install_core_update(&self, core: CoreKind) {
-        if !self.inner.busy.write().insert("install".into()) {
+        let Some(op) = self.inner.ops.try_acquire_one(OpKind::Install) else {
             return;
-        }
+        };
         let service = self.clone();
         self.spawn(async move {
+            let _op = op;
             let _install = service.inner.install_lock.lock().await;
             let settings = service.settings();
             let network = service.resource_network();
@@ -6578,7 +6627,7 @@ impl AppService {
                 Ok(Some(candidate)) => candidate,
                 Ok(None) => {
                     service.record_core_check(core, &settings, Ok(None));
-                    service.set_busy("install", false);
+                    drop(_op);
                     service.toast(
                         ToastLevel::Info,
                         format!("{} 已是最新版本", core.display_name()),
@@ -6586,7 +6635,7 @@ impl AppService {
                     return;
                 }
                 Err(err) => {
-                    service.set_busy("install", false);
+                    drop(_op);
                     service.toast(ToastLevel::Error, format!("检查更新失败：{err}"));
                     return;
                 }
@@ -6595,7 +6644,7 @@ impl AppService {
                 Some(url) => match updates::download_checksum(url, &network).await {
                     Ok(checksum) => checksum,
                     Err(err) => {
-                        service.set_busy("install", false);
+                        drop(_op);
                         service.toast(ToastLevel::Error, format!("获取校验文件失败：{err}"));
                         return;
                     }
@@ -6648,7 +6697,7 @@ impl AppService {
                             .insert(core.as_str().into(), version_str);
                         Ok(())
                     }) {
-                        service.set_busy("install", false);
+                        drop(_op);
                         service.notify(ToastLevel::Error, format!("内核已下载，但启用失败：{err}"));
                         return;
                     }
@@ -6661,7 +6710,7 @@ impl AppService {
                 }
                 Err(err) => service.notify(ToastLevel::Error, format!("安装失败：{err}")),
             }
-            service.set_busy("install", false);
+            drop(_op);
         });
     }
 
@@ -6682,7 +6731,7 @@ impl AppService {
             .rule_set_lock
             .try_lock()
             .map_err(|_| busy_error())?;
-        if self.is_busy("rulesets") || self.is_busy("core") {
+        if self.inner.ops.any_of(&[OpKind::RuleSets, OpKind::Core]) {
             return Err(busy_error());
         }
         let mut changed_tags = Vec::new();
@@ -6726,9 +6775,9 @@ impl AppService {
     }
 
     pub fn sync_rule_sets(&self) {
-        if !self.inner.busy.write().insert("rulesets".into()) {
+        let Some(op) = self.inner.ops.try_acquire_one(OpKind::RuleSets) else {
             return;
-        }
+        };
         let service = self.clone();
         self.spawn(async move {
             let _lock = service.inner.rule_set_lock.lock().await;
@@ -6740,7 +6789,7 @@ impl AppService {
                 .iter()
                 .filter(|r| r.status == "not-modified")
                 .count();
-            service.set_busy("rulesets", false);
+            drop(op);
             service.toast(
                 if failed > 0 {
                     ToastLevel::Warning
@@ -6884,10 +6933,9 @@ impl AppService {
     }
 
     pub fn export_recording(&self) {
-        if self.is_busy("recording-export") {
+        let Some(_op) = self.inner.ops.try_acquire_one(OpKind::RecordingExport) else {
             return;
-        }
-        self.set_busy("recording-export", true);
+        };
         let recording = self.inner.recording.lock().clone();
         let path = self.inner.paths.logs_dir().join(format!(
             "connections-{}.json",
@@ -6895,6 +6943,7 @@ impl AppService {
         ));
         let service = self.clone();
         self.spawn(async move {
+            let _op = _op;
             let result = async {
                 let json = serde_json::to_vec_pretty(&recording)?;
                 tokio::fs::write(&path, json).await?;
@@ -6908,7 +6957,6 @@ impl AppService {
                 ),
                 Err(err) => service.toast(ToastLevel::Error, format!("导出录制失败：{err}")),
             }
-            service.set_busy("recording-export", false);
         });
     }
 
@@ -7007,11 +7055,12 @@ impl AppService {
 
     /// Firewall shortcuts apply the saved rule immediately to the running core.
     pub fn block_connection_target(&self, target: DiagnosticTarget, kind: DiagnosticRuleKind) {
-        if !self.inner.busy.write().insert("firewall-rule".into()) {
+        let Some(_op) = self.inner.ops.try_acquire_one(OpKind::FirewallRule) else {
             return;
-        }
+        };
         let service = self.clone();
         self.spawn(async move {
+            let _op = _op;
             let writer = service.clone();
             let result = tokio::task::spawn_blocking(move || {
                 writer.save_diagnostic_rule(&target, kind, crate::model::RouteAction::block())
@@ -7027,7 +7076,6 @@ impl AppService {
                 Ok(Err(err)) => service.toast(ToastLevel::Error, err.to_string()),
                 Err(_) => service.toast(ToastLevel::Error, "未能保存规则，请重试"),
             }
-            service.set_busy("firewall-rule", false);
         });
     }
 
@@ -7076,13 +7124,16 @@ impl AppService {
     }
 
     pub fn refresh_connections(&self) {
-        if !self.is_running() || !self.inner.busy.write().insert("connections-refresh".into()) {
+        if !self.is_running() {
             return;
         }
+        let Some(_op) = self.inner.ops.try_acquire_one(OpKind::ConnectionsRefresh) else {
+            return;
+        };
         let service = self.clone();
         self.spawn(async move {
+            let _op = _op;
             service.poll_traffic_statistics().await;
-            service.set_busy("connections-refresh", false);
         });
     }
 
@@ -7113,12 +7164,12 @@ impl AppService {
             self.toast(ToastLevel::Warning, "请先启动支持连接管理的 sing-box 内核");
             return;
         }
-        let key = "connection-close";
-        if !self.inner.busy.write().insert(key.into()) {
+        let Some(_op) = self.inner.ops.try_acquire_one(OpKind::ConnectionClose) else {
             return;
-        }
+        };
         let service = self.clone();
         self.spawn(async move {
+            let _op = _op;
             let result = async {
                 let (_, settings, _) = service.inner.core.statistics_context()?;
                 if epoch != CoreEpoch::from_state(&service.process_state()) {
@@ -7140,7 +7191,6 @@ impl AppService {
                 }
                 None => service.toast(ToastLevel::Info, "内核状态已改变，请刷新连接后重试"),
             }
-            service.set_busy(key, false);
         });
     }
 
@@ -7168,10 +7218,13 @@ impl AppService {
         if old == next {
             return Ok(());
         }
-        if !self.inner.busy.write().insert("mesh".into()) {
+        let Some(op) = self
+            .inner
+            .ops
+            .try_acquire(&[OpKind::Mesh, OpKind::MeshForward])
+        else {
             return Err(Error::other("正在处理组网操作，请稍后重试"));
-        }
-        self.set_busy("mesh-forward", true);
+        };
         let service = self.clone();
         let profile = profile.to_owned();
         self.spawn(async move {
@@ -7181,8 +7234,7 @@ impl AppService {
                 .mesh
                 .apply_forward_edit(&profile, &old, &next)
                 .await;
-            service.set_busy("mesh-forward", false);
-            service.set_busy("mesh", false);
+            drop(op);
             if let Err(e) = result {
                 service.toast(ToastLevel::Error, e.to_string());
             }
@@ -7221,7 +7273,7 @@ impl AppService {
         profile: crate::mesh::MeshProfile,
         connect_on_startup: Option<bool>,
     ) -> Result<String> {
-        if self.is_busy("mesh-exit") {
+        if self.is_busy(&OpKind::MeshExit) {
             return Err(Error::other("正在切换组网出口，请稍后再编辑配置"));
         }
         if profile.outbound_port != 0
@@ -7270,7 +7322,7 @@ impl AppService {
     }
 
     pub fn delete_mesh_profile(&self, id: &str) -> Result<()> {
-        if self.is_busy("mesh-exit") {
+        if self.is_busy(&OpKind::MeshExit) {
             return Err(Error::other("正在切换组网出口，请稍后再删除配置"));
         }
         {
@@ -7338,11 +7390,12 @@ impl AppService {
         value: String,
         provider: Option<crate::mesh::MeshProvider>,
     ) {
-        if !self.inner.busy.write().insert("mesh".into()) {
+        let Some(op) = self.inner.ops.try_acquire_one(OpKind::Mesh) else {
             return;
-        }
+        };
         let service = self.clone();
         self.spawn(async move {
+            let _op = op;
             let _operation = service.inner.mesh.operation.lock().await;
             let result: Result<()> = async {
                 match action {
@@ -7390,7 +7443,7 @@ impl AppService {
                         service.ensure_windows_driver_task().await?;
                         let provider = profile.provider;
                         let reconnect = profile.auto_reconnect;
-                        let result = service.connect_mesh_worker(profile).await;
+                        let result = service.connect_mesh_worker(&_op, profile).await;
                         if result.is_err() && !matches!(result, Err(Error::MeshCore { .. })) {
                             return result;
                         }
@@ -7508,7 +7561,7 @@ impl AppService {
                 Err(error) => service.notify(ToastLevel::Error, error.to_string()),
             }
             service.publish_mesh_view();
-            service.set_busy("mesh", false);
+            drop(_op);
         });
     }
 
@@ -7580,12 +7633,11 @@ impl AppService {
         }
         // During automatic replacement the old child can briefly be Stopped.
         // A user stop in that interval must also cancel the incoming child.
-        let claimed =
-            automatic && previous != plan && self.inner.busy.write().insert("core".into());
+        let claimed = (automatic && previous != plan)
+            .then(|| self.inner.ops.try_acquire_one(OpKind::Core))
+            .flatten();
         let result = self.apply_mesh_plan(plan.clone()).await;
-        if claimed {
-            self.set_busy("core", false);
-        }
+        drop(claimed);
         if let Err(error) = result {
             self.inner.mesh_reconnect.lock().plan_failed();
             // A failed replacement can leave the last verified TUN active. Only stop
@@ -7639,7 +7691,7 @@ impl AppService {
                     inner: inner.clone(),
                 };
                 service.refresh_trust();
-                if !service.is_busy("core") && inner.core_recovery.lock().stop_pending() {
+                if !service.is_busy(&OpKind::Core) && inner.core_recovery.lock().stop_pending() {
                     service.stop_core();
                 }
                 let wake = power.poll().await;
@@ -7683,9 +7735,10 @@ impl AppService {
                                     .is_ok_and(|profile| profile.auto_reconnect)
                             })
                         && !service.is_running()
-                        && !service.is_busy("core")
-                        && !service.is_busy("mesh")
-                        && !service.is_busy("helper")
+                        && !service
+                            .inner
+                            .ops
+                            .any_of(&[OpKind::Core, OpKind::Mesh, OpKind::Helper])
                         && service.helper_status().running
                     {
                         service.start_core();
@@ -7695,7 +7748,7 @@ impl AppService {
                 // cached inside `privilege::status`, so this is cheap unless
                 // the cache expired.
                 if tick.is_multiple_of(3)
-                    && !service.is_busy("helper")
+                    && !service.is_busy(&OpKind::Helper)
                     && !inner.shutting_down.load(Ordering::Acquire)
                 {
                     if let Ok(status) = tokio::task::spawn_blocking(privilege::status).await {
@@ -7712,8 +7765,7 @@ impl AppService {
                 }
                 if (wake.settled || taildrop_active || tick.is_multiple_of(2))
                     && !wake.recovering
-                    && !service.is_busy("core")
-                    && !service.is_busy("helper")
+                    && !service.inner.ops.any_of(&[OpKind::Core, OpKind::Helper])
                     && !inner.shutting_down.load(Ordering::Acquire)
                     && let Ok(_guard) = inner.mesh.operation.try_lock()
                 {
@@ -8012,11 +8064,12 @@ impl AppService {
     }
 
     pub fn probe_nat(&self) {
-        if !self.inner.busy.write().insert("stun".into()) {
+        let Some(_op) = self.inner.ops.try_acquire_one(OpKind::Stun) else {
             return;
-        }
+        };
         let service = self.clone();
         self.spawn(async move {
+            let _op = _op;
             let core = service.core();
             let model = core
                 .applied_model()
@@ -8025,14 +8078,12 @@ impl AppService {
             if model.work_mode == WorkMode::Mesh {
                 if let Err(error) = service.mesh_diagnostic_config(&model, &service.settings()) {
                     service.toast(ToastLevel::Error, error.to_string());
-                    service.set_busy("stun", false);
                     return;
                 }
             }
             let result = system::nat::probe().await;
             *service.inner.nat_probe.write() = Some(result);
             service.publish_nat_probe();
-            service.set_busy("stun", false);
         });
     }
 
@@ -8452,10 +8503,10 @@ mod tests {
         let id = service
             .add_subscription("", format!("http://{addr}/page"))
             .unwrap();
-        let busy_key = format!("sub:{id}");
+        let sub_op = OpKind::Subscription(id.clone());
         service.inner.rt.block_on(async {
             for _ in 0..80 {
-                if !service.is_busy(&busy_key) {
+                if !service.is_busy(&sub_op) {
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(25)).await;
@@ -8555,7 +8606,7 @@ ZmFrZQ==
             service.start_core();
             service.inner.rt.block_on(async {
                 tokio::time::timeout(std::time::Duration::from_secs(2), async {
-                    while service.is_busy("core") {
+                    while service.is_busy(&OpKind::Core) {
                         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
                     }
                 })
@@ -8563,7 +8614,7 @@ ZmFrZQ==
                 .unwrap();
             });
             assert!(!service.is_running());
-            assert!(!service.is_busy("install"));
+            assert!(!service.is_busy(&OpKind::Install));
         }
         assert!(service.inner.core.binaries().list().is_empty());
         assert!(
@@ -9039,7 +9090,7 @@ ZmFrZQ==
         assert_eq!(saved.startup_tailscale.as_deref(), Some(second.id.as_str()));
         assert_eq!(saved.startup_easytier.as_deref(), Some(et.id.as_str()));
         assert!(!saved.login_enabled());
-        assert!(!service.is_busy("autostart"));
+        assert!(!service.is_busy(&OpKind::Autostart));
         service.delete_mesh_profile(&first.id).unwrap();
         assert_eq!(
             service.settings().startup_tailscale.as_deref(),
@@ -9076,7 +9127,7 @@ ZmFrZQ==
             .edit_mesh_service(&profile.id, None, Some(rule.clone()))
             .unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while service.is_busy("mesh") {
+        while service.is_busy(&OpKind::Mesh) {
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
@@ -9086,7 +9137,7 @@ ZmFrZQ==
         service
             .edit_mesh_service(&profile.id, Some(&rule), None)
             .unwrap();
-        while service.is_busy("mesh") {
+        while service.is_busy(&OpKind::Mesh) {
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
@@ -9116,7 +9167,7 @@ ZmFrZQ==
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
             let toasts = service.active_toasts();
-            if !service.is_busy("core")
+            if !service.is_busy(&OpKind::Core)
                 && toasts
                     .iter()
                     .any(|t| t.message.contains("应用启动连接配置不存在"))
@@ -9205,7 +9256,7 @@ ZmFrZQ==
             .rt
             .block_on(service.ensure_core_binary(&mut settings));
         assert!(result.unwrap_err().to_string().contains("自定义"));
-        assert!(!service.is_busy("install"));
+        assert!(!service.is_busy(&OpKind::Install));
     }
 
     #[test]
@@ -9363,7 +9414,7 @@ ZmFrZQ==
         service.set_rule_set_source(Custom, None).unwrap();
         assert_eq!(url("geosite-gfw"), explicit.url);
         assert!(!service.snapshot().config_dirty);
-        service.set_busy("rulesets", true);
+        let _rulesets_guard = service.hold_busy_for_test(OpKind::RuleSets);
         assert!(service.set_rule_set_source(Upstream, None).is_err());
         assert_eq!(service.model().routing.rule_set_source, Custom);
     }
@@ -9462,10 +9513,10 @@ ZmFrZQ==
         let before = service.model();
         service.test_latency(LatencyScope::Nodes(ids.clone()));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while service.is_busy("latency") && std::time::Instant::now() < deadline {
+        while service.is_busy(&OpKind::Latency) && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        assert!(!service.is_busy("latency"));
+        assert!(!service.is_busy(&OpKind::Latency));
         let snapshot = service.snapshot();
         assert!(snapshot.latency[&ids[0]].delay_ms.is_some());
         assert!(snapshot.latency[&ids[1]].delay_ms.is_some());
@@ -9729,8 +9780,7 @@ ZmFrZQ==
                 .edit_subscription("missing", "Changed", "https://valid.example")
                 .is_err()
         );
-        let key = format!("sub:{id}");
-        service.set_busy(&key, true);
+        let sub_guard = service.hold_busy_for_test(OpKind::Subscription(id.clone()));
         assert!(
             service
                 .edit_subscription(&id, "Changed", "https://valid.example")
@@ -9746,7 +9796,7 @@ ZmFrZQ==
             .unwrap();
         assert_eq!(sub.name, "Original");
         assert_eq!(sub.url, "https://first.example/feed");
-        service.set_busy(&key, false);
+        drop(sub_guard);
         assert!(
             service
                 .edit_subscription(&id, "Changed", "https://valid.example")
@@ -10623,7 +10673,11 @@ esac
                 "proxy.example.test",
                 1080,
             )]);
-            let started = core.start(&model, &settings, CoreKind::Xray).await.unwrap();
+            let core_op = OpGuard::for_test(OpKind::Core);
+            let started = core
+                .start(&core_op, &model, &settings, CoreKind::Xray)
+                .await
+                .unwrap();
             assert!(started.started);
             let pid = tokio::time::timeout(std::time::Duration::from_secs(5), async {
                 loop {
@@ -10652,9 +10706,9 @@ esac
             assert!(error.to_string().contains("内核不识别配置字段"));
             assert_eq!(core.state().pid, Some(pid));
             assert!(!core.mesh_plan().active);
-            core.stop().await.unwrap();
+            core.stop(&core_op).await.unwrap();
             tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                while service.is_busy("updates-xray") {
+                while service.is_busy(&OpKind::UpdatesCore(CoreKind::Xray)) {
                     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 }
             })
@@ -10981,7 +11035,7 @@ proxy-groups:
                 .tun_enabled
         );
         assert!(!service.is_running());
-        assert!(!service.is_busy("core"));
+        assert!(!service.is_busy(&OpKind::Core));
         service.set_tun_enabled(false);
         assert!(!service.settings().tun_enabled);
         assert!(
@@ -11009,10 +11063,10 @@ proxy-groups:
         );
         service.set_tun_enabled(false);
         service.set_core(CoreKind::SingBox);
-        service.set_busy("core", true);
+        let core_guard = service.hold_busy_for_test(OpKind::Core);
         service.set_tun_enabled(true);
         assert!(!service.settings().tun_enabled);
-        service.set_busy("core", false);
+        drop(core_guard);
     }
 
     #[test]
@@ -11239,7 +11293,7 @@ proxy-groups:
                 }
             }
         });
-        assert!(service.is_busy("node-locations"));
+        assert!(service.is_busy(&OpKind::NodeLocations));
         service.request_all_node_locations_with(|_, _| async { panic!("duplicate batch") });
         service.inner.rt.block_on(async {
             tokio::time::timeout(std::time::Duration::from_secs(2), async {
@@ -11248,7 +11302,7 @@ proxy-groups:
                 }
                 assert_eq!(calls.load(Ordering::SeqCst), 4);
                 gate.add_permits(6);
-                while service.is_busy("node-locations") {
+                while service.is_busy(&OpKind::NodeLocations) {
                     tokio::time::sleep(std::time::Duration::from_millis(5)).await;
                 }
             })
@@ -11268,7 +11322,7 @@ proxy-groups:
     fn empty_location_batch_clears_busy_without_lookup() {
         let (service, _dir) = service();
         service.request_all_node_locations_with(|_, _| async { panic!("empty batch") });
-        assert!(!service.is_busy("node-locations"));
+        assert!(!service.is_busy(&OpKind::NodeLocations));
     }
 
     #[test]
@@ -11661,7 +11715,7 @@ proxy-groups:
         });
         service.sync_rule_sets();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while service.is_busy("rulesets") {
+        while service.is_busy(&OpKind::RuleSets) {
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
@@ -11707,7 +11761,7 @@ proxy-groups:
         let saved = service.store().load_profile(&profile_id).unwrap().unwrap();
         assert_eq!(saved.model.routing.preset, RoutePreset::Global);
         assert!(!service.is_running());
-        assert!(!service.is_busy("core"));
+        assert!(!service.is_busy(&OpKind::Core));
         service.switch_route_preset(RoutePreset::BypassMainland);
         assert!(!service.model().routing.rules.is_empty());
     }
@@ -11723,10 +11777,10 @@ proxy-groups:
             service.model().routing.rules.len(),
             model.routing.rules.len()
         );
-        service.set_busy("core", true);
+        let core_guard = service.hold_busy_for_test(OpKind::Core);
         service.switch_route_preset(RoutePreset::Global);
         assert_eq!(service.model().routing.preset, RoutePreset::Custom);
-        service.set_busy("core", false);
+        drop(core_guard);
     }
 
     #[test]

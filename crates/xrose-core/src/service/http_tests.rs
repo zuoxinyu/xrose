@@ -1,6 +1,6 @@
 //! HTTP measurements for direct, proxy and connected mesh exits.
 
-use super::{AppService, ToastLevel};
+use super::{AppService, OpGuard, OpKind, ToastLevel};
 use crate::{
     Error, Result,
     core::logs::LogStream,
@@ -44,8 +44,8 @@ impl AppService {
             self.test_download(id);
             return;
         }
-        let Some((targets, core, binary, bypass_tun)) =
-            self.prepare_probe_targets(vec![target], "download")
+        let Some((targets, core, binary, bypass_tun, op)) =
+            self.prepare_probe_targets(vec![target], OpKind::Download, OpKind::DownloadTarget)
         else {
             return;
         };
@@ -54,6 +54,7 @@ impl AppService {
         let active = self.tray_probe_target();
         let service = self.clone();
         self.spawn(async move {
+            let op = op;
             for (target, route) in targets {
                 let key = target.key();
                 service.inner.downloads.write().remove(&key);
@@ -109,9 +110,8 @@ impl AppService {
                     err_stage,
                 });
                 service.inner.downloads.write().insert(key.clone(), entry);
-                service.set_busy(&format!("download:{key}"), false);
+                op.release_key(&OpKind::DownloadTarget(key));
             }
-            service.set_busy("download", false);
         });
     }
 
@@ -187,20 +187,23 @@ impl AppService {
     fn prepare_probe_targets(
         &self,
         targets: Vec<HttpTestTarget>,
-        busy_key: &str,
+        kind: OpKind,
+        subkey: fn(String) -> OpKind,
     ) -> Option<(
         Vec<(HttpTestTarget, ProbeRoute)>,
         crate::model::CoreKind,
         std::path::PathBuf,
         bool,
+        OpGuard,
     )> {
-        if self.is_busy("core")
-            || self.is_busy("mesh")
-            || self.is_busy("latency")
-            || self.is_busy("download")
-            || self.is_busy("reachability")
-            || self.is_busy("auto-probe")
-        {
+        if self.inner.ops.any_of(&[
+            OpKind::Core,
+            OpKind::Mesh,
+            OpKind::Latency,
+            OpKind::Download,
+            OpKind::Reachability,
+            OpKind::AutoProbe,
+        ]) {
             return None;
         }
         let settings = self.settings();
@@ -234,18 +237,17 @@ impl AppService {
                 return None;
             }
         };
-        if !self.try_begin_probe(busy_key) {
-            return None;
-        }
-        for (target, _) in &targets {
-            self.set_busy(&format!("{busy_key}:{}", target.key()), true);
-        }
-        Some((targets, core, binary, bypass_tun))
+        let subkeys: Vec<OpKind> = targets.iter().map(|(t, _)| subkey(t.key())).collect();
+        let op = self
+            .inner
+            .ops
+            .try_acquire_probe(kind, &[OpKind::Core, OpKind::Mesh], subkeys)?;
+        Some((targets, core, binary, bypass_tun, op))
     }
 
     pub fn test_http_targets(&self, targets: Vec<HttpTestTarget>) {
-        let Some((targets, core, binary, bypass_tun)) =
-            self.prepare_probe_targets(targets, "latency")
+        let Some((targets, core, binary, bypass_tun, op)) =
+            self.prepare_probe_targets(targets, OpKind::Latency, OpKind::LatencyTarget)
         else {
             return;
         };
@@ -259,6 +261,7 @@ impl AppService {
         let active = self.tray_probe_target();
         let service = self.clone();
         self.spawn(async move {
+            let op = op;
             use futures_util::{StreamExt, stream};
             let mut pending = stream::iter(targets)
                 .map(|(target, route)| {
@@ -353,9 +356,9 @@ impl AppService {
                 };
                 let _ = service.inner.store.set_latency(&entry);
                 service.inner.latency.write().insert(key.clone(), entry);
-                service.set_busy(&format!("latency:{key}"), false);
+                op.release_key(&OpKind::LatencyTarget(key));
             }
-            service.set_busy("latency", false);
+            drop(op);
             if count > 1 {
                 service.toast(
                     ToastLevel::Info,
@@ -366,8 +369,8 @@ impl AppService {
     }
 
     pub fn test_reachability_targets(&self, targets: Vec<HttpTestTarget>, force_refresh: bool) {
-        let Some((targets, core, binary, bypass_tun)) =
-            self.prepare_probe_targets(targets, "reachability")
+        let Some((targets, core, binary, bypass_tun, op)) =
+            self.prepare_probe_targets(targets, OpKind::Reachability, OpKind::ReachabilityTarget)
         else {
             return;
         };
@@ -381,6 +384,7 @@ impl AppService {
         let active = self.tray_probe_target();
         let service = self.clone();
         self.spawn(async move {
+            let op = op;
             use futures_util::{StreamExt, stream};
             let mut pending = stream::iter(targets)
                 .map(|(target, route)| {
@@ -487,9 +491,9 @@ impl AppService {
                         }
                     }
                 }
-                service.set_busy(&format!("reachability:{key}"), false);
+                op.release_key(&OpKind::ReachabilityTarget(key));
             }
-            service.set_busy("reachability", false);
+            drop(op);
             if count > 1 {
                 service.toast(
                     ToastLevel::Info,

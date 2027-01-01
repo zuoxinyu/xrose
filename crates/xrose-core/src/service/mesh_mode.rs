@@ -1,5 +1,5 @@
 //! Host mesh mode selection and isolated runtime policy.
-use super::{AppService, ConfigSubdomain, ToastLevel};
+use super::{AppService, ConfigSubdomain, OpGuard, OpKind, ToastLevel};
 use crate::{
     Error, Result,
     adapters::{CompileContext, MeshExitRuntime},
@@ -48,23 +48,21 @@ impl AppService {
     }
 
     pub fn select_mesh_exit_mode(&self, profile_id: String, peer_id: String) {
-        {
-            let mut busy = self.inner.busy.write();
-            if busy.contains("core") || busy.contains("mesh") {
-                return;
-            }
-            busy.extend(["core".into(), "mesh".into(), "mesh-exit".into()]);
-        }
+        let Some(op) = self
+            .inner
+            .ops
+            .try_acquire(&[OpKind::Mesh, OpKind::MeshExit, OpKind::Core])
+        else {
+            return;
+        };
         let service = self.clone();
         self.spawn(async move {
-            let result = service.switch_system_exit(&profile_id, &peer_id).await;
+            let result = service.switch_system_exit(&op, &profile_id, &peer_id).await;
             if let Err(error) = result {
                 service.notify(ToastLevel::Error, error.to_string());
             }
             service.publish_mesh_view();
-            service.set_busy("mesh-exit", false);
-            service.set_busy("mesh", false);
-            service.set_busy("core", false);
+            drop(op);
         });
     }
 
@@ -97,7 +95,12 @@ impl AppService {
         true
     }
 
-    async fn switch_system_exit(&self, profile_id: &str, peer_id: &str) -> Result<()> {
+    async fn switch_system_exit(
+        &self,
+        op: &OpGuard,
+        profile_id: &str,
+        peer_id: &str,
+    ) -> Result<()> {
         let _operation = self.inner.mesh.operation.lock().await;
         self.ensure_helper().await.map_err(Error::other)?;
         self.inner.mesh.refresh().await?;
@@ -213,7 +216,9 @@ impl AppService {
             }
             self.reconcile_mesh().await?;
             self.inner.core.set_mesh_exit(Some(runtime));
-            let applied_settings = self.activate_mesh_runtime(&candidate, was_running).await?;
+            let applied_settings = self
+                .activate_mesh_runtime(op, &candidate, was_running)
+                .await?;
             self.suspend_proxy_for_mesh().await?;
             // Another provider can remain connected, but must recover its persistent split target.
             if let Some(previous) = previous_client
@@ -304,11 +309,11 @@ impl AppService {
                 restored &= self
                     .inner
                     .core
-                    .reload(&old_model, &self.settings(), async {})
+                    .reload(op, &old_model, &self.settings(), async {})
                     .await
                     .is_ok_and(|outcome| outcome.started && outcome.report.ok);
             } else {
-                restored &= self.inner.core.stop().await.is_ok();
+                restored &= self.inner.core.stop(op).await.is_ok();
             }
             restored &= self.reconcile_mesh().await.is_ok();
             if old_model.work_mode != WorkMode::Mesh {
@@ -331,6 +336,7 @@ impl AppService {
 
     async fn activate_mesh_runtime(
         &self,
+        op: &OpGuard,
         model: &AppModel,
         running: bool,
     ) -> Result<crate::settings::Settings> {
@@ -351,11 +357,14 @@ impl AppService {
             .await
             .map_err(Error::other)?;
         let outcome = if running {
-            self.inner.core.reload(model, &settings, async {}).await?
+            self.inner
+                .core
+                .reload(op, model, &settings, async {})
+                .await?
         } else {
             self.inner
                 .core
-                .start(model, &settings, settings.core)
+                .start(op, model, &settings, settings.core)
                 .await?
         };
         if !self.record_outcome(&outcome) || !outcome.started {
@@ -488,21 +497,21 @@ impl AppService {
         Ok(())
     }
     pub(super) fn finish_idle_mode_switch(&self) {
-        if self.inner.mesh_client_profile.lock().is_none()
-            || !self.inner.busy.write().insert("core".into())
-        {
+        if self.inner.mesh_client_profile.lock().is_none() {
             return;
         }
+        let Some(_op) = self.inner.ops.try_acquire_one(OpKind::Core) else {
+            return;
+        };
         let service = self.clone();
         self.spawn(async move {
-            if let Err(error) = service.restore_mesh_split_target().await {
+            if let Err(error) = service.restore_mesh_split_target(&_op).await {
                 service.notify(ToastLevel::Error, format!("恢复组网分流出口失败：{error}"));
             }
             // The main core is stopped: keep desktop proxy disabled until it starts again.
-            service.set_busy("core", false);
         });
     }
-    pub(super) async fn restore_mesh_split_target(&self) -> Result<()> {
+    pub(super) async fn restore_mesh_split_target(&self, op: &OpGuard) -> Result<()> {
         let previous = self.inner.mesh_client_profile.lock().clone();
         if let Some(previous) = previous {
             let _operation = self.inner.mesh.operation.lock().await;
@@ -514,7 +523,7 @@ impl AppService {
             });
             if still_connected && saved.exit_node != previous.exit_node {
                 self.inner.mesh.disconnect(saved.provider).await?;
-                self.connect_mesh_worker(saved).await?;
+                self.connect_mesh_worker(op, saved).await?;
             }
             self.inner.mesh_client_profile.lock().take();
         }

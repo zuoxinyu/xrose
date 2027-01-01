@@ -137,12 +137,16 @@ impl AppService {
         Ok(())
     }
 
-    pub(super) async fn prepare_exit_gateway(&self, profile: &MeshProfile) -> Result<()> {
+    pub(super) async fn prepare_exit_gateway(
+        &self,
+        op: &OpGuard,
+        profile: &MeshProfile,
+    ) -> Result<()> {
         let mut gateways = self.inner.mesh_gateways.lock().await;
         if !profile.advertise_exit_node || profile.exit_routing != ExitRoutingMode::Rules {
             self.inner.mesh.set_exit_bridge(&profile.id, None);
             if let Some(gateway) = gateways.remove(&profile.id) {
-                gateway.core.stop().await?;
+                gateway.core.stop(op).await?;
             }
             return Ok(());
         }
@@ -211,9 +215,9 @@ impl AppService {
         };
         core.set_exit_bridge(bridge.clone());
         let outcome = if core.state().phase.is_alive() {
-            core.reload(&model, &settings, async {}).await?
+            core.reload(op, &model, &settings, async {}).await?
         } else {
-            core.start(&model, &settings, settings.core).await?
+            core.start(op, &model, &settings, settings.core).await?
         };
         if !outcome.started || !outcome.report.ok {
             return Err(Error::other(
@@ -249,9 +253,9 @@ impl AppService {
         self.inner
             .exit_policy_revision
             .fetch_add(1, Ordering::AcqRel);
-        if !self.inner.busy.write().insert("exit-policy".into()) {
+        let Some(op) = self.inner.ops.try_acquire_one(OpKind::ExitPolicy) else {
             return;
-        }
+        };
         let service = self.clone();
         self.spawn(async move {
             loop {
@@ -272,7 +276,7 @@ impl AppService {
                     .cloned()
                     .collect();
                 for profile in profiles {
-                    if let Err(error) = service.prepare_exit_gateway(&profile).await {
+                    if let Err(error) = service.prepare_exit_gateway(&op, &profile).await {
                         service.notify(
                             ToastLevel::Error,
                             format!("出口分流更新失败，保留已应用配置：{error}"),
@@ -280,9 +284,9 @@ impl AppService {
                     }
                 }
                 // Claim release and generation check share the busy gate with producers.
-                let mut busy = service.inner.busy.write();
-                if revision == service.inner.exit_policy_revision.load(Ordering::Acquire) {
-                    busy.remove("exit-policy");
+                if op.release_if(|| {
+                    revision == service.inner.exit_policy_revision.load(Ordering::Acquire)
+                }) {
                     break;
                 }
             }
@@ -308,7 +312,7 @@ impl AppService {
         let gateway = self.inner.mesh_gateways.lock().await.remove(profile_id);
         self.inner.mesh.set_exit_bridge(profile_id, None);
         if let Some(gateway) = gateway {
-            let _ = gateway.core.stop().await;
+            let _ = gateway.core.stop_for_shutdown().await;
         }
     }
 }

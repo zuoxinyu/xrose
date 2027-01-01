@@ -1,5 +1,5 @@
 //! Route-file jobs and their review/commit boundary.
-use super::{AppService, ToastLevel};
+use super::{AppService, OpKind, ToastLevel};
 use crate::error::{Error, Result};
 use crate::route::transfer::{self, ExportScope, ImportSummary, PreparedImport};
 use std::path::PathBuf;
@@ -58,16 +58,16 @@ impl AppService {
     }
 
     fn route_file_job(&self, task: impl FnOnce(&Self) -> Result<&'static str> + Send + 'static) {
-        if !self.inner.busy.write().insert("route-file".into()) {
+        let Some(_op) = self.inner.ops.try_acquire_one(OpKind::RouteFile) else {
             return;
-        }
+        };
         let service = self.clone();
         self.inner.rt.spawn_blocking(move || {
+            let _op = _op;
             match task(&service) {
                 Ok(message) => service.toast(ToastLevel::Success, message),
                 Err(err) => service.toast(ToastLevel::Error, err.to_string()),
             }
-            service.set_busy("route-file", false);
         });
     }
 

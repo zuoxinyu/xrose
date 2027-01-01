@@ -428,7 +428,7 @@ fn mesh_use_exit(
                         break Ok(());
                     }
                     if snapshot.model.work_mode != WorkMode::Mesh
-                        || (!snapshot.process.phase.is_alive() && !snapshot.busy.iter().any(|key| key == "core"))
+                        || (!snapshot.process.phase.is_alive() && !snapshot.busy.contains(&xrose_core::OpKind::Core))
                         || network.is_some_and(|network| network.phase == MeshPhase::Failed && !snapshot.mesh.reconnecting.contains(&network.profile_id)) {
                         break Err("组网流量接管已停止，请查看运行状态与诊断".into());
                     }
@@ -449,10 +449,11 @@ fn wait_mesh_mode(
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(240);
     loop {
         let snapshot = service.snapshot();
-        let busy = snapshot
-            .busy
-            .iter()
-            .any(|key| matches!(key.as_str(), "mesh" | "mesh-exit" | "core"));
+        let busy = snapshot.busy.any_of(&[
+            xrose_core::OpKind::Mesh,
+            xrose_core::OpKind::MeshExit,
+            xrose_core::OpKind::Core,
+        ]);
         if !busy {
             if let Some(error) = snapshot.toasts.iter().rev().find(|toast| {
                 toast.level == xrose_core::service::ToastLevel::Error
@@ -495,7 +496,7 @@ fn rand_token() -> u128 {
 
 fn wait_mesh(service: &AppService) -> Result<(), String> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(240);
-    while service.is_busy("mesh") {
+    while service.is_busy(&xrose_core::OpKind::Mesh) {
         if std::time::Instant::now() > deadline {
             service.shutdown();
             return Err("组网操作超时".into());
@@ -1546,8 +1547,11 @@ fn run_core(args: &[String]) -> Result<(), String> {
     let runtime = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
     let manager = service.core();
     let model = service.model();
+    let op = service
+        .try_acquire_op(xrose_core::OpKind::Core)
+        .ok_or_else(|| "内核忙，请稍后重试".to_string())?;
     let outcome = runtime
-        .block_on(manager.start(&model, &settings, core))
+        .block_on(manager.start(&op, &model, &settings, core))
         .map_err(|e| e.to_string())?;
     println!("{}", outcome.report.summary());
     if !outcome.report.ok {
@@ -1573,7 +1577,7 @@ fn run_core(args: &[String]) -> Result<(), String> {
         println!("  {} {}", entry.timestamp, entry.message);
     }
     runtime
-        .block_on(manager.stop())
+        .block_on(manager.stop(&op))
         .map_err(|e| e.to_string())?;
     println!("已停止");
     Ok(())

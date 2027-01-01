@@ -314,14 +314,12 @@ pub fn build(service: &AppService) -> Dashboard {
     let tailscale = mesh_status(&snapshot, xrose_core::mesh::MeshProvider::Tailscale);
     let busy_core = snapshot
         .busy
-        .iter()
-        .any(|key| key == "core" || key == "mesh-exit");
+        .any_of(&[xrose_core::OpKind::Core, xrose_core::OpKind::MeshExit]);
     let busy_mesh = snapshot
         .busy
-        .iter()
-        .any(|key| key == "mesh" || key == "mesh-exit");
-    let busy_power = busy_core || busy_mesh || snapshot.busy.iter().any(|key| key == "power");
-    let busy_failed_rule = snapshot.busy.iter().any(|key| key == "failed-rule");
+        .any_of(&[xrose_core::OpKind::Mesh, xrose_core::OpKind::MeshExit]);
+    let busy_power = busy_core || busy_mesh || snapshot.busy.contains(&xrose_core::OpKind::Power);
+    let busy_failed_rule = snapshot.busy.contains(&xrose_core::OpKind::FailedRule);
     let now = now_unix();
     let failed_view = &snapshot.failed_connections;
     let recent_failures: Vec<DashboardFailedConnection> = failed_view
@@ -420,14 +418,15 @@ pub fn build(service: &AppService) -> Dashboard {
                 .saturating_add(snapshot.runtime.up_total),
         ),
         core_name: snapshot.settings.core.display_name().to_string(),
-        busy_proxy: snapshot.busy.iter().any(|key| key == "proxy"),
+        busy_proxy: snapshot.busy.contains(&xrose_core::OpKind::Proxy),
         busy_core,
         busy_mesh,
         busy_power,
-        busy_latency: snapshot
-            .busy
-            .iter()
-            .any(|key| matches!(key.as_str(), "latency" | "download" | "auto-probe")),
+        busy_latency: snapshot.busy.any_of(&[
+            xrose_core::OpKind::Latency,
+            xrose_core::OpKind::Download,
+            xrose_core::OpKind::AutoProbe,
+        ]),
         busy_failed_rule,
         pending_requests,
         failed_count: failed_view.unfixed_count,

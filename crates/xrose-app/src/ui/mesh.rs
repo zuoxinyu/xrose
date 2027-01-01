@@ -1352,7 +1352,7 @@ impl AppView {
 
     fn mesh_dialog(&mut self, dialog: Dialog, window: &Window, cx: &mut Context<Self>) -> Dialog {
         let p = palette(cx);
-        let busy = self.snapshot.busy.iter().any(|key| key == "mesh");
+        let busy = self.snapshot.busy.contains(&xrose_core::OpKind::Mesh);
         let et_config_server = self.mesh_form.provider == MeshProvider::EasyTier
             && self.mesh_form.et_config_server_enabled;
         let toolbar = div()
@@ -1370,7 +1370,8 @@ impl AppView {
                 )
                 .disabled(self.mesh_form.editing || busy)
                 .on_change(cx.listener(|this, index: &usize, _, cx| {
-                    if this.mesh_form.editing || this.snapshot.busy.iter().any(|key| key == "mesh")
+                    if this.mesh_form.editing
+                        || this.snapshot.busy.contains(&xrose_core::OpKind::Mesh)
                     {
                         return;
                     }
@@ -2050,8 +2051,7 @@ impl AppView {
                     let busy = self
                         .snapshot
                         .busy
-                        .iter()
-                        .any(|key| key == "mesh-file-review");
+                        .contains(&xrose_core::OpKind::MeshFileReview);
                     d.child(
                         Button::new(SharedString::from(format!("taildrop-inbox-{}", profile.id)))
                             .compact()
@@ -2829,8 +2829,11 @@ impl AppView {
     ) -> impl IntoElement {
         let p = palette(cx);
         let lang = self.lang();
-        let busy = self.snapshot.busy.iter().any(|key| key == "mesh");
-        let forward_busy = self.snapshot.busy.iter().any(|key| key == "mesh-forward");
+        let busy = self.snapshot.busy.contains(&xrose_core::OpKind::Mesh);
+        let forward_busy = self
+            .snapshot
+            .busy
+            .contains(&xrose_core::OpKind::MeshForward);
         let mut body = div().flex().flex_col().gap_4().w_full().min_w(px(0.));
         body = body.child(
             card(&p)

@@ -325,8 +325,7 @@ impl HeaderMeshState {
             retrying,
             busy: snapshot
                 .busy
-                .iter()
-                .any(|key| key == "mesh" || key == "mesh-exit"),
+                .any_of(&[xrose_core::OpKind::Mesh, xrose_core::OpKind::MeshExit]),
             supported: snapshot.mesh.supported,
             hide_ips,
             is_active_exit,

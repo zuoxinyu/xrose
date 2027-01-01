@@ -459,12 +459,7 @@ impl AppView {
                                         .h(px(crate::ui::theme::CONTROL_HEIGHT))
                                         .icon(IconName::RefreshCw)
                                         .label(self.tr("全部更新", "Refresh all"))
-                                        .loading(
-                                            self.snapshot
-                                                .busy
-                                                .iter()
-                                                .any(|key| key.starts_with("sub:")),
-                                        )
+                                        .loading(self.snapshot.busy.has_any_subscription())
                                         .disabled(subscriptions.is_empty())
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.service.refresh_all_subscriptions();
@@ -528,11 +523,7 @@ impl AppView {
                 .unwrap_or_else(|| self.tr("从未更新", "Never").to_string());
             let sub_id_refresh = sub.id.clone();
             let menu_target = MenuTarget::Subscription(sub.id.clone());
-            let refreshing = self
-                .snapshot
-                .busy
-                .iter()
-                .any(|key| key == &format!("sub:{}", sub.id));
+            let refreshing = self.snapshot.busy.has_subscription(&sub.id);
             let expiring = usage
                 .as_ref()
                 .and_then(|u| u.expire)

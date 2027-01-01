@@ -1,5 +1,5 @@
 //! Restore only networks requested in this app session after their worker is lost.
-use super::AppService;
+use super::{AppService, OpGuard, OpKind};
 use crate::{
     Result,
     core::LogStream,
@@ -306,21 +306,22 @@ impl AppService {
         if !helper.running || helper.needs_update {
             return;
         }
-        {
-            let mut busy = self.inner.busy.write();
-            if busy.contains("helper")
-                || busy.contains("core")
-                || busy.contains("power")
-                || busy.contains("mesh-exit")
-                || !busy.insert("mesh".into())
-            {
-                return;
-            }
-        }
+        let Some(op) = self.inner.ops.try_acquire_blocked(
+            &[OpKind::Mesh],
+            &[
+                OpKind::Helper,
+                OpKind::Core,
+                OpKind::Power,
+                OpKind::MeshExit,
+            ],
+        ) else {
+            return;
+        };
         let service = self.clone();
         self.spawn(async move {
+            let _op = op;
             let _operation = service.inner.mesh.operation.lock().await;
-            let result = service.retry_mesh_connection(provider, &id).await;
+            let result = service.retry_mesh_connection(&_op, provider, &id).await;
             let retry = {
                 let mut state = service.inner.mesh_reconnect.lock();
                 let now = Instant::now();
@@ -344,11 +345,16 @@ impl AppService {
                     .insert(id, error.to_string());
             }
             service.publish_mesh_view();
-            service.set_busy("mesh", false);
+            drop(_op);
         });
     }
 
-    async fn retry_mesh_connection(&self, provider: MeshProvider, id: &str) -> Result<()> {
+    async fn retry_mesh_connection(
+        &self,
+        op: &OpGuard,
+        provider: MeshProvider,
+        id: &str,
+    ) -> Result<()> {
         // A missed status response can leave a healthy worker behind. Confirm before starting.
         let Ok(_helper) = self.inner.helper_lock.try_lock() else {
             return Ok(());
@@ -381,7 +387,7 @@ impl AppService {
             LogLevel::Info,
             format!("正在自动恢复 {} 组网连接", provider.label()),
         );
-        self.start_mesh_worker(self.inner.mesh.profile(id)?, true)
+        self.start_mesh_worker(op, self.inner.mesh.profile(id)?, true)
             .await?;
         if !self
             .inner
@@ -413,12 +419,21 @@ impl AppService {
         crate::mesh::coexist::dedicated_transport_process(helper.as_deref(), current.as_deref())
     }
 
-    pub(super) async fn connect_mesh_worker(&self, profile: MeshProfile) -> Result<()> {
-        self.start_mesh_worker(profile, false).await
+    pub(super) async fn connect_mesh_worker(
+        &self,
+        op: &OpGuard,
+        profile: MeshProfile,
+    ) -> Result<()> {
+        self.start_mesh_worker(op, profile, false).await
     }
 
-    async fn start_mesh_worker(&self, mut profile: MeshProfile, automatic: bool) -> Result<()> {
-        self.prepare_exit_gateway(&profile).await?;
+    async fn start_mesh_worker(
+        &self,
+        op: &OpGuard,
+        mut profile: MeshProfile,
+        automatic: bool,
+    ) -> Result<()> {
+        self.prepare_exit_gateway(op, &profile).await?;
         if self.model().work_mode == crate::model::WorkMode::Mesh {
             if let Some(target) = self
                 .model()

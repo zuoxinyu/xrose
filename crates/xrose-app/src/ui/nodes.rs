@@ -116,7 +116,7 @@ impl AppView {
             .selected_node(active_group.as_deref())
             .map(|n| n.id.clone());
         let is_xray = self.snapshot.settings.core == CoreKind::Xray;
-        let is_core_busy = this_busy(&self.snapshot.busy, "core");
+        let is_core_busy = self.snapshot.busy.contains(&xrose_core::OpKind::Core);
 
         let mut body = div().flex().flex_col().gap_4().w_full();
 
@@ -240,14 +240,14 @@ impl AppView {
 
         let batch_mode = self.batch_mode;
         let batch_selected = &self.batch_selected;
-        let latency_busy = this_busy(&self.snapshot.busy, "latency");
-        let download_busy = this_busy(&self.snapshot.busy, "download");
-        let reachability_busy = this_busy(&self.snapshot.busy, "reachability");
-        let tests_busy = latency_busy
-            || download_busy
-            || reachability_busy
-            || this_busy(&self.snapshot.busy, "auto-probe");
-        let exit_busy = this_busy(&self.snapshot.busy, "mesh-exit");
+        let latency_busy = self.snapshot.busy.contains(&xrose_core::OpKind::Latency);
+        let download_busy = self.snapshot.busy.contains(&xrose_core::OpKind::Download);
+        let reachability_busy = self
+            .snapshot
+            .busy
+            .contains(&xrose_core::OpKind::Reachability);
+        let tests_busy = self.snapshot.busy.is_probing();
+        let exit_busy = self.snapshot.busy.contains(&xrose_core::OpKind::MeshExit);
         let core_busy = is_core_busy || exit_busy;
         let node_count = model
             .nodes
@@ -274,7 +274,8 @@ impl AppView {
             .into_iter()
             .collect();
         let mut exit_rows = (shown_exits != 0).then(|| {
-            let busy = core_busy || this_busy(&self.snapshot.busy, "mesh") || batch_mode;
+            let busy =
+                core_busy || self.snapshot.busy.contains(&xrose_core::OpKind::Mesh) || batch_mode;
             let special_rows: Vec<(usize, AnyElement)> = exits
                 .iter()
                 .enumerate()
@@ -462,7 +463,7 @@ impl AppView {
                 let node_id = rt.node_id.clone();
                 let chal = challenge.clone();
                 let chal_id = challenge.id.clone();
-                let auth_busy = this_busy(&self.snapshot.busy, &format!("vpn-auth:{node_id}"));
+                let auth_busy = self.snapshot.busy.has_vpn_auth(&node_id);
                 let remaining = challenge
                     .deadline
                     .map(|dl| (dl - xrose_core::util::now_unix()).max(0));
@@ -879,10 +880,16 @@ impl AppView {
                                     "Locate servers for all enabled nodes",
                                 ))
                                 .disabled(
-                                    this_busy(&self.snapshot.busy, "node-locations")
+                                    self.snapshot
+                                        .busy
+                                        .contains(&xrose_core::OpKind::NodeLocations)
                                         || !model.nodes.iter().any(|node| node.enabled),
                                 )
-                                .loading(this_busy(&self.snapshot.busy, "node-locations"))
+                                .loading(
+                                    self.snapshot
+                                        .busy
+                                        .contains(&xrose_core::OpKind::NodeLocations),
+                                )
                                 .on_click(cx.listener(
                                     |this, _, _, cx| {
                                         this.service.request_all_node_locations();
@@ -1262,8 +1269,8 @@ impl AppView {
                                     )
                                     .when(!group_nodes.is_empty(), |header| {
                                         let group_testing = node_ids_for_ping.iter().any(|id| {
-                                            this_busy(&self.snapshot.busy, &format!("latency:{id}"))
-                                                || this_busy(&self.snapshot.busy, &format!("download:{id}"))
+                                            self.snapshot.busy.has_latency_target(id)
+                                                || self.snapshot.busy.has_download_target(id)
                                         });
                                         header.child(
                                             Button::new(SharedString::from(format!(
@@ -1373,8 +1380,8 @@ impl AppView {
                             .map(|&i| model.nodes[i].id.clone())
                             .collect();
                         let group_testing = member_ids_for_ping.iter().any(|id| {
-                            this_busy(&self.snapshot.busy, &format!("latency:{id}"))
-                                || this_busy(&self.snapshot.busy, &format!("download:{id}"))
+                            self.snapshot.busy.has_latency_target(id)
+                                || self.snapshot.busy.has_download_target(id)
                         });
                         let policy_label = self.outbound_policy_label(group);
                         let key_for_click = group_key.clone();
@@ -2005,15 +2012,12 @@ impl AppView {
                     .filter(|entry| entry.is_http()),
                 location: self.snapshot.node_location(node),
                 download: self.snapshot.downloads.get(&node.id),
-                downloading: this_busy(&self.snapshot.busy, &format!("download:{}", node.id)),
+                downloading: self.snapshot.busy.has_download_target(&node.id),
                 health: self.snapshot.node_health.get(&node.id),
                 udp_capability: self.snapshot.model.node_udp_relay_capability(node),
                 vpn_runtime: self.snapshot.runtime.vpn_endpoints.get(&node.id),
-                vpn_auth_busy: this_busy(&self.snapshot.busy, &format!("vpn-auth:{}", node.id)),
-                checking_reachability: this_busy(
-                    &self.snapshot.busy,
-                    &format!("reachability:{}", node.id),
-                ),
+                vpn_auth_busy: self.snapshot.busy.has_vpn_auth(&node.id),
+                checking_reachability: self.snapshot.busy.has_reachability_target(&node.id),
                 hide_ips,
                 magic_dns_suffixes: &suffixes,
                 exit_node_names: &self.snapshot.mesh.exit_node_names,
@@ -2041,7 +2045,7 @@ impl AppView {
                 daily_probe_budget_mb: self.snapshot.settings.daily_probe_budget_mb,
                 core_busy: ctx.core_busy,
                 latency_busy: ctx.tests_busy,
-                testing: this_busy(&self.snapshot.busy, &format!("latency:{}", node.id)),
+                testing: self.snapshot.busy.has_latency_target(&node.id),
                 batch_mode: self.batch_mode,
                 batch_checked: self.batch_selected.contains(&node.id),
                 drag_enabled: ctx.drag_enabled,
@@ -2196,10 +2200,6 @@ fn node_row_range(
         .saturating_add(1)
         .min(count);
     first..end
-}
-
-fn this_busy(busy: &[String], key: &str) -> bool {
-    busy.iter().any(|b| b == key)
 }
 
 fn node_matches_query(
@@ -2502,12 +2502,12 @@ fn render_virtual_node_row(
                 .filter(|entry| entry.is_http()),
             location: None,
             download: view.snapshot.downloads.get(&key),
-            downloading: this_busy(&view.snapshot.busy, &format!("download:{key}")),
+            downloading: view.snapshot.busy.has_download_target(&key),
             health: view.snapshot.node_health.get(&key),
             udp_capability: xrose_core::model::UdpRelayCapability::Enabled,
             vpn_runtime: None,
             vpn_auth_busy: false,
-            checking_reachability: this_busy(&view.snapshot.busy, &format!("reachability:{key}")),
+            checking_reachability: view.snapshot.busy.has_reachability_target(&key),
             hide_ips: view.hide_ips,
             magic_dns_suffixes: &magic_dns_suffixes,
             exit_node_names: &view.snapshot.mesh.exit_node_names,
@@ -2524,17 +2524,12 @@ fn render_virtual_node_row(
             probe_budget_used_bytes: view.snapshot.probe_budget_used_bytes,
             daily_probe_budget_mb: view.snapshot.settings.daily_probe_budget_mb,
             core_busy: busy,
-            latency_busy: [
-                "latency",
-                "download",
-                "reachability",
-                "auto-probe",
-                "core",
-                "mesh",
-            ]
-            .iter()
-            .any(|key| this_busy(&view.snapshot.busy, key)),
-            testing: this_busy(&view.snapshot.busy, &format!("latency:{key}")),
+            latency_busy: view.snapshot.busy.is_probing()
+                || view
+                    .snapshot
+                    .busy
+                    .any_of(&[xrose_core::OpKind::Core, xrose_core::OpKind::Mesh]),
+            testing: view.snapshot.busy.has_latency_target(&key),
             batch_mode: false,
             batch_checked: false,
             drag_enabled: false,

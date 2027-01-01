@@ -65,10 +65,9 @@ impl TrafficPopoverState {
             core: snapshot.settings.core,
             core_busy: snapshot
                 .busy
-                .iter()
-                .any(|key| key == "core" || key == "mesh-exit"),
+                .any_of(&[xrose_core::OpKind::Core, xrose_core::OpKind::MeshExit]),
             proxy_active: snapshot.system_proxy_active,
-            proxy_busy: snapshot.busy.iter().any(|key| key == "proxy"),
+            proxy_busy: snapshot.busy.contains(&xrose_core::OpKind::Proxy),
             proxy_status: snapshot.system_proxy_status,
             pac_enabled: snapshot.settings.pac_enabled,
             tun_enabled: mesh || snapshot.settings.effective_tun(),

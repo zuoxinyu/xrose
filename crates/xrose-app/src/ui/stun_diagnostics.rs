@@ -4,7 +4,7 @@ use super::*;
 impl AppView {
     pub(crate) fn stun_diagnostic_card(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let p = palette(cx);
-        let busy = self.snapshot.busy.iter().any(|key| key == "stun");
+        let busy = self.snapshot.busy.contains(&xrose_core::OpKind::Stun);
         card(&p)
             .child(
                 div()

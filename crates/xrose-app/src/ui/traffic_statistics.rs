@@ -144,7 +144,10 @@ impl AppView {
     pub(super) fn traffic_statistics_header_actions(&self, cx: &mut Context<Self>) -> Div {
         let enabled = self.snapshot.settings.traffic_statistics_enabled;
         let collection_label = self.tr("启用流量统计", "Collect traffic statistics");
-        let clear_busy = self.snapshot.busy.iter().any(|key| key == "traffic-clear");
+        let clear_busy = self
+            .snapshot
+            .busy
+            .contains(&xrose_core::OpKind::TrafficClear);
         div()
             .flex()
             .items_center()
@@ -171,8 +174,7 @@ impl AppView {
                     .disabled(
                         self.snapshot
                             .busy
-                            .iter()
-                            .any(|key| key == "traffic-setting"),
+                            .contains(&xrose_core::OpKind::TrafficSetting),
                     )
                     .on_change(cx.listener(|this, checked, _, _| {
                         this.service.set_traffic_statistics_enabled(*checked)

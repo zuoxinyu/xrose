@@ -503,8 +503,7 @@ impl AppView {
         let rules_menu_busy = self
             .snapshot
             .busy
-            .iter()
-            .any(|b| b == "route-file" || b == "validate");
+            .any_of(&[xrose_core::OpKind::RouteFile, xrose_core::OpKind::Validate]);
         let target_group_id = selected_group.map(|g| g.id.clone());
 
         struct RuleRowEntry<'a> {
@@ -1946,7 +1945,7 @@ impl AppView {
                                     .compact()
                                     .h(px(super::theme::CONTROL_HEIGHT))
                                     .label(self.tr("更新全部规则集", "Update all rule sets"))
-                                    .loading(self.snapshot.busy.iter().any(|b| b == "rulesets"))
+                                    .loading(self.snapshot.busy.contains(&xrose_core::OpKind::RuleSets))
                                     .on_click(cx.listener(|this, _, _, _| {
                                         this.service.sync_rule_sets()
                                     })),

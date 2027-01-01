@@ -7,7 +7,7 @@ pub(super) use config::approved_selection;
 mod protocol;
 mod state;
 
-use super::{AppService, ToastLevel};
+use super::{AppService, OpKind, ToastLevel};
 use crate::{
     Error, Result,
     mesh::{MeshProvider, sync::data::ShareRow},
@@ -351,7 +351,7 @@ impl AppService {
 
     pub fn set_mesh_config_denied(&self, device_id: &str, denied: bool) {
         let id = device_id.to_owned();
-        self.trust_task("mesh-permissions".into(), move |service| async move {
+        self.trust_task(OpKind::MeshPermissions, move |service| async move {
             service
                 .trust_blocking(move |s| s.configure_access(&id, denied))
                 .await?;
@@ -362,7 +362,7 @@ impl AppService {
 
     pub fn revoke_mesh_file_grant(&self, id: &str) {
         let id = id.to_owned();
-        self.trust_task("mesh-permissions".into(), move |s| async move {
+        self.trust_task(OpKind::MeshPermissions, move |s| async move {
             s.trust_blocking(move |service| service.clear_file_grant(&id))
                 .await?;
             s.trust_event(Action::Revoke, Decision::Completed);
@@ -372,7 +372,7 @@ impl AppService {
 
     pub fn forget_mesh_device(&self, device_id: &str, block: bool) {
         let id = device_id.to_owned();
-        self.trust_task("mesh-permissions".into(), move |service| async move {
+        self.trust_task(OpKind::MeshPermissions, move |service| async move {
             service
                 .trust_blocking(move |s| s.remove_trust(&id, block, None))
                 .await?;
@@ -383,7 +383,7 @@ impl AppService {
 
     pub fn revoke_mesh_publication(&self, device_id: &str, grant_id: &str) {
         let (id, grant) = (device_id.to_owned(), grant_id.to_owned());
-        self.trust_task("mesh-permissions".into(), move |service| async move {
+        self.trust_task(OpKind::MeshPermissions, move |service| async move {
             service
                 .trust_blocking(move |s| s.remove_trust(&id, false, Some(&grant)))
                 .await?;
@@ -393,7 +393,7 @@ impl AppService {
     }
 
     pub fn reset_mesh_trust(&self) {
-        self.trust_task("mesh-permissions".into(), move |service| async move {
+        self.trust_task(OpKind::MeshPermissions, move |service| async move {
             service.trust_blocking(|s| s.reset_trust_store()).await?;
             service.trust_event(Action::Reset, Decision::Completed);
             Ok(())
@@ -402,17 +402,17 @@ impl AppService {
 
     fn trust_task<F: Future<Output = Result<()>> + Send + 'static>(
         &self,
-        key: String,
+        op_kind: OpKind,
         run: impl FnOnce(Self) -> F + Send + 'static,
     ) {
-        if !self.inner.busy.write().insert(key.clone()) {
+        let Some(op) = self.inner.ops.try_acquire_one(op_kind) else {
             return;
-        }
+        };
         let service = self.clone();
         self.spawn(async move {
             let result = run(service.clone()).await;
             service.publish_mesh_view();
-            service.set_busy(&key, false);
+            drop(op);
             if let Err(err) = result {
                 service.toast(ToastLevel::Error, err.to_string());
             }

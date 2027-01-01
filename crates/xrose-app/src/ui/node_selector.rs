@@ -36,7 +36,7 @@ impl AppView {
                 if *open {
                     this.dismiss_action_menu(cx);
                     this.refresh_snapshot();
-                    if !this.snapshot.busy.iter().any(|key| key == "core") {
+                    if !this.snapshot.busy.contains(&xrose_core::OpKind::Core) {
                         let choices = this.node_choices();
                         let owner = cx.weak_entity();
                         this.node_selector =
@@ -92,7 +92,7 @@ impl AppView {
             }
             let suffixes = snapshot.mesh.magic_dns_suffixes();
             let selected = snapshot.selected_node(Some(&group.id));
-            let testing = snapshot.busy.iter().any(|key| key == "latency");
+            let testing = snapshot.busy.contains(&xrose_core::OpKind::Latency);
             for node in group
                 .members
                 .iter()
@@ -110,11 +110,7 @@ impl AppView {
                         .latency
                         .get(&node.id)
                         .filter(|entry| entry.is_http()),
-                    testing
-                        && snapshot
-                            .busy
-                            .iter()
-                            .any(|k| k == &format!("latency:{}", node.id)),
+                    testing && snapshot.busy.has_latency_target(&node.id),
                     self.lang(),
                 );
                 let tcp_only = snapshot.model.node_udp_relay_capability(node)

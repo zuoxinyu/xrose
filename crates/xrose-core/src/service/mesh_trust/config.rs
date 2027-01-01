@@ -69,7 +69,7 @@ impl AppService {
 
     pub fn prepare_mesh_publication(&self, device_id: &str) {
         let id = device_id.to_owned();
-        self.trust_task(format!("mesh-publish:{id}"), move |service| async move {
+        self.trust_task(OpKind::MeshPublish(id.clone()), move |service| async move {
             let c = service.inner.mesh_trust.contact(None, |i, _| i == id)?;
             if c.device.deny_config {
                 return Err(Error::other("请先恢复此设备的配置请求权限"));

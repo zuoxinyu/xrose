@@ -874,7 +874,14 @@ fn poll_operation_until(
 
 #[test]
 fn validation_failure_preserves_edits_and_rollback_lease_works() {
+    struct ShutdownGuard(AppService);
+    impl Drop for ShutdownGuard {
+        fn drop(&mut self) {
+            self.0.shutdown();
+        }
+    }
     let (service, _dir) = make_service();
+    let _shutdown = ShutdownGuard(service.clone());
     let free_port = {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.local_addr().unwrap().port()

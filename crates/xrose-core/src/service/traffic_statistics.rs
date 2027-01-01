@@ -8,7 +8,7 @@ use std::sync::{
 
 use parking_lot::Mutex;
 
-use super::{AppService, ToastLevel, published::PublishedArc};
+use super::{AppService, OpKind, ToastLevel, published::PublishedArc};
 use crate::model::CoreKind;
 use crate::runtime::{ClashClient, XrayStatsClient};
 use crate::traffic_statistics::{
@@ -51,10 +51,9 @@ impl AppService {
     }
 
     pub fn set_traffic_statistics_enabled(&self, enabled: bool) {
-        if self.is_busy("traffic-setting") {
+        let Some(op) = self.inner.ops.try_acquire_one(OpKind::TrafficSetting) else {
             return;
-        }
-        self.set_busy("traffic-setting", true);
+        };
         let service = self.clone();
         self.spawn(async move {
             let _guard = service.inner.statistics.operation.lock().await;
@@ -75,10 +74,10 @@ impl AppService {
                     "统计开关保存失败，请检查配置目录权限后重试",
                 ),
             }
-            service.set_busy("traffic-setting", false);
             drop(_guard);
             let query = service.inner.statistics.view.read().query.clone();
             service.query_traffic_statistics(query);
+            drop(op);
         });
     }
 
@@ -102,9 +101,10 @@ impl AppService {
             current.loading = current.range_start.is_none();
             current.query_error = None;
         }
-        self.set_busy("traffic-query", true);
+        let _query_op = self.inner.ops.track_shared(OpKind::TrafficQuery);
         let service = self.clone();
         self.spawn(async move {
+            let _query_op = _query_op;
             let _guard = service.inner.statistics.operation.lock().await;
             if generation
                 != service
@@ -165,15 +165,13 @@ impl AppService {
                     current.query_error = Some("无法读取统计，请检查数据库权限后重试".into());
                 }
             }
-            service.set_busy("traffic-query", false);
         });
     }
 
     pub fn clear_traffic_statistics(&self) {
-        if self.is_busy("traffic-clear") {
+        let Some(op) = self.inner.ops.try_acquire_one(OpKind::TrafficClear) else {
             return;
-        }
-        self.set_busy("traffic-clear", true);
+        };
         // Invalidate requests already in flight before waiting for the writer.
         self.inner
             .statistics
@@ -205,10 +203,10 @@ impl AppService {
                 }
                 _ => service.toast(ToastLevel::Error, "清空统计失败，请检查数据库权限后重试"),
             }
-            service.set_busy("traffic-clear", false);
             drop(_guard);
             let query = service.inner.statistics.view.read().query.clone();
             service.query_traffic_statistics(query);
+            drop(op);
         });
     }
 
@@ -369,9 +367,9 @@ mod tests {
     fn wait_query(service: &AppService) {
         service.inner.rt.block_on(async {
             tokio::time::timeout(std::time::Duration::from_secs(2), async {
-                while service.is_busy("traffic-query")
-                    || service.is_busy("traffic-clear")
-                    || service.is_busy("traffic-setting")
+                while service.is_busy(&OpKind::TrafficQuery)
+                    || service.is_busy(&OpKind::TrafficClear)
+                    || service.is_busy(&OpKind::TrafficSetting)
                 {
                     tokio::time::sleep(std::time::Duration::from_millis(5)).await;
                 }

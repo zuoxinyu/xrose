@@ -131,7 +131,7 @@ impl AppView {
                                 Button::new("save-outbound-group")
                                     .primary()
                                     .label(this.tr("保存", "Save"))
-                                    .loading(this_busy(&this.snapshot.busy, "core"))
+                                    .loading(this.snapshot.busy.contains(&xrose_core::OpKind::Core))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         let state = save_editor.read(cx);
                                         let mut draft = state.draft.clone();
@@ -418,7 +418,7 @@ impl AppView {
             let Some(view) = view.upgrade() else { return dialog };
             view.update(cx, |this, cx| {
                 let p = palette(cx);
-                let busy = this_busy(&this.snapshot.busy, "core");
+                let busy = this.snapshot.busy.contains(&xrose_core::OpKind::Core);
                 let state = editor.read(cx);
                 let selected = state.selected.clone();
                 let error = state.error.clone();

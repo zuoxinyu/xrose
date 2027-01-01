@@ -176,7 +176,7 @@ mod tests {
         assert_eq!(service.tray_status().indicator, TrayIndicator::Idle);
         service.start_core();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while service.is_busy("core") {
+        while service.is_busy(&OpKind::Core) {
             assert!(
                 std::time::Instant::now() < deadline,
                 "core preparation did not finish"

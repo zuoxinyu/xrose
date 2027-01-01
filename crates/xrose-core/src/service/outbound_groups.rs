@@ -38,7 +38,7 @@ impl AppService {
         original: Option<&OutboundGroup>,
         mut group: OutboundGroup,
     ) -> Result<()> {
-        if self.is_busy("core") {
+        if self.is_busy(&OpKind::Core) {
             return Err(Error::other("内核忙，请稍后重试"));
         }
         group.name = group.name.trim().to_owned();
@@ -101,7 +101,7 @@ impl AppService {
     }
 
     pub fn delete_outbound_group(&self, id: &str) -> Result<()> {
-        if self.is_busy("core") {
+        if self.is_busy(&OpKind::Core) {
             return Err(Error::other("内核忙，请稍后重试"));
         }
         self.commit_model_change(|model| {
@@ -125,7 +125,7 @@ impl AppService {
         original: &BTreeSet<String>,
         selected: &BTreeSet<String>,
     ) -> Result<()> {
-        if self.is_busy("core") {
+        if self.is_busy(&OpKind::Core) {
             return Err(Error::other("内核忙，请稍后重试"));
         }
         let core = self.settings().core;
@@ -321,7 +321,7 @@ mod tests {
         invalid.interval_secs = 1;
         assert!(service.save_outbound_group(None, invalid).is_err());
         assert_eq!(service.model(), before);
-        service.set_busy("core", true);
+        let _core_guard = service.hold_busy_for_test(OpKind::Core);
         assert!(service.delete_outbound_group(&original.id).is_err());
         assert_eq!(service.model(), before);
     }

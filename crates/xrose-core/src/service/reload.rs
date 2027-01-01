@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 pub(super) struct ReloadState {
     pub(super) dirty: bool,
     pub(super) due: Option<Instant>,
+    pub(super) force_immediate: bool,
     pub(super) target_seq: u64,
     pub(super) applied_seq: u64,
 }
@@ -91,8 +92,8 @@ impl AppService {
                 let service = AppService { inner };
                 let deadline = if service.is_running()
                     && !service.inner.network_recovering.load(Ordering::Acquire)
-                    && !service.is_busy("core")
-                    && !service.is_busy("helper")
+                    && !service.is_busy(&OpKind::Core)
+                    && !service.is_busy(&OpKind::Helper)
                 {
                     service.inner.reload.lock().due
                 } else {
@@ -117,7 +118,7 @@ impl AppService {
 
     pub(super) fn mark_dirty(&self) {
         self.schedule_exit_gateway_refresh();
-        if self.is_running() || self.is_busy("core") {
+        if self.is_running() || self.is_busy(&OpKind::Core) {
             let settings = self.settings();
             let mut reload = self.inner.reload.lock();
             reload.dirty = true;
@@ -136,6 +137,12 @@ impl AppService {
     pub(super) fn finish_config_apply(&self, model: &AppModel, settings: &Settings) {
         let cfg = self.config_state();
         let mut reload = self.inner.reload.lock();
+        if reload.force_immediate && self.is_running() {
+            reload.dirty = true;
+            reload.due = Some(Instant::now());
+            return;
+        }
+        reload.force_immediate = false;
         reload.dirty =
             *cfg.model != *model || cfg.settings.requires_core_restart(settings, &cfg.model);
         reload.schedule(cfg.settings.hot_reload && self.is_running(), Instant::now());
@@ -143,26 +150,24 @@ impl AppService {
 
     /// Claim the operation and consume the queued edit together. A concurrent
     /// edit starts a new debounce period even while the operation is in flight.
-    pub(super) fn claim_config_apply(&self, automatic: bool) -> Option<u64> {
+    pub(super) fn claim_config_apply(&self, automatic: bool) -> Option<(OpGuard, u64)> {
         let settings = self.settings();
-        let mut busy = self.inner.busy.write();
-        if busy.contains("core") {
-            return None;
-        }
-        let mut reload = self.inner.reload.lock();
-        if automatic
-            && (!settings.hot_reload
-                || self.inner.network_recovering.load(Ordering::Acquire)
-                || !self.is_running()
-                || !reload.ready(Instant::now()))
-        {
-            return None;
-        }
-        busy.insert("core".into());
-        reload.due = None;
-        let seq = self.inner.apply_seq.fetch_add(1, Ordering::SeqCst) + 1;
-        reload.target_seq = seq;
-        Some(seq)
+        self.inner.ops.try_acquire_if(&[OpKind::Core], &[], || {
+            let mut reload = self.inner.reload.lock();
+            if automatic
+                && (!(settings.hot_reload || reload.force_immediate)
+                    || self.inner.network_recovering.load(Ordering::Acquire)
+                    || !self.is_running()
+                    || !reload.ready(Instant::now()))
+            {
+                return None;
+            }
+            reload.due = None;
+            reload.force_immediate = false;
+            let seq = self.inner.apply_seq.fetch_add(1, Ordering::SeqCst) + 1;
+            reload.target_seq = seq;
+            Some(seq)
+        })
     }
 
     pub(super) fn publish_apply_receipt(&self, receipt: ApplyReceipt) {
@@ -195,20 +200,21 @@ mod tests {
         };
         assert!(service.settings().hot_reload);
         service.edit_settings(|settings| settings.hot_reload = false);
-        assert!(!service.claim_helper_update(&status));
+        assert!(service.claim_helper_update(&status).is_none());
         service.edit_settings(|settings| settings.hot_reload = true);
         status.installed = false;
-        assert!(!service.claim_helper_update(&status));
+        assert!(service.claim_helper_update(&status).is_none());
         status.installed = true;
         status.needs_update = false;
-        assert!(!service.claim_helper_update(&status));
+        assert!(service.claim_helper_update(&status).is_none());
         status.needs_update = true;
-        service.set_busy("helper", true);
-        assert!(!service.claim_helper_update(&status));
-        service.set_busy("helper", false);
-        assert!(service.claim_helper_update(&status));
-        service.set_busy("helper", false);
-        assert!(!service.claim_helper_update(&status));
+        let held = service.hold_busy_for_test(OpKind::Helper);
+        assert!(service.claim_helper_update(&status).is_none());
+        drop(held);
+        let claimed = service.claim_helper_update(&status);
+        assert!(claimed.is_some());
+        drop(claimed);
+        assert!(service.claim_helper_update(&status).is_none());
         assert!(
             Settings::load(&service.paths().settings_file())
                 .unwrap()
@@ -276,13 +282,13 @@ exec sleep 90
             })
             .unwrap();
         service.start_core();
-        wait(|| !service.is_busy("core") && service.process_state().pid.is_some());
+        wait(|| !service.is_busy(&OpKind::Core) && service.process_state().pid.is_some());
         // An explicit selection reloads even with automatic reload disabled.
         let direct_pid = service.process_state().pid;
         let node_id = service.model().nodes[0].id.clone();
         service.select_node("proxy", &node_id);
         wait(|| {
-            !service.is_busy("core")
+            !service.is_busy(&OpKind::Core)
                 && service.inner.core.applied_work_mode() == Some(WorkMode::Proxy)
         });
         assert_ne!(service.process_state().pid, direct_pid);
@@ -307,7 +313,7 @@ exec sleep 90
         assert_eq!(service.tray_status().indicator, TrayIndicator::Proxy);
         service.select_direct_mode().unwrap();
         wait(|| {
-            !service.is_busy("core")
+            !service.is_busy(&OpKind::Core)
                 && service.inner.core.applied_work_mode() == Some(WorkMode::Direct)
         });
         assert_eq!(
@@ -328,7 +334,7 @@ exec sleep 90
         // the debounce period must be included in the same running configuration.
         service.edit_settings(|settings| settings.hot_reload = true);
         service.edit_settings(|settings| settings.mixed_port = 17443);
-        wait(|| !service.is_busy("core") && !service.snapshot().config_dirty);
+        wait(|| !service.is_busy(&OpKind::Core) && !service.snapshot().config_dirty);
         let good_pid = service.process_state().pid.unwrap();
         assert_ne!(Some(good_pid), original_pid);
         let config = service.paths().generated_config("xray");
@@ -339,21 +345,23 @@ exec sleep 90
         // must not clear the newer edit or require a manual apply.
         service.edit_settings(|settings| settings.mixed_port = 17450);
         wait(|| {
-            service.is_busy("core")
+            service.is_busy(&OpKind::Core)
                 && service
                     .process_state()
                     .pid
                     .is_some_and(|pid| pid != good_pid)
         });
         service.set_dns_enabled(false);
-        wait(|| !service.is_busy("core") && !service.snapshot().config_dirty);
+        wait(|| !service.is_busy(&OpKind::Core) && !service.snapshot().config_dirty);
         let (applied, _, _) = service.inner.core.statistics_context().unwrap();
         assert!(!applied.dns.enabled);
         let good_pid = service.process_state().pid.unwrap();
         let good = fs::read_to_string(&config).unwrap();
 
         service.edit_settings(|settings| settings.mixed_port = 19444);
-        wait(|| !service.is_busy("core") && service.snapshot().validation.is_some_and(|r| !r.ok));
+        wait(|| {
+            !service.is_busy(&OpKind::Core) && service.snapshot().validation.is_some_and(|r| !r.ok)
+        });
         assert_eq!(service.process_state().pid, Some(good_pid));
         assert_eq!(fs::read_to_string(&config).unwrap(), good);
         assert!(service.snapshot().config_dirty && !service.snapshot().auto_reload_pending);
@@ -362,7 +370,7 @@ exec sleep 90
         // configuration and leave the edited intent available for correction.
         service.edit_settings(|settings| settings.mixed_port = 19446);
         wait(|| {
-            !service.is_busy("core")
+            !service.is_busy(&OpKind::Core)
                 && service
                     .active_toasts()
                     .iter()
@@ -377,7 +385,7 @@ exec sleep 90
             settings.mixed_port = 17445;
         });
         service.apply_config();
-        wait(|| !service.is_busy("core"));
+        wait(|| !service.is_busy(&OpKind::Core));
         assert!(!service.snapshot().config_dirty);
         assert!(
             fs::read_to_string(config)
@@ -403,7 +411,7 @@ exec sleep 90
         });
         wait(|| {
             service.process_state().core == Some(CoreKind::SingBox)
-                && !service.is_busy("core")
+                && !service.is_busy(&OpKind::Core)
                 && !service.snapshot().config_dirty
         });
         assert_eq!(
@@ -412,6 +420,6 @@ exec sleep 90
         );
         drop(api);
         service.stop_core();
-        wait(|| !service.is_running() && !service.is_busy("core"));
+        wait(|| !service.is_running() && !service.is_busy(&OpKind::Core));
     }
 }

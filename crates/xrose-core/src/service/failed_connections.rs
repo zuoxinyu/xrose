@@ -117,11 +117,12 @@ impl AppService {
         kind: DiagnosticRuleKind,
         action: RouteAction,
     ) {
-        if !self.inner.busy.write().insert("failed-rule".into()) {
+        let Some(_op) = self.inner.ops.try_acquire_one(OpKind::FailedRule) else {
             return;
-        }
+        };
         let service = self.clone();
         self.spawn(async move {
+            let _op = _op;
             let worker = service.clone();
             let result = tokio::task::spawn_blocking(move || {
                 let record = worker
@@ -135,7 +136,6 @@ impl AppService {
             })
             .await;
             service.finish_failed_rule_result(result);
-            service.set_busy("failed-rule", false);
         });
     }
 
@@ -157,18 +157,18 @@ impl AppService {
         action: RouteAction,
         immediate_reload: bool,
     ) {
-        if !self.inner.busy.write().insert("failed-rule".into()) {
+        let Some(_op) = self.inner.ops.try_acquire_one(OpKind::FailedRule) else {
             return;
-        }
+        };
         let service = self.clone();
         self.spawn(async move {
+            let _op = _op;
             let worker = service.clone();
             let result = tokio::task::spawn_blocking(move || {
                 worker.apply_failed_rules_sync(&drafts, action, immediate_reload)
             })
             .await;
             service.finish_failed_rule_result(result);
-            service.set_busy("failed-rule", false);
         });
     }
 

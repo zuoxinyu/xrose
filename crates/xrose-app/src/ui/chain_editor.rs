@@ -521,7 +521,7 @@ impl AppView {
     pub(super) fn chain_editor_footer(&self, cx: &mut Context<Self>) -> Div {
         let p = palette(cx);
         let editing = self.editing_node.is_some();
-        let core_busy = self.snapshot.busy.iter().any(|k| k == "core");
+        let core_busy = self.snapshot.busy.contains(&xrose_core::OpKind::Core);
         dialog_footer(
             &p,
             self.manual_error.clone(),

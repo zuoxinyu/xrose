@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use super::{AppService, ConfigSubdomain, ToastLevel, config_store::JointUpdate};
+use super::{AppService, ConfigSubdomain, OpKind, ToastLevel, config_store::JointUpdate};
 use crate::config_import::{
     self, ConfigImportSummary, ConfigImportView, ImportMode, ImportOptions, ImportResult,
     PreparedConfigImport,
@@ -159,17 +159,17 @@ impl AppService {
         &self,
         task: impl FnOnce(&Self) -> Result<Option<String>> + Send + 'static,
     ) {
-        if !self.inner.busy.write().insert("config-import".into()) {
+        let Some(_op) = self.inner.ops.try_acquire_one(OpKind::ConfigImport) else {
             return;
-        }
+        };
         let service = self.clone();
         self.inner.rt.spawn_blocking(move || {
+            let _op = _op;
             match task(&service) {
                 Ok(Some(message)) => service.toast(ToastLevel::Success, message),
                 Ok(None) => {}
                 Err(err) => service.toast(ToastLevel::Error, err.to_string()),
             }
-            service.set_busy("config-import", false);
         });
     }
 

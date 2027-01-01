@@ -302,13 +302,7 @@ impl AppView {
     }
 
     pub(super) fn mesh_trust_working(&self) -> bool {
-        self.snapshot.busy.iter().any(|key| {
-            key == "mesh-sync"
-                || key == "mesh-file-review"
-                || key == "mesh-file-send"
-                || key.starts_with("mesh-pair:")
-                || key.starts_with("mesh-publish:")
-        })
+        self.snapshot.busy.is_mesh_trust_working()
     }
 
     pub(super) fn mesh_waiting_hint(&self, p: &Palette) -> Div {

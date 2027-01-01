@@ -111,19 +111,22 @@ impl State {
 impl AppService {
     pub fn pair_mesh_device(&self, profile: &str, peer: &str) {
         let (profile, peer) = (profile.to_owned(), peer.to_owned());
-        self.trust_task(format!("mesh-pair:{profile}"), move |service| async move {
-            let s = service.trust_context(&profile, None)?;
-            let slot = service.inner.mesh_trust.pairing_slot(&s, false)?;
-            let stream = service.trust_connect(&s, &peer, true).await?;
-            service
-                .pair_channel(&s, stream, Some(&peer), slot, None)
-                .await
-        });
+        self.trust_task(
+            OpKind::MeshPair(profile.clone()),
+            move |service| async move {
+                let s = service.trust_context(&profile, None)?;
+                let slot = service.inner.mesh_trust.pairing_slot(&s, false)?;
+                let stream = service.trust_connect(&s, &peer, true).await?;
+                service
+                    .pair_channel(&s, stream, Some(&peer), slot, None)
+                    .await
+            },
+        );
     }
 
     pub fn request_mesh_configuration(&self, profile: &str, peer: &str) {
         let (profile, peer) = (profile.to_owned(), peer.to_owned());
-        self.trust_task("mesh-sync".into(), move |service| async move {
+        self.trust_task(OpKind::MeshSync, move |service| async move {
             if service.sync_view().review.is_some() {
                 return Err(Error::other("请先处理待合并的配置"));
             }

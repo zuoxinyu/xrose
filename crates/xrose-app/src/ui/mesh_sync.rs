@@ -467,7 +467,7 @@ impl AppView {
             };
             view.update(cx, |this, cx| {
                 let p = palette(cx);
-                let busy = this.snapshot.busy.iter().any(|s| s == "mesh-share");
+                let busy = this.snapshot.busy.contains(&xrose_core::OpKind::MeshShare);
                 let connected = this.snapshot.mesh.networks.iter().any(|n| {
                     n.profile_id == id && n.phase == xrose_core::mesh::MeshPhase::Connected
                 });
@@ -516,7 +516,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> (Div, Option<Div>) {
         let lang = self.lang();
-        let busy = self.snapshot.busy.iter().any(|s| s == "mesh-share");
+        let busy = self.snapshot.busy.contains(&xrose_core::OpKind::MeshShare);
         let sharing = self.snapshot.mesh.sync.sharing_profile.as_deref() == Some(id);
         let mut panel = div().flex().flex_col().gap_2().pb_1();
         if sharing {
@@ -670,7 +670,7 @@ impl AppView {
     ) {
         self.refresh_snapshot();
         if self.snapshot.mesh.sync.review.is_some()
-            || self.snapshot.busy.iter().any(|k| k == "mesh-sync")
+            || self.snapshot.busy.contains(&xrose_core::OpKind::MeshSync)
         {
             self.service.toast(
                 ToastLevel::Info,
@@ -747,7 +747,7 @@ impl AppView {
             view.update(cx, |this, cx| {
                 let p = palette(cx);
                 let lang = this.lang();
-                let busy = this.snapshot.busy.iter().any(|k| k == "mesh-sync");
+                let busy = this.snapshot.busy.contains(&xrose_core::OpKind::MeshSync);
                 let close = Button::new("mesh-close-receipt")
                     .disabled(busy)
                     .label(tr(lang, "关闭", "Close"))
@@ -927,7 +927,7 @@ impl AppView {
         }
         self.refresh_snapshot();
         if self.snapshot.mesh.sync.review.is_some()
-            || self.snapshot.busy.iter().any(|k| k == "mesh-sync")
+            || self.snapshot.busy.contains(&xrose_core::OpKind::MeshSync)
         {
             return;
         }

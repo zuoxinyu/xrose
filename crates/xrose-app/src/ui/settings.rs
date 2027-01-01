@@ -611,7 +611,7 @@ impl AppView {
         let settings = self.snapshot.settings.clone();
         let binaries = self.snapshot.binaries.clone();
         let updates = self.snapshot.updates.clone();
-        let is_installing = self.snapshot.busy.iter().any(|b| b == "install");
+        let is_installing = self.snapshot.busy.contains(&xrose_core::OpKind::Install);
         let mut core_card = card(&p)
             .child(section_title(
                 &p,
@@ -771,7 +771,7 @@ impl AppView {
             );
 
             section = section.child(self.local_binary_row(core, &p, cx));
-            let busy = is_installing || self.snapshot.busy.iter().any(|key| key == "core");
+            let busy = is_installing || self.snapshot.busy.contains(&xrose_core::OpKind::Core);
             for record in core_binaries {
                 let version = record.version;
                 let selected = active_version.as_ref() == Some(&version);
@@ -903,8 +903,7 @@ impl AppView {
         let busy = self
             .snapshot
             .busy
-            .iter()
-            .any(|key| key == "core" || key == "install");
+            .any_of(&[xrose_core::OpKind::Core, xrose_core::OpKind::Install]);
         let path = status.path.as_ref().map(|p| p.display().to_string());
         let path_text = path.clone().unwrap_or_else(|| {
             format!(
@@ -1071,7 +1070,7 @@ impl AppView {
         let lang = self.lang();
         let settings = self.snapshot.settings.clone();
         let port_raw = self.port_input.read(cx).value().to_string();
-        let proxy_busy = self.snapshot.busy.iter().any(|key| key == "proxy");
+        let proxy_busy = self.snapshot.busy.contains(&xrose_core::OpKind::Proxy);
         let proxy_hint = self
             .snapshot
             .system_proxy_status
@@ -1369,7 +1368,7 @@ impl AppView {
         } else {
             self.tr("启动时检查当前内核", "Check the selected core at startup")
         };
-        let is_checking_updates = self.snapshot.busy.iter().any(|b| b.starts_with("updates-"));
+        let is_checking_updates = self.snapshot.busy.is_checking_updates();
         let input = self.update_proxy_input.read(cx).value();
         let proxy = xrose_core::updates::Socks5Proxy::parse(input.as_ref());
         let agent = self.update_agent_input.read(cx).value().trim().to_string();
@@ -1560,7 +1559,7 @@ impl AppView {
                             |d| {
                                 let tr_status = self.snapshot.mesh.tailremote.clone();
                                 let tr_busy =
-                                    self.snapshot.busy.iter().any(|b| b == "tailremote");
+                                    self.snapshot.busy.contains(&xrose_core::OpKind::TailRemote);
                                 let (badge_label, badge_fg, badge_bg) = if tr_status.running
                                     && tr_status.url.is_none()
                                     && tr_status.direct_enabled
@@ -1839,7 +1838,7 @@ impl AppView {
         let p = palette(cx);
         let platform = self.snapshot.platform.clone();
         let doctor = self.snapshot.doctor.clone();
-        let helper_busy = self.snapshot.busy.iter().any(|b| b == "helper");
+        let helper_busy = self.snapshot.busy.contains(&xrose_core::OpKind::Helper);
         let helper_label = if platform.helper_needs_update {
             self.tr("需要更新", "Update required")
         } else if platform.helper_available {
@@ -1858,7 +1857,7 @@ impl AppView {
         } else {
             p.muted_fg
         };
-        let doctor_busy = self.snapshot.busy.iter().any(|key| key == "doctor");
+        let doctor_busy = self.snapshot.busy.contains(&xrose_core::OpKind::Doctor);
         card(&p)
                 .child(
                     div()

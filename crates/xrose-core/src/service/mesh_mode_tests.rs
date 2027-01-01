@@ -1,6 +1,6 @@
 //! Offline persistence and mode-transition regressions.
 
-use super::AppService;
+use super::{AppService, OpKind};
 use crate::{
     mesh::{MeshProfile, MeshProvider, MeshSecret},
     model::{MeshDnsMode, MeshExitTarget, Node, Protocol, WorkMode},
@@ -206,7 +206,7 @@ fn named_group_mesh_gateway_selection_remains_a_proxy_split_target() {
         Some(gateway.id.as_str())
     );
     assert!(service.model().mesh_mode.target.is_none());
-    assert!(!service.is_busy("mesh"));
+    assert!(!service.is_busy(&OpKind::Mesh));
 }
 
 #[test]
@@ -216,12 +216,12 @@ fn profile_identity_cannot_change_during_a_mode_transition() {
     service.create_profile("Fixture alternate").unwrap();
     let current = service.model();
     let active = service.active_profile_id();
-    service.set_busy("core", true);
+    let core_guard = service.hold_busy_for_test(OpKind::Core);
     assert!(service.switch_profile(&original).is_err());
     assert!(service.create_profile("Fixture unexpected").is_err());
     assert!(service.delete_profile(&original).is_err());
     assert_eq!(service.model(), current);
     assert_eq!(service.active_profile_id(), active);
     assert_eq!(service.inner.store.active_profile_id(), active);
-    service.set_busy("core", false);
+    drop(core_guard);
 }

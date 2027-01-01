@@ -715,7 +715,10 @@ impl AppView {
                 Button::new("forward-save")
                     .primary()
                     .label(self.tr("保存", "Save"))
-                    .disabled(selected.is_none() || self.snapshot.busy.iter().any(|s| s == "mesh"))
+                    .disabled(
+                        selected.is_none()
+                            || self.snapshot.busy.contains(&xrose_core::OpKind::Mesh),
+                    )
                     .on_click(cx.listener(|this, _, window, cx| {
                         let Some(editor) = &mut this.forward_editor else {
                             return;

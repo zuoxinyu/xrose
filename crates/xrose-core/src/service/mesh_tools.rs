@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
-use super::{AppService, Error, Result, ToastLevel, mesh_trust::TrustView};
+use super::{AppService, Error, OpKind, Result, ToastLevel, mesh_trust::TrustView};
 use crate::mesh::controller::DiscoverySession;
 use crate::mesh::{
     HttpRewrite, MeshPeer, MeshPeerPrefs, MeshPhase, MeshProvider, MeshRuntimeView, MeshSnapshot,
@@ -509,12 +509,13 @@ impl AppService {
         port: u16,
         remember: bool,
     ) {
-        if !self.inner.busy.write().insert("mesh-ssh".into()) {
+        let Some(_op) = self.inner.ops.try_acquire_one(OpKind::MeshSsh) else {
             return;
-        }
+        };
         let approved = Instant::now();
         let service = self.clone();
         self.spawn(async move {
+            let _op = _op;
             let result = (|| {
                 let user = terminal::validate_ssh_user(&user)?;
                 service.check_mesh_target(&target, LaunchKind::Ssh, approved)?;
@@ -541,29 +542,29 @@ impl AppService {
                 ),
                 Err(err) => service.toast(ToastLevel::Error, err.to_string()),
             }
-            service.set_busy("mesh-ssh", false);
         });
     }
 
     pub fn refresh_tailremote(&self) {
-        if !self.inner.busy.write().insert("tailremote".into()) {
+        let Some(_op) = self.inner.ops.try_acquire_one(OpKind::TailRemote) else {
             return;
-        }
+        };
         let service = self.clone();
         self.spawn(async move {
+            let _op = _op;
             let status = crate::tailremote::query_status(&service.inner.paths).await;
             *service.inner.tailremote.write() = status;
             service.publish_mesh_view();
-            service.set_busy("tailremote", false);
         });
     }
 
     pub fn install_tailremote(&self) {
-        if !self.inner.busy.write().insert("tailremote".into()) {
+        let Some(_op) = self.inner.ops.try_acquire_one(OpKind::TailRemote) else {
             return;
-        }
+        };
         let service = self.clone();
         self.spawn(async move {
+            let _op = _op;
             let handle = service.inner.tasks.start(
                 TaskKind::TailRemoteDownload,
                 format!("下载 TailRemote ({})", crate::tailremote::VERSION),
@@ -599,16 +600,16 @@ impl AppService {
                     }
                 }
             }
-            service.set_busy("tailremote", false);
         });
     }
 
     pub fn uninstall_tailremote(&self) {
-        if !self.inner.busy.write().insert("tailremote".into()) {
+        let Some(_op) = self.inner.ops.try_acquire_one(OpKind::TailRemote) else {
             return;
-        }
+        };
         let service = self.clone();
         self.spawn(async move {
+            let _op = _op;
             let res = tokio::task::spawn_blocking({
                 let paths = service.inner.paths.clone();
                 move || crate::tailremote::uninstall(&paths)
@@ -625,16 +626,16 @@ impl AppService {
                 }
                 Err(_) => service.toast(ToastLevel::Error, "无法卸载 TailRemote，请关闭组件后重试"),
             }
-            service.set_busy("tailremote", false);
         });
     }
 
     pub fn start_tailremote(&self) {
-        if !self.inner.busy.write().insert("tailremote".into()) {
+        let Some(_op) = self.inner.ops.try_acquire_one(OpKind::TailRemote) else {
             return;
-        }
+        };
         let service = self.clone();
         self.spawn(async move {
+            let _op = _op;
             match crate::tailremote::start_host(&service.inner.paths).await {
                 Ok(status) => {
                     *service.inner.tailremote.write() = status;
@@ -646,16 +647,16 @@ impl AppService {
                 }
                 Err(err) => service.toast(ToastLevel::Error, err.to_string()),
             }
-            service.set_busy("tailremote", false);
         });
     }
 
     pub fn stop_tailremote(&self) {
-        if !self.inner.busy.write().insert("tailremote".into()) {
+        let Some(_op) = self.inner.ops.try_acquire_one(OpKind::TailRemote) else {
             return;
-        }
+        };
         let service = self.clone();
         self.spawn(async move {
+            let _op = _op;
             match crate::tailremote::stop_host(&service.inner.paths).await {
                 Ok(status) => {
                     *service.inner.tailremote.write() = status;
@@ -667,7 +668,6 @@ impl AppService {
                 }
                 Err(err) => service.toast(ToastLevel::Error, err.to_string()),
             }
-            service.set_busy("tailremote", false);
         });
     }
 
@@ -685,12 +685,13 @@ impl AppService {
     }
 
     pub fn mesh_open_remote_desktop(&self, target: MeshLaunchTarget) {
-        if !self.inner.busy.write().insert("mesh-desktop".into()) {
+        let Some(_op) = self.inner.ops.try_acquire_one(OpKind::MeshDesktop) else {
             return;
-        }
+        };
         let approved = Instant::now();
         let service = self.clone();
         self.spawn(async move {
+            let _op = _op;
             match service.open_desktop(target, approved).await {
                 Ok(()) => service.toast(
                     ToastLevel::Info,
@@ -698,7 +699,6 @@ impl AppService {
                 ),
                 Err(err) => service.toast(ToastLevel::Error, err.to_string()),
             }
-            service.set_busy("mesh-desktop", false);
         });
     }
 

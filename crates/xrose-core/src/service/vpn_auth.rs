@@ -164,12 +164,16 @@ impl AppService {
             .get(&node_id)
             .map(|rt| rt.endpoint_tag.clone())
             .unwrap_or_else(|| format!("node-{node_id}"));
-        let busy_key = format!("vpn-auth:{node_id}");
-        if !self.inner.busy.write().insert(busy_key.clone()) {
+        let Some(_op) = self
+            .inner
+            .ops
+            .try_acquire_one(OpKind::VpnAuth(node_id.clone()))
+        else {
             return;
-        }
+        };
         let service = self.clone();
         self.spawn(async move {
+            let _op = _op;
             let result = match VpnApiClient::connect(port, api_secret).await {
                 Ok(client) => {
                     client
@@ -184,7 +188,7 @@ impl AppService {
                 }
                 Err(err) => Err(err),
             };
-            service.set_busy(&busy_key, false);
+            drop(_op);
             match result {
                 Ok(()) => service.toast(ToastLevel::Info, "已提交 OpenVPN 认证信息"),
                 Err(err) => service.toast(ToastLevel::Error, err.to_string()),
@@ -204,12 +208,16 @@ impl AppService {
             .get(&node_id)
             .map(|rt| rt.endpoint_tag.clone())
             .unwrap_or_else(|| format!("node-{node_id}"));
-        let busy_key = format!("vpn-auth:{node_id}");
-        if !self.inner.busy.write().insert(busy_key.clone()) {
+        let Some(_op) = self
+            .inner
+            .ops
+            .try_acquire_one(OpKind::VpnAuth(node_id.clone()))
+        else {
             return;
-        }
+        };
         let service = self.clone();
         self.spawn(async move {
+            let _op = _op;
             let result = match VpnApiClient::connect(port, api_secret).await {
                 Ok(client) => {
                     client
@@ -218,7 +226,7 @@ impl AppService {
                 }
                 Err(err) => Err(err),
             };
-            service.set_busy(&busy_key, false);
+            drop(_op);
             if let Err(err) = result {
                 service.toast(ToastLevel::Error, err.to_string());
             }

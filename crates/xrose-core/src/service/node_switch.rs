@@ -208,7 +208,7 @@ fn in_scope(
 
 impl AppService {
     pub fn set_default_outbound_group(&self, group_id: &str) -> Result<()> {
-        if self.is_busy("core") {
+        if self.is_busy(&OpKind::Core) {
             return Err(Error::other("内核忙，请稍后重试"));
         }
         let core = self.settings().core;
@@ -239,7 +239,7 @@ impl AppService {
         policy: NodeSwitchPolicy,
         interval_secs: u64,
     ) -> Result<()> {
-        if self.is_busy("core") {
+        if self.is_busy(&OpKind::Core) {
             return Err(Error::other("内核忙，请稍后重试"));
         }
         if !(1..=10).contains(&policy.consecutive_failures) || interval_secs < 30 {
@@ -269,7 +269,7 @@ impl AppService {
                 .inner
                 .network_recovering
                 .load(std::sync::atomic::Ordering::Acquire)
-            && !self.is_busy("core")
+            && !self.is_busy(&OpKind::Core)
             && !self.inner.reload.lock().dirty
     }
 
@@ -307,24 +307,30 @@ impl AppService {
                         Instant::now().checked_add(Duration::from_secs(60));
                     continue;
                 }
-                if !service.try_begin_probe("auto-probe") {
+                let Some(probe_op) =
+                    service
+                        .inner
+                        .ops
+                        .try_acquire_probe(OpKind::AutoProbe, &[], [])
+                else {
                     continue;
-                }
+                };
                 let state = states.entry(group.id.clone()).or_default();
                 // Dropping the round cancels its isolated probe when the user stops or applies.
                 let result = tokio::select! {
                     res = service.measure_group(&service.inner.core, &process, &group, state, true) => res,
                     _ = service.wait_for_switch_cancel(&process) => Ok(None),
                 };
-                service.set_busy("auto-probe", false);
+                drop(probe_op);
                 match result {
-                    Ok(Some(decision))
-                        if service.switch_session_current(&process)
-                            && service.inner.busy.write().insert("core".into()) =>
-                    {
+                    Ok(Some(decision)) if service.switch_session_current(&process) => {
+                        let Some(core_op) = service.inner.ops.try_acquire_one(OpKind::Core) else {
+                            continue;
+                        };
                         state.last_error = None;
                         let switched = service
                             .apply_switch(
+                                &core_op,
                                 &process,
                                 &group,
                                 &decision.id,
@@ -342,7 +348,7 @@ impl AppService {
                         // Rollback may also start a new PID. Wait a full interval before retrying.
                         let new = service.process_state();
                         session = Some((new.pid, new.started_at));
-                        service.set_busy("core", false);
+                        drop(core_op);
                     }
                     Err(err) => {
                         let msg = err.to_string();
@@ -401,9 +407,14 @@ impl AppService {
                         Instant::now().checked_add(Duration::from_secs(60));
                     continue;
                 }
-                if !service.try_begin_probe("auto-probe") {
+                let Some(probe_op) =
+                    service
+                        .inner
+                        .ops
+                        .try_acquire_probe(OpKind::AutoProbe, &[], [])
+                else {
                     continue;
-                }
+                };
                 let state = states.entry(group.id.clone()).or_default();
                 let result = tokio::select! {
                     res = service.measure_group(&core, &process, &group, state, false) => res,
@@ -413,14 +424,21 @@ impl AppService {
                         }
                     } => Ok(None),
                 };
-                service.set_busy("auto-probe", false);
+                drop(probe_op);
                 match result {
                     Ok(Some(decision)) if service.exit_switch_session_current(&core, &process) => {
+                        let Some(exit_op) = service
+                            .inner
+                            .ops
+                            .try_acquire_blocked(&[OpKind::ExitPolicy], &[OpKind::Core])
+                        else {
+                            continue;
+                        };
                         state.last_error = None;
                         // The manager locks its operation and rechecks the process
                         // epoch and applied group before replacing its configuration.
                         match core
-                            .switch_managed_node(&process, &group, &decision.id)
+                            .switch_managed_node(&exit_op, &process, &group, &decision.id)
                             .await
                         {
                             Ok(true) => {
@@ -490,8 +508,8 @@ impl AppService {
                 .inner
                 .network_recovering
                 .load(std::sync::atomic::Ordering::Acquire)
-            && !self.is_busy("core")
-            && !self.is_busy("exit-policy")
+            && !self.is_busy(&OpKind::Core)
+            && !self.is_busy(&OpKind::ExitPolicy)
     }
 
     async fn wait_for_switch_cancel(&self, process: &ProcessState) {
@@ -502,6 +520,7 @@ impl AppService {
 
     async fn apply_switch(
         &self,
+        op: &OpGuard,
         process: &ProcessState,
         group: &OutboundGroup,
         id: &str,
@@ -520,7 +539,7 @@ impl AppService {
         match self
             .inner
             .core
-            .switch_managed_node(process, group, id)
+            .switch_managed_node(op, process, group, id)
             .await
         {
             Ok(true) => {

@@ -15,7 +15,7 @@ impl AppService {
         name: String,
         hops: Vec<ChainHop>,
     ) -> Result<Node> {
-        if self.is_busy("core") {
+        if self.is_busy(&OpKind::Core) {
             return Err(Error::other("内核忙，请稍后重试"));
         }
         let name = name.trim().to_owned();

@@ -65,7 +65,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> Div {
         let p = theme::palette(cx);
-        let busy = self.snapshot.busy.iter().any(|b| b == "route-file");
+        let busy = self.snapshot.busy.contains(&xrose_core::OpKind::RouteFile);
         let cancel_id = id.clone();
         div()
             .flex()

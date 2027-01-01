@@ -1,5 +1,5 @@
 //! Selecting an advertised mesh exit from a manual proxy group or route action.
-use super::{AppService, ConfigSubdomain, ToastLevel};
+use super::{AppService, ConfigSubdomain, OpKind, ToastLevel};
 use crate::{
     Error, Result,
     mesh::{MeshPhase, MeshProfile, MeshSecret},
@@ -152,23 +152,23 @@ impl AppService {
         if !active {
             return;
         }
-        {
-            let mut busy = self.inner.busy.write();
-            if busy.contains("mesh") || busy.contains("mesh-exit") {
-                self.toast(
-                    ToastLevel::Info,
-                    format!(
-                        "规则已保存；组网正在操作中，完成后请重连“{}”以启用分流出口",
-                        prepared.next_profile.name
-                    ),
-                );
-                return;
-            }
-            busy.insert("mesh".into());
-            busy.insert("mesh-exit".into());
-        }
+        let Some(op) = self
+            .inner
+            .ops
+            .try_acquire(&[OpKind::Mesh, OpKind::MeshExit])
+        else {
+            self.toast(
+                ToastLevel::Info,
+                format!(
+                    "规则已保存；组网正在操作中，完成后请重连“{}”以启用分流出口",
+                    prepared.next_profile.name
+                ),
+            );
+            return;
+        };
         let service = self.clone();
         self.spawn(async move {
+            let _op = op;
             let _guard = service.inner.mesh.operation.lock().await;
             let network = service.resource_network();
             let mesh = &service.inner.mesh;
@@ -226,20 +226,18 @@ impl AppService {
                 }
             }
             service.publish_mesh_view();
-            service.set_busy("mesh-exit", false);
-            service.set_busy("mesh", false);
+            drop(_op);
         });
     }
 
     pub fn select_mesh_exit(&self, profile_id: String, peer_id: String, group_id: String) {
-        {
-            let mut busy = self.inner.busy.write();
-            if busy.contains("core") || !busy.insert("mesh".into()) {
-                return;
-            }
-            busy.insert("mesh-exit".into());
-            busy.insert("core".into());
-        }
+        let Some(op) = self
+            .inner
+            .ops
+            .try_acquire(&[OpKind::Mesh, OpKind::MeshExit, OpKind::Core])
+        else {
+            return;
+        };
         let active_profile = self.active_profile_id();
         let service = self.clone();
         self.spawn(async move {
@@ -248,9 +246,7 @@ impl AppService {
                 .switch_mesh_exit(&profile_id, &peer_id, &group_id, active_profile.as_deref())
                 .await;
             service.publish_mesh_view();
-            service.set_busy("core", false);
-            service.set_busy("mesh-exit", false);
-            service.set_busy("mesh", false);
+            drop(op);
             match result {
                 Ok(()) if service.is_running() => service.apply_config_silent(),
                 Ok(()) => {}

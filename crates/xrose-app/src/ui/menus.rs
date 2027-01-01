@@ -402,8 +402,9 @@ impl AppView {
         self.refresh_snapshot();
         let view = cx.entity().downgrade();
         let lang = self.lang();
-        let busy = |key: &str| self.snapshot.busy.iter().any(|s| s == key);
-        let core_busy = busy("core");
+        let busy = |kind: &xrose_core::OpKind| self.snapshot.busy.contains(kind);
+        let probing = self.snapshot.busy.is_probing();
+        let core_busy = busy(&xrose_core::OpKind::Core);
         let blocked_by_core = std::cell::Cell::new(false);
         let add = |zh, en, enabled, command: Command| {
             let core_blocked = core_busy && command.requires_core_idle();
@@ -443,11 +444,7 @@ impl AppView {
                 }
             }
             MenuTarget::BatchTests(ids) => {
-                let available = !ids.is_empty()
-                    && !busy("latency")
-                    && !busy("download")
-                    && !busy("reachability")
-                    && !busy("auto-probe");
+                let available = !ids.is_empty() && !probing;
                 menu = menu
                     .item(add(
                         "HTTP 测速",
@@ -482,7 +479,7 @@ impl AppView {
                 let active = state.is_some_and(|n| {
                     !matches!(n.phase, MeshPhase::Disconnected | MeshPhase::Failed)
                 });
-                let available = !busy("mesh");
+                let available = !busy(&xrose_core::OpKind::Mesh);
                 if state.and_then(|s| s.login_url.as_ref()).is_some() {
                     menu = menu.item(item(
                         &view,
@@ -574,19 +571,19 @@ impl AppView {
                     .item(item(
                         &view,
                         tr(lang, "编辑转发", "Edit forward"),
-                        !busy("mesh"),
+                        !busy(&xrose_core::OpKind::Mesh),
                         Command::EditForward(id.clone(), rule.clone()),
                     ))
                     .separator()
                     .item(item(
                         &view,
                         tr(lang, "删除转发", "Delete forward"),
-                        !busy("mesh"),
+                        !busy(&xrose_core::OpKind::Mesh),
                         Command::DeleteForward(id, rule),
                     ));
             }
             MenuTarget::ServiceForward(id, rule) => {
-                let available = !busy("mesh");
+                let available = !busy(&xrose_core::OpKind::Mesh);
                 menu = menu
                     .item(item(
                         &view,
@@ -642,7 +639,7 @@ impl AppView {
                     menu = menu.item(item(
                         &view,
                         tr(lang, "发送文件 (Taildrop)…", "Send files (Taildrop)…"),
-                        !busy("mesh-file-send"),
+                        !busy(&xrose_core::OpKind::MeshFileSend),
                         Command::MeshSendFiles(profile_id.clone(), peer_id.clone()),
                     ));
                 }
@@ -701,7 +698,7 @@ impl AppView {
                 menu = menu.item(item(
                     &view,
                     tr(lang, "探测设备", "Probe device"),
-                    !peer.addresses.is_empty() && !busy("mesh"),
+                    !peer.addresses.is_empty() && !busy(&xrose_core::OpKind::Mesh),
                     Command::ProbePeer(profile_id.clone(), peer_id.clone()),
                 ));
                 if peer.offers_exit
@@ -739,7 +736,9 @@ impl AppView {
                 menu = menu.item(item(
                     &view,
                     tr(lang, "添加端口转发", "Add port forward"),
-                    !busy("mesh") && !busy("mesh-forward") && peer.dial_address(provider).is_some(),
+                    !busy(&xrose_core::OpKind::Mesh)
+                        && !busy(&xrose_core::OpKind::MeshForward)
+                        && peer.dial_address(provider).is_some(),
                     Command::AddPeerForward(profile_id, peer_id),
                 ));
             }
@@ -1022,11 +1021,7 @@ impl AppView {
                 }
             }
             MenuTarget::Exit(target) => {
-                let testing = busy("latency")
-                    || busy("download")
-                    || busy("reachability")
-                    || busy("auto-probe")
-                    || busy("mesh");
+                let testing = probing || busy(&xrose_core::OpKind::Mesh);
                 let exit_key = target.key();
                 let is_expanded = self.expanded_node.as_deref() == Some(exit_key.as_str());
                 match &target {
@@ -1074,8 +1069,8 @@ impl AppView {
                         let online = live_peer.is_some_and(|(_, p)| p.online);
                         let can_activate = !selected
                             && (online || target_matches)
-                            && !busy("mesh")
-                            && !busy("mesh-exit");
+                            && !busy(&xrose_core::OpKind::Mesh)
+                            && !busy(&xrose_core::OpKind::MeshExit);
                         menu = menu
                             .item(
                                 add(
@@ -1151,10 +1146,7 @@ impl AppView {
                 let Some(node) = self.snapshot.model.node(&id) else {
                     return menu;
                 };
-                let testing = busy("latency")
-                    || busy("download")
-                    || busy("reachability")
-                    || busy("auto-probe");
+                let testing = probing;
                 let usable = self
                     .snapshot
                     .model
@@ -1326,16 +1318,12 @@ impl AppView {
             }
             MenuTarget::Nodes => {
                 let failed = self.snapshot.latency.values().any(|e| e.delay_ms.is_none());
-                let group_testing = busy("latency")
-                    || busy("download")
-                    || busy("reachability")
-                    || busy("auto-probe")
-                    || busy("mesh");
+                let group_testing = probing || busy(&xrose_core::OpKind::Mesh);
                 menu = menu
                     .item(add(
                         "导入配置文件…",
                         "Import configuration…",
-                        !busy("config-import"),
+                        !busy(&xrose_core::OpKind::ConfigImport),
                         Command::ImportConfig,
                     ))
                     .item(add(
@@ -1362,14 +1350,14 @@ impl AppView {
                     .item(add(
                         "清理超时节点",
                         "Remove timed-out nodes",
-                        failed && !busy("latency"),
+                        failed && !busy(&xrose_core::OpKind::Latency),
                         Command::CleanNodes,
                     ));
             }
             MenuTarget::RuleSetSources => {
                 use xrose_core::model::RuleSetSource::*;
                 let current = self.snapshot.model.routing.rule_set_source;
-                let available = !busy("rulesets");
+                let available = !busy(&xrose_core::OpKind::RuleSets);
                 menu = menu.label(self.tr("sing-box 规则源", "sing-box rule set source"));
                 for (source, zh, en) in [
                     (Upstream, "默认上游", "Default upstream"),
@@ -1415,8 +1403,8 @@ impl AppView {
                 }
             }
             MenuTarget::RoutingRules => {
-                let file_ready = !busy("route-file");
-                let validate_ready = !busy("validate");
+                let file_ready = !busy(&xrose_core::OpKind::RouteFile);
+                let validate_ready = !busy(&xrose_core::OpKind::Validate);
                 menu = menu
                     .item(add(
                         "导入规则文件…",
@@ -1510,7 +1498,7 @@ impl AppView {
                     .item(add(
                         "导出规则…",
                         "Export rule…",
-                        !busy("route-file"),
+                        !busy(&xrose_core::OpKind::RouteFile),
                         Command::ExportRoute(ExportScope::Rule(id.clone())),
                     ))
                     .separator()
@@ -1563,7 +1551,7 @@ impl AppView {
                     .item(add(
                         "导出分组…",
                         "Export group…",
-                        !busy("route-file"),
+                        !busy(&xrose_core::OpKind::RouteFile),
                         Command::ExportRoute(ExportScope::Group(id.clone())),
                     ))
                     .separator()
@@ -1581,7 +1569,9 @@ impl AppView {
                     .iter()
                     .filter(|s| s.is_expired())
                     .collect();
-                let expired_busy = expired.iter().any(|s| busy(&format!("sub:{}", s.id)));
+                let expired_busy = expired
+                    .iter()
+                    .any(|s| self.snapshot.busy.has_subscription(&s.id));
                 menu = menu
                     .item(add(
                         "默认更新间隔…",
@@ -1601,7 +1591,7 @@ impl AppView {
                 if !self.snapshot.subscriptions.iter().any(|s| s.id == id) {
                     return menu;
                 }
-                let available = !busy(&format!("sub:{id}"));
+                let available = !self.snapshot.busy.has_subscription(&id);
                 menu = menu.item(add(
                     "编辑订阅",
                     "Edit subscription",
@@ -1662,7 +1652,7 @@ impl AppView {
                     menu = menu.item(add(
                         zh,
                         en,
-                        !self.snapshot.busy.iter().any(|k| k == "firewall-rule")
+                        !busy(&xrose_core::OpKind::FirewallRule)
                             && !target.value(kind).is_empty()
                             && !blocked_protected,
                         Command::BlockConnection(target.clone(), kind),
@@ -1670,7 +1660,7 @@ impl AppView {
                 }
             }
             MenuTarget::FailedConnectionRow(record) => {
-                let can_rule = !busy("failed-rule");
+                let can_rule = !busy(&xrose_core::OpKind::FailedRule);
                 let id = record.id;
                 let proxy_action = RouteAction {
                     kind: xrose_core::model::RouteActionKind::Proxy,
@@ -1863,7 +1853,7 @@ impl AppView {
                     "Close all connections",
                     available
                         && !self.snapshot.runtime.connections.is_empty()
-                        && !self.service.is_busy("connection-close"),
+                        && !self.service.is_busy(&xrose_core::OpKind::ConnectionClose),
                     Command::CloseConnections,
                 ));
             }
@@ -1887,7 +1877,7 @@ impl AppView {
                 menu = menu.item(add(
                     "清空统计",
                     "Clear statistics",
-                    !busy("traffic-clear"),
+                    !busy(&xrose_core::OpKind::TrafficClear),
                     Command::ClearTrafficStatistics,
                 ));
             }
@@ -1926,34 +1916,23 @@ impl AppView {
         } else {
             command
         };
-        let busy = |key: &str| self.snapshot.busy.iter().any(|s| s == key);
+        let busy = |kind: &xrose_core::OpKind| self.snapshot.busy.contains(kind);
+        let probing = self.snapshot.busy.is_probing();
         let exists = match &command {
             Command::BatchHttp(_) | Command::BatchDownload(_) | Command::BatchReachability(_) => {
-                self.batch_mode
-                    && !busy("latency")
-                    && !busy("download")
-                    && !busy("reachability")
-                    && !busy("auto-probe")
+                self.batch_mode && !probing
             }
-            Command::CheckGroupReachability => {
-                !busy("latency")
-                    && !busy("download")
-                    && !busy("reachability")
-                    && !busy("auto-probe")
-                    && !busy("mesh")
-            }
+            Command::CheckGroupReachability => !probing && !busy(&xrose_core::OpKind::Mesh),
             Command::TestReachability(target) => {
                 let target_ready = match target {
                     HttpTestTarget::Node(id) => {
                         self.snapshot.model.node(id).is_some_and(|n| n.enabled)
                     }
-                    HttpTestTarget::Direct | HttpTestTarget::MeshExit { .. } => !busy("mesh"),
+                    HttpTestTarget::Direct | HttpTestTarget::MeshExit { .. } => {
+                        !busy(&xrose_core::OpKind::Mesh)
+                    }
                 };
-                target_ready
-                    && !busy("latency")
-                    && !busy("download")
-                    && !busy("reachability")
-                    && !busy("auto-probe")
+                target_ready && !probing
             }
             Command::SelectNode(group_id, node_id) => {
                 self.snapshot.model.node(node_id).is_some_and(|n| {
@@ -1966,11 +1945,15 @@ impl AppView {
                             }))
                 })
             }
-            Command::ClearTrafficStatistics => !busy("traffic-clear"),
-            Command::UninstallHelper => self.snapshot.platform.helper_installed && !busy("helper"),
-            Command::SetRuleSetSource(_) | Command::EditRuleSetSource => !busy("rulesets"),
+            Command::ClearTrafficStatistics => !busy(&xrose_core::OpKind::TrafficClear),
+            Command::UninstallHelper => {
+                self.snapshot.platform.helper_installed && !busy(&xrose_core::OpKind::Helper)
+            }
+            Command::SetRuleSetSource(_) | Command::EditRuleSetSource => {
+                !busy(&xrose_core::OpKind::RuleSets)
+            }
             Command::DeleteVersion(core, version) => {
-                !busy("install")
+                !busy(&xrose_core::OpKind::Install)
                     && self
                         .snapshot
                         .binaries
@@ -1978,7 +1961,7 @@ impl AppView {
                         .any(|b| &b.core == core && &b.version == version)
             }
             Command::EditForward(id, old) | Command::DeleteForward(id, old) => {
-                !busy("mesh")
+                !busy(&xrose_core::OpKind::Mesh)
                     && self
                         .snapshot
                         .mesh
@@ -1987,7 +1970,7 @@ impl AppView {
                         .any(|p| &p.id == id && p.port_forwards.contains(old))
             }
             Command::EditService(id, old) | Command::DeleteService(id, old) => {
-                !busy("mesh")
+                !busy(&xrose_core::OpKind::Mesh)
                     && self
                         .snapshot
                         .mesh
@@ -2042,7 +2025,7 @@ impl AppView {
             Command::DeleteMcpGrant(id) => self.snapshot.mcp_grants.iter().any(|g| g.id == *id),
             Command::EditSubscription(id) | Command::DeleteSubscription(id) => {
                 self.snapshot.subscriptions.iter().any(|s| &s.id == id)
-                    && !busy(&format!("sub:{id}"))
+                    && !self.snapshot.busy.has_subscription(id)
             }
             Command::CleanExpiredSubscriptions => {
                 let expired: Vec<_> = self
@@ -2051,18 +2034,25 @@ impl AppView {
                     .iter()
                     .filter(|s| s.is_expired())
                     .collect();
-                !expired.is_empty() && !expired.iter().any(|s| busy(&format!("sub:{}", s.id)))
+                !expired.is_empty()
+                    && !expired
+                        .iter()
+                        .any(|s| self.snapshot.busy.has_subscription(&s.id))
             }
             _ => true,
         };
         if !exists {
             return;
         }
-        if command.requires_core_idle() && busy("core") {
+        if command.requires_core_idle() && busy(&xrose_core::OpKind::Core) {
             return;
         }
         if matches!(&command, Command::DeleteNodes(_))
-            && (busy("latency") || busy("download") || busy("auto-probe"))
+            && self.snapshot.busy.any_of(&[
+                xrose_core::OpKind::Latency,
+                xrose_core::OpKind::Download,
+                xrose_core::OpKind::AutoProbe,
+            ])
         {
             return;
         }
@@ -2073,7 +2063,7 @@ impl AppView {
                 | Command::TestExit(_)
                 | Command::DownloadExit(_)
                 | Command::TestReachability(_)
-        ) && (busy("latency") || busy("download") || busy("reachability") || busy("auto-probe"))
+        ) && probing
         {
             return;
         }
@@ -2275,8 +2265,8 @@ impl AppView {
                 self.open_forward_editor(id, Some(ForwardRule::ToHost(old)), None, window, cx)
             }
             Command::AddPeerForward(profile_id, peer_id) => {
-                if !busy("mesh")
-                    && !busy("mesh-forward")
+                if !busy(&xrose_core::OpKind::Mesh)
+                    && !busy(&xrose_core::OpKind::MeshForward)
                     && self
                         .snapshot
                         .mesh
@@ -2342,7 +2332,7 @@ impl AppView {
                 }
             }
             Command::ProbePeer(profile_id, peer_id) => {
-                if !busy("mesh")
+                if !busy(&xrose_core::OpKind::Mesh)
                     && let Some((provider, peer)) = self.mesh_peer(&profile_id, &peer_id)
                     && let Some(ip) = peer.addresses.first()
                 {

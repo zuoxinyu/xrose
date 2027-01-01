@@ -1,8 +1,8 @@
 //! Release checks for the actual configured executable, outside the render path.
 
 use super::{
-    APP_VERSION, AppService, CoreKind, Error, Result, Settings, ToastLevel, UpdateCandidate,
-    now_unix, updates,
+    APP_VERSION, AppService, CoreKind, Error, OpKind, Result, Settings, ToastLevel,
+    UpdateCandidate, now_unix, updates,
 };
 
 impl AppService {
@@ -90,12 +90,12 @@ impl AppService {
     }
 
     pub(super) fn check_core_release(&self, core: CoreKind, manual: bool) {
-        let key = format!("updates-{}", core.as_str());
-        if !self.inner.busy.write().insert(key.clone()) {
+        let Some(_op) = self.inner.ops.try_acquire_one(OpKind::UpdatesCore(core)) else {
             return;
-        }
+        };
         let service = self.clone();
         self.spawn(async move {
+            let _op = _op;
             let settings = service.settings();
             // A failed reconciliation may be retried by the monitor. Limit
             // background release requests; a manual check always retries.
@@ -119,7 +119,6 @@ impl AppService {
                     }
                     // An available download is not an update to an installed core.
                     Ok(None) => {
-                        service.set_busy(&key, false);
                         return;
                     }
                     Err(error) => Err(error),
@@ -148,7 +147,6 @@ impl AppService {
                     service.toast(level, text);
                 }
             }
-            service.set_busy(&key, false);
         });
     }
 
@@ -156,11 +154,12 @@ impl AppService {
         let Some(repository) = self.project_repository() else {
             return;
         };
-        if !self.inner.busy.write().insert("updates-app".into()) {
+        let Some(_op) = self.inner.ops.try_acquire_one(OpKind::UpdatesApp) else {
             return;
-        }
+        };
         let service = self.clone();
         self.spawn(async move {
+            let _op = _op;
             let result =
                 updates::check_app_update(repository, APP_VERSION, &service.resource_network())
                     .await;
@@ -187,7 +186,6 @@ impl AppService {
             if manual {
                 service.toast(message.0, message.1);
             }
-            service.set_busy("updates-app", false);
         });
     }
 }

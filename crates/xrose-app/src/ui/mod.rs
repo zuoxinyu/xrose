@@ -1399,11 +1399,11 @@ impl AppView {
                         view.hovered_toast = None;
                     }
                     view.log_revision = view.service.logs().revision();
-                    if !view.snapshot.busy.iter().any(|key| key == "mesh") {
+                    if !view.snapshot.busy.contains(&xrose_core::OpKind::Mesh) {
                         view.mesh_probe_feedback
                             .observe(&view.snapshot.mesh, std::time::Instant::now());
                     }
-                    if !view.snapshot.busy.iter().any(|key| key == "latency") {
+                    if !view.snapshot.busy.contains(&xrose_core::OpKind::Latency) {
                         view.latency_pending.clear();
                     }
                     view.refresh_header_location();
@@ -1654,7 +1654,7 @@ impl AppView {
     fn header(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
         let running = self.snapshot.process.phase.is_alive();
-        let core_busy = self.snapshot.busy.iter().any(|b| b == "core");
+        let core_busy = self.snapshot.busy.contains(&xrose_core::OpKind::Core);
         let failed = self.snapshot.process.phase == xrose_core::core::ProcessPhase::Failed;
         let compact = window.viewport_size().width < px(theme::HEADER_COMPACT_WINDOW_WIDTH);
         let node_width = if compact {
@@ -1769,18 +1769,12 @@ impl AppView {
             .as_ref()
             .and_then(|key| self.snapshot.latency.get(key))
             .filter(|entry| entry.is_http());
-        let testing = latency_key.as_ref().is_some_and(|key| {
-            self.snapshot
-                .busy
-                .iter()
-                .any(|busy| busy == &format!("latency:{key}"))
-        });
-        let downloading = latency_key.as_ref().is_some_and(|key| {
-            self.snapshot
-                .busy
-                .iter()
-                .any(|busy| busy == &format!("download:{key}"))
-        });
+        let testing = latency_key
+            .as_ref()
+            .is_some_and(|key| self.snapshot.busy.has_latency_target(key));
+        let downloading = latency_key
+            .as_ref()
+            .is_some_and(|key| self.snapshot.busy.has_download_target(key));
         let node_delay = theme::latency_label(latency, testing, self.lang());
         if let Some(ms) = latency.and_then(|entry| entry.delay_ms) {
             node_tip.push_str(&format!(" · {ms} ms"));
@@ -2044,7 +2038,7 @@ impl AppView {
                     } else {
                         self.tr("校验配置", "Validate configuration")
                     })
-                    .loading(self.snapshot.busy.iter().any(|key| key == "core"))
+                    .loading(self.snapshot.busy.contains(&xrose_core::OpKind::Core))
                     .on_click(cx.listener(|this, _, _, _| {
                         this.service.apply_config();
                     })),
@@ -2432,7 +2426,10 @@ impl Render for AppView {
                                 self.snapshot.config_dirty
                                     && !(self.snapshot.settings.hot_reload
                                         && (self.snapshot.auto_reload_pending
-                                            || self.snapshot.busy.iter().any(|key| key == "core"))),
+                                            || self
+                                                .snapshot
+                                                .busy
+                                                .contains(&xrose_core::OpKind::Core))),
                                 |d| d.child(self.config_dirty_banner(cx)),
                             )
                             .child(self.content_view.clone()),

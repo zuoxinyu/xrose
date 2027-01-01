@@ -558,10 +558,12 @@ impl CoreManager {
     /// passes; otherwise the returned report is shown verbatim in the UI.
     pub async fn start(
         &self,
+        op: &crate::service::OpGuard,
         model: &AppModel,
         settings: &Settings,
         core: CoreKind,
     ) -> Result<StartOutcome> {
+        debug_assert!(op.holds_core_admission());
         let _guard = self.operation.lock().await;
         let mut outcome = self.prepare_locked(model, settings, core).await?;
         if !outcome.report.ok {
@@ -593,11 +595,14 @@ impl CoreManager {
     /// configuration under the operation lock until the replacement is ready.
     pub(crate) async fn reload(
         &self,
+        op: &crate::service::OpGuard,
         model: &AppModel,
         settings: &Settings,
         before_start: impl std::future::Future<Output = ()>,
     ) -> Result<StartOutcome> {
-        let (outcome, detail) = self.reload_detailed(model, settings, before_start).await?;
+        let (outcome, detail) = self
+            .reload_detailed(op, model, settings, before_start)
+            .await?;
         if detail.rolled_back || detail.rollback_failed {
             return Err(Error::other(
                 detail.message.unwrap_or_else(|| "内核重载失败".into()),
@@ -608,10 +613,12 @@ impl CoreManager {
 
     pub(crate) async fn reload_detailed(
         &self,
+        op: &crate::service::OpGuard,
         model: &AppModel,
         settings: &Settings,
         before_start: impl std::future::Future<Output = ()>,
     ) -> Result<(StartOutcome, ReloadOutcome)> {
+        debug_assert!(op.holds_core_admission());
         let _guard = self.operation.lock().await;
         if !self.state().phase.is_alive() {
             return Err(Error::other("内核已停止，保存的配置将在下次启动时生效"));
@@ -678,7 +685,8 @@ impl CoreManager {
         Ok((outcome, detail))
     }
 
-    pub async fn stop(&self) -> Result<()> {
+    pub async fn stop(&self, op: &crate::service::OpGuard) -> Result<()> {
+        debug_assert!(op.holds_core_admission());
         let _guard = self.operation.lock().await;
         let result = self.supervisor.stop().await;
         self.refresh_active_endpoints();
@@ -693,7 +701,8 @@ impl CoreManager {
         result
     }
 
-    pub async fn restart(&self) -> Result<()> {
+    pub async fn restart(&self, op: &crate::service::OpGuard) -> Result<()> {
+        debug_assert!(op.holds_core_admission());
         let _guard = self.operation.lock().await;
         let applied = self.applied.lock().clone();
         if let Some(applied) = applied
@@ -884,10 +893,12 @@ impl CoreManager {
     /// Recheck the running session under the same lock as stop, start and mesh updates.
     pub(crate) async fn switch_managed_node(
         &self,
+        op: &crate::service::OpGuard,
         expected: &ProcessState,
         group: &crate::model::OutboundGroup,
         node_id: &str,
     ) -> Result<bool> {
+        debug_assert!(op.holds_core_admission());
         let _guard = self.operation.lock().await;
         let state = self.state();
         if state.phase != ProcessPhase::Running

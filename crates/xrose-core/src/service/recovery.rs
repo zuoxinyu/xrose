@@ -72,9 +72,9 @@ impl CoreRecovery {
 impl AppService {
     /// Use the last applied model after a failed transaction, not pending edits.
     /// For a first launch there is no verified model to restore.
-    async fn recover_proxy(&self, target: Target) -> Result<()> {
+    async fn recover_proxy(&self, op: &OpGuard, target: Target) -> Result<()> {
         if target == Target::Launch {
-            return match self.start_core_task().await {
+            return match self.start_core_task(op).await {
                 Ok((true, _, _)) => Ok(()),
                 Ok(_) => Err(Error::config("代理配置未通过校验")),
                 Err(_) => Err(Error::process("代理重新启动失败")),
@@ -93,7 +93,7 @@ impl AppService {
         let outcome = self
             .inner
             .core
-            .start(&model, &settings, settings.core)
+            .start(op, &model, &settings, settings.core)
             .await?;
         if !self.record_outcome(&outcome) || !outcome.started {
             return Err(Error::config("原代理配置校验失败"));
@@ -113,37 +113,38 @@ impl AppService {
             return;
         }
         let settings = &cfg.settings;
-        let mut busy = self.inner.busy.write();
-        if ["core", "helper", "mesh", "mesh-exit", "power"]
-            .iter()
-            .any(|k| busy.contains(*k))
-        {
-            return;
-        }
-        let mut intent = self.inner.core_recovery.lock();
-        if intent.target.is_none() {
-            return;
-        }
-        let state = self.process_state();
         let limit = if settings.watchdog {
             settings.watchdog_max_retries
         } else {
             0
         };
-        let Some(target) = intent.claim(&state, Instant::now(), limit) else {
+        let Some((op, (target, attempt))) = self.inner.ops.try_acquire_if(
+            &[OpKind::Core],
+            &[
+                OpKind::Helper,
+                OpKind::Mesh,
+                OpKind::MeshExit,
+                OpKind::Power,
+            ],
+            || {
+                let mut intent = self.inner.core_recovery.lock();
+                if intent.target.is_none() {
+                    return None;
+                }
+                let state = self.process_state();
+                let target = intent.claim(&state, Instant::now(), limit)?;
+                Some((target, intent.attempts))
+            },
+        ) else {
             return;
         };
-        let attempt = intent.attempts;
-        busy.insert("core".into());
-        drop(intent);
-        drop(busy);
         let service = self.clone();
         self.spawn(async move {
+            let _op = op;
             if service.inner.shutting_down.load(Ordering::Acquire)
                 || service.inner.core_recovery.lock().target.is_none()
                 || service.model().work_mode == WorkMode::Mesh
             {
-                service.set_busy("core", false);
                 return;
             }
             service.logs().push(
@@ -151,7 +152,7 @@ impl AppService {
                 LogLevel::Info,
                 format!("自动恢复主代理（第 {attempt}/{limit} 次）"),
             );
-            let result = service.recover_proxy(target).await;
+            let result = service.recover_proxy(&_op, target).await;
             let cancelled = service.inner.core_recovery.lock().target.is_none();
             if !cancelled {
                 service
@@ -190,7 +191,6 @@ impl AppService {
                     }
                 }
             }
-            service.set_busy("core", false);
         });
     }
 }
@@ -272,19 +272,19 @@ mod tests {
             .network_recovering
             .store(true, Ordering::Release);
         service.schedule_proxy_recovery();
-        assert!(!service.is_busy("core"));
-        service.set_busy("mesh", true);
+        assert!(!service.is_busy(&OpKind::Core));
+        let mesh_guard = service.hold_busy_for_test(OpKind::Mesh);
         service
             .inner
             .network_recovering
             .store(false, Ordering::Release);
         service.schedule_proxy_recovery();
-        service.set_busy("mesh", false);
+        drop(mesh_guard);
         assert_eq!(service.inner.core_recovery.lock().attempts, 0);
-        service.set_busy("core", true);
+        let core_guard = service.hold_busy_for_test(OpKind::Core);
         service.stop_core();
         service.inner.core_recovery.lock().note_start(true);
-        service.set_busy("core", false);
+        drop(core_guard);
         assert!(service.inner.core_recovery.lock().target.is_none());
     }
 
@@ -306,7 +306,7 @@ mod tests {
                 service.stop_core();
             }
             assert!(service.inner.core_recovery.lock().target.is_none());
-            assert!(!service.is_busy("core"));
+            assert!(!service.is_busy(&OpKind::Core));
         }
     }
 }

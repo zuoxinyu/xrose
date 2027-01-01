@@ -101,7 +101,7 @@ impl AppView {
             };
             view.update(cx, |this, cx| {
                 let p = palette(cx);
-                let busy = this_busy(&this.snapshot.busy, "core");
+                let busy = this.snapshot.busy.contains(&xrose_core::OpKind::Core);
                 let state = editor.read(cx);
                 let selected_id = state.selected_group_id.clone();
                 let dialog_error = state.error.clone();
@@ -452,11 +452,12 @@ impl AppView {
         } else {
             "".into()
         };
-        let interval_note = if group.managed() && this_busy(&self.snapshot.busy, "auto-probe") {
-            self.tr("正在检查节点…", "Checking nodes…")
-        } else {
-            "".into()
-        };
+        let interval_note =
+            if group.managed() && self.snapshot.busy.contains(&xrose_core::OpKind::AutoProbe) {
+                self.tr("正在检查节点…", "Checking nodes…")
+            } else {
+                "".into()
+            };
         div()
             .flex()
             .flex_col()

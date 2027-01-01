@@ -49,10 +49,6 @@ enum PermissionChange {
 }
 
 impl AppView {
-    fn trust_busy(&self, key: &str) -> bool {
-        self.snapshot.busy.iter().any(|k| k == key)
-    }
-
     fn network_connected(&self, profile: &str) -> bool {
         self.snapshot
             .mesh
@@ -94,7 +90,7 @@ impl AppView {
     ) -> bool {
         let trust = &self.snapshot.mesh.trust;
         if trust.error.is_some()
-            || self.trust_busy("mesh")
+            || self.snapshot.busy.contains(&xrose_core::OpKind::Mesh)
             || !self.network_connected(profile)
             || !self.mesh_peer(profile, peer).is_some_and(|(_, p)| {
                 p.online && p.xrose.as_ref().is_some_and(|h| h.trust_version > 0)
@@ -103,9 +99,9 @@ impl AppView {
             return false;
         }
         if pair {
-            !self.trust_busy(&format!("mesh-pair:{profile}"))
+            !self.snapshot.busy.has_mesh_pair(profile)
         } else {
-            !self.trust_busy("mesh-sync")
+            !self.snapshot.busy.contains(&xrose_core::OpKind::MeshSync)
                 && self.snapshot.mesh.sync.review.is_none()
                 && trust.devices.iter().any(|d| {
                     d.profile == profile
@@ -151,7 +147,7 @@ impl AppView {
         let p = palette(cx);
         let pairing = Command::PairMeshPeer(profile.clone(), id.clone());
         let request = Command::RequestMeshConfig(profile.clone(), id.clone());
-        let busy = self.trust_busy(&format!("mesh-pair:{profile}"));
+        let busy = self.snapshot.busy.has_mesh_pair(&profile);
         Some(div().flex().gap_2().items_center().flex_wrap()
             .child(div().flex_1().min_w(px(0.)).text_xs().text_color(p.muted_fg).child(self.tr(
                 "请先让对方在「设备权限」中允许配对。配对后可请求配置。",
@@ -253,7 +249,7 @@ impl AppView {
                 .when(count > 0, |d| d.child(self.requests_button(count, cx)))
                 .child(Button::new("mesh-open-pairing").compact()
                     .label(if open { tr(lang, "停止配对", "Stop pairing") } else { tr(lang, "允许配对", "Allow pairing") })
-                    .disabled(!open && (!connected || trust.error.is_some() || hidden || self.trust_busy("mesh")))
+                    .disabled(!open && (!connected || trust.error.is_some() || hidden || self.snapshot.busy.contains(&xrose_core::OpKind::Mesh)))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if !foreground(window) {return;}
                         this.refresh_snapshot();
@@ -276,7 +272,11 @@ impl AppView {
         if hidden {
             return body.child(privacy_hint(lang, p, revealed, cx));
         }
-        if self.trust_busy("mesh-permissions") {
+        if self
+            .snapshot
+            .busy
+            .contains(&xrose_core::OpKind::MeshPermissions)
+        {
             body = body.child(
                 div()
                     .flex()
@@ -325,7 +325,7 @@ impl AppView {
         };
         let (status_fg, status_bg) = tone.colors(p);
         let id = device.id.clone();
-        let busy = self.trust_busy(&format!("mesh-publish:{id}"));
+        let busy = self.snapshot.busy.has_mesh_publish(&id);
         let mut row = div()
             .flex()
             .flex_col()
@@ -353,7 +353,12 @@ impl AppView {
                                 .compact()
                                 .label(tr(lang, "发布配置…", "Publish configuration…"))
                                 .loading(busy)
-                                .disabled(busy || self.trust_busy("mesh-permissions"))
+                                .disabled(
+                                    busy || self
+                                        .snapshot
+                                        .busy
+                                        .contains(&xrose_core::OpKind::MeshPermissions),
+                                )
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     if !foreground(window) {
                                         return;
@@ -521,7 +526,11 @@ impl AppView {
         Button::new(id)
             .compact()
             .ghost()
-            .disabled(self.trust_busy("mesh-permissions"))
+            .disabled(
+                self.snapshot
+                    .busy
+                    .contains(&xrose_core::OpKind::MeshPermissions),
+            )
             .label(label)
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.confirm_trust_change(change.clone(), window, cx)
@@ -639,7 +648,10 @@ impl AppView {
                     }
                     let _ = view.update(cx, |this, cx| {
                         this.refresh_snapshot();
-                        if this.trust_busy("mesh-permissions")
+                        if this
+                            .snapshot
+                            .busy
+                            .contains(&xrose_core::OpKind::MeshPermissions)
                             || this.change_summary(&change).as_ref() != Some(&expected)
                         {
                             return;

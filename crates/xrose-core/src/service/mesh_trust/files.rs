@@ -154,7 +154,7 @@ impl AppService {
         peer: String,
         files: Vec<PathBuf>,
     ) {
-        self.trust_task("mesh-file-send".into(), move |service| async move {
+        self.trust_task(OpKind::MeshFileSend, move |service| async move {
             supported()?;
             let s = service.trust_context(&profile, None)?;
             let c = service
@@ -516,7 +516,7 @@ impl AppService {
     /// an explicit local action on this exact item; no remembered rule participates.
     pub fn review_mesh_inbox(&self, profile: &str) {
         let profile = profile.to_owned();
-        self.trust_task("mesh-file-review".into(), move |service| async move {
+        self.trust_task(OpKind::MeshFileReview, move |service| async move {
             supported()?;
             let s = service.trust_context(&profile, None)?;
             let path = service.file_destination(&s)?;

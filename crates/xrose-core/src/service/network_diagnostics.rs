@@ -68,18 +68,18 @@ impl AppService {
     }
 
     pub fn refresh_network_report(&self) {
-        if !self.inner.busy.write().insert("network-report".into()) {
+        let Some(_op) = self.inner.ops.try_acquire_one(OpKind::NetworkReport) else {
             return;
-        }
+        };
         self.refresh_doctor();
         let service = self.clone();
         self.spawn(async move {
+            let _op = _op;
             let worker = service.clone();
             match tokio::task::spawn_blocking(move || worker.collect_network_report()).await {
                 Ok(report) => *service.inner.network_report.write() = Some(Arc::new(report)),
                 Err(_) => service.toast(ToastLevel::Error, "读取系统网络状态失败，请重新检查"),
             }
-            service.set_busy("network-report", false);
         });
     }
 
@@ -90,12 +90,13 @@ impl AppService {
                 "DNS 对比需要域名，请在链路测试中输入域名或网址",
             ));
         }
-        if !self.inner.busy.write().insert("dns-probe".into()) {
+        let Some(_op) = self.inner.ops.try_acquire_one(OpKind::DnsProbe) else {
             return Ok(());
-        }
+        };
         *self.inner.dns_comparison.write() = None;
         let service = self.clone();
         self.spawn(async move {
+            let _op = _op;
             let settings = service.settings();
             let core = service.core();
             let running = service.is_running();
@@ -110,7 +111,6 @@ impl AppService {
                         Ok((effective, _)) => model = effective,
                         Err(error) => {
                             service.toast(ToastLevel::Error, error.to_string());
-                            service.set_busy("dns-probe", false);
                             return;
                         }
                     }
@@ -132,7 +132,6 @@ impl AppService {
             )
             .await;
             *service.inner.dns_comparison.write() = Some(Arc::new(result));
-            service.set_busy("dns-probe", false);
         });
         Ok(())
     }
