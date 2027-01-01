@@ -17,6 +17,16 @@
 
 协议字段名（如 `outbounds`、`protocol`、`route`）仅允许出现在 `adapters::xray` 与 `adapters::singbox` 中。UI 层只能通过 `AppService` 同步发起操作，并从 `UiSnapshot` 读取状态，不在 `render` / `tick` 路径中执行磁盘或网络访问。
 
+### 服务组件、无锁快照与数据面接口
+
+`AppService` 作为门面层组织跨组件用例，内部按状态归属拆分为 8 个私有字段组件，子模块不直接访问彼此的锁：
+
+- `ConfigStore`：将 `model`、`settings`、`revisions`、`active_profile`、`subscriptions`、`profiles` 合并为不可变 `Arc<ConfigState>`（经 `ArcSwap` 发布），配置读取与字段级设置查询无锁；写入串行持锁落盘后再原子发布，保存失败不污染内存状态与修订号。
+- `Engine`：封装 `CoreManager`、本地二进制状态缓存、热重载防抖与回执通道、编译产物、校验报告及崩溃恢复状态；内核启停与应用入口以类型化 `OpKind` / RAII `OpGuard`（由 `Shell` 的 `OpRegistry` 统一准入）作为编译期准入参数。
+- `SystemIntegration`、`Telemetry`、`Probes`、`MeshService`、`Diagnostics`、`Shell`：分别私有持有系统代理与提权助手状态、实时流量/连接/失败记录/录制与链路追踪、测速与健康评分及跨天预算缓存、异地组网视图与桥接、网络诊断结果以及提示/任务/操作守卫/MCP 状态。
+- 发布式 `UiSnapshot`：按分片组合 `ConfigState`、`RuntimeView`、`MeshView` 与缓存的二进制清单，隐私遮罩在发布时完成，`snapshot()` 仅加载指针与原子标志，不做磁盘 I/O，日志由视图按修订号直接读取 `logs()`。
+- `DataPlane`（`adapters/dataplane.rs`）：统一封装编译、校验、选择器切换、运行态采样、版本门控能力查询 `capabilities(version)` 与编译产物 JSON 辅助方法；`CoreManager`、`AppService` 与界面层按 `Capabilities` 与 `DataPlane` 决策，不再直接按 `CoreKind` 分支。
+
 面向本机 MCP Agent 与后续客户端内置 AI 辅助的接口统一复用桌面所有者持有的 `AppService`、脱敏视图与计划提交管线（核心位于 `crates/xrose-core/src/mcp/`，stdio 桥接位于 `crates/xrose-cli/src/mcp.rs`，授权管理界面位于 `SettingsTab::Mcp`）。组件读取、配置审查、变更提交与运行结果的契约见 [MCP 服务文档](MCP.md)。
 
 ## 2. 本机直连模式
@@ -149,24 +159,24 @@
 ### 编译与进程生命周期
 
 ```
-UI 操作 ──▶ AppModel 变更 ──▶ SQLite(加密) ──▶ config_dirty = true
-                                                   │
-             点击「应用配置」/ 启动 / 热重载触发 ◀────┘
-                              │
-                    compile(model, settings)
-                              │
-                   写入 runtime/<core>-config.json
-                              │
-                  xray run -test / sing-box check
-                       │ok                 │fail
-                     spawn            保留原内核并报告错误
-                       │
-               stdout/stderr → LogBus → 滚动文件
-                       │
-             Clash API / StatsService → 快照 → UI 轮询
+UI 操作 ──▶ ConfigStore 原子提交 ──▶ SQLite(加密) / ArcSwap<ConfigState> ──▶ config_dirty = true
+                                                                                    │
+             点击「应用配置」/ 启动 / 热重载触发（需 OpGuard 准入） ◀────────────────┘
+                                      │
+                        DataPlane::compile_model(model, settings, ctx)
+                                      │
+                           写入 runtime/<core>-config.json
+                                      │
+                          DataPlane::validate（xray / sing-box）
+                               │ok                 │fail
+                             spawn            保留原内核并报告错误
+                               │
+                       stdout/stderr → LogBus → 滚动文件
+                               │
+               DataPlane::poll → Telemetry / RuntimeView → 无锁 UiSnapshot
 ```
 
-启动流程依次完成设置同步、预编译检查与缺失内核/规则集/地理数据补齐、配置编译与校验，最终交由 `ProcessSupervisor` 启动进程、收集日志并执行退避崩溃重启。
+启动流程依次完成设置同步、预编译检查与缺失内核/规则集/地理数据补齐，再经 `DataPlane` 完成版本门控、配置编译与校验；共用「校验 → 替换 → 失败回滚」编排位于 `CoreManager` 之上，最终交由 `ProcessSupervisor` 启动进程、收集日志并执行退避崩溃重启。
 
 ### 配置热重载与设置生效范围
 
