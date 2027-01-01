@@ -126,11 +126,7 @@ impl AppService {
         self.inner.config.take_config_import_if(id);
 
         if !removed_node_ids.is_empty() {
-            let mut latency = self.inner.latency.write();
-            for node_id in &removed_node_ids {
-                latency.remove(node_id);
-            }
-            drop(latency);
+            self.inner.probes.remove_latencies(&removed_node_ids);
             self.remove_health_targets(&removed_node_ids);
         }
 

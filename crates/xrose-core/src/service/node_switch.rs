@@ -625,8 +625,8 @@ impl AppService {
         let search = if is_health {
             let live_active = self
                 .inner
-                .health_views
-                .read()
+                .probes
+                .health_views_arc()
                 .get(&active.id)
                 .is_some_and(|v| {
                     v.last_active_at > 0 && now_unix().saturating_sub(v.last_active_at) <= 30
@@ -737,14 +737,14 @@ impl AppService {
             return None;
         }
         let key = location::cache_key(server, language);
-        if let Some(entry) = self.inner.node_locations.read().get(&key) {
+        if let Some(entry) = self.inner.probes.get_node_location(&key) {
             if !entry.needs_refresh(now_unix()) {
                 return entry.country.clone();
             }
         }
         let location = location::lookup(server, language).await;
         let country = location.country.clone();
-        self.inner.node_locations.write().insert(key, location);
+        self.inner.probes.insert_node_location(key, location);
         country
     }
 }
@@ -812,9 +812,8 @@ impl GroupProbe<'_> {
                 });
             self.service
                 .inner
-                .downloads
-                .write()
-                .insert(node.id.clone(), entry);
+                .probes
+                .insert_download(node.id.clone(), entry);
             speed
         } else {
             let result = match route {
@@ -867,9 +866,8 @@ impl GroupProbe<'_> {
             };
             self.service
                 .inner
-                .latency
-                .write()
-                .insert(node.id.clone(), entry);
+                .probes
+                .insert_latency(node.id.clone(), entry);
             ms.map(u64::from)
         }
     }

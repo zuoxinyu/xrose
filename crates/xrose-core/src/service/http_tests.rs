@@ -57,7 +57,7 @@ impl AppService {
             let op = op;
             for (target, route) in targets {
                 let key = target.key();
-                service.inner.downloads.write().remove(&key);
+                service.inner.probes.remove_download(&key);
                 let _mesh_guard = if matches!(target, HttpTestTarget::MeshExit { .. })
                     || route.uses_mesh_gateway()
                 {
@@ -109,7 +109,7 @@ impl AppService {
                     bytes_used: entry.bytes,
                     err_stage,
                 });
-                service.inner.downloads.write().insert(key.clone(), entry);
+                service.inner.probes.insert_download(key.clone(), entry);
                 op.release_key(&OpKind::DownloadTarget(key));
             }
         });
@@ -356,7 +356,7 @@ impl AppService {
                     detail: Some(detail),
                 };
                 let _ = service.inner.store.set_latency(&entry);
-                service.inner.latency.write().insert(key.clone(), entry);
+                service.inner.probes.insert_latency(key.clone(), entry);
                 op.release_key(&OpKind::LatencyTarget(key));
             }
             drop(op);

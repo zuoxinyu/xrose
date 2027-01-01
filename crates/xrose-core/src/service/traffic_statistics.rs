@@ -216,7 +216,10 @@ impl AppService {
     }
 
     async fn flush_statistics_locked(&self) {
-        let hourly = self.inner.health.lock().take_dirty_hourly_buckets();
+        let hourly = self
+            .inner
+            .probes
+            .with_health(|health| health.take_dirty_hourly_buckets());
         if !hourly.is_empty() {
             let min_bucket = (crate::util::now_unix().div_euclid(3600) - 168) * 3600;
             if let Err(err) = self.inner.store.save_hourly_buckets(&hourly, min_bucket) {
@@ -327,11 +330,13 @@ impl AppService {
                             .and_then(|gid| model.group(&gid))
                             .and_then(|g| g.active_node())
                         {
-                            self.inner.health.lock().observe_xray_active(
-                                node_id,
-                                sampled.down_speed,
-                                crate::util::now_unix(),
-                            );
+                            self.inner.probes.with_health(|health| {
+                                health.observe_xray_active(
+                                    node_id,
+                                    sampled.down_speed,
+                                    crate::util::now_unix(),
+                                );
+                            });
                         }
                     }
                     self.inner.statistics.data.lock().observe_xray(

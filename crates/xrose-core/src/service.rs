@@ -24,6 +24,7 @@ mod node_switch;
 mod ops;
 pub use ops::{OpGuard, OpKind, OpSet, SharedOpGuard};
 mod outbound_groups;
+mod probes;
 mod published;
 mod recovery;
 mod reload;
@@ -714,13 +715,6 @@ impl UiSnapshot {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
-struct ProbeBudgetCache {
-    year: i32,
-    ordinal: u32,
-    used_bytes: u64,
-}
-
 #[derive(Default)]
 struct ConnectionState {
     rows: Arc<Vec<ClashConnection>>,
@@ -899,14 +893,7 @@ struct Inner {
     proxies: RwLock<Arc<BTreeMap<String, ClashProxy>>>,
     vpn_endpoints: RwLock<BTreeMap<String, crate::runtime::VpnEndpointRuntime>>,
     vpn_monitor: Mutex<vpn_auth::VpnMonitorState>,
-    latency: PublishedCell<BTreeMap<String, LatencyEntry>>,
-    health: Mutex<crate::runtime::health::HealthEngine>,
-    health_views: RwLock<Arc<BTreeMap<String, crate::runtime::health::NodeHealthView>>>,
-    published_health_views:
-        arc_swap::ArcSwap<BTreeMap<String, crate::runtime::health::NodeHealthView>>,
-    probe_budget: arc_swap::ArcSwap<ProbeBudgetCache>,
-    downloads: PublishedCell<BTreeMap<String, crate::runtime::probe::DownloadResult>>,
-    node_locations: PublishedCell<BTreeMap<String, NodeLocation>>,
+    probes: probes::Probes,
     shell: shell::Shell,
     proxy: Mutex<ProxyManager>,
     proxy_backend: system::ProxyBackend,
@@ -1033,22 +1020,7 @@ impl AppService {
                 );
             }
         }
-        let mut health_engine = crate::runtime::health::HealthEngine::new();
-        if let Ok((samples, buckets, reachability)) = store.load_health_snapshot(now) {
-            health_engine.load_persisted(samples, buckets, reachability, now);
-        }
-        let initial_health_views = Arc::new(health_engine.build_all_views(now));
-        let now_local = chrono::Local::now();
-        let budget_day = now_local.format("%Y-%m-%d").to_string();
-        let probe_budget_used = store.probe_budget_usage(&budget_day);
-        let probe_budget = {
-            use chrono::Datelike;
-            arc_swap::ArcSwap::from_pointee(ProbeBudgetCache {
-                year: now_local.year(),
-                ordinal: now_local.ordinal(),
-                used_bytes: probe_budget_used,
-            })
-        };
+        let probes = probes::Probes::new(&store, latency, settings.privacy_mode, now);
         let generation = (now as u64).wrapping_mul(0x9e37_79b9) ^ (std::process::id() as u64) ^ 1;
         let initial_revisions = ProfileRevisions {
             generation,
@@ -1056,17 +1028,6 @@ impl AppService {
             ..Default::default()
         };
         let (reload_done_tx, _) = tokio::sync::watch::channel(ApplyReceipt::default());
-        let initial_privacy = settings.privacy_mode;
-        let initial_published_health = if initial_privacy {
-            Arc::new(
-                initial_health_views
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.masked_for_privacy()))
-                    .collect(),
-            )
-        } else {
-            initial_health_views.clone()
-        };
         let proxy_backend = proxy.backend();
         let helper = PublishedHelper::new(
             privilege::initial_status(),
@@ -1119,13 +1080,7 @@ impl AppService {
             proxies: Default::default(),
             vpn_endpoints: Default::default(),
             vpn_monitor: Default::default(),
-            latency: PublishedCell::new(latency),
-            health: Mutex::new(health_engine),
-            health_views: RwLock::new(initial_health_views),
-            published_health_views: arc_swap::ArcSwap::new(initial_published_health),
-            probe_budget,
-            downloads: PublishedCell::new(BTreeMap::new()),
-            node_locations: PublishedCell::new(BTreeMap::new()),
+            probes,
             shell,
             proxy_backend,
             #[cfg(target_os = "macos")]
@@ -1403,18 +1358,9 @@ impl AppService {
     }
 
     pub(super) fn publish_health_views(&self) {
-        let views = self.inner.health_views.read().clone();
-        let published = if self.settings().privacy_mode {
-            Arc::new(
-                views
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.masked_for_privacy()))
-                    .collect(),
-            )
-        } else {
-            views
-        };
-        self.inner.published_health_views.store(published);
+        self.inner
+            .probes
+            .publish_health_views(self.settings().privacy_mode);
     }
 
     pub(super) fn publish_nat_probe(&self) {
@@ -1461,11 +1407,11 @@ impl AppService {
             process,
             runtime: self.inner.published_runtime.load_full(),
             traffic_statistics: self.inner.statistics.view.load(),
-            latency: self.inner.latency.load(),
-            node_health: self.inner.published_health_views.load_full(),
+            latency: self.inner.probes.latency_arc(),
+            node_health: self.inner.probes.published_health_views_arc(),
             probe_budget_used_bytes: self.current_probe_budget_used(),
-            downloads: self.inner.downloads.load(),
-            node_locations: self.inner.node_locations.load(),
+            downloads: self.inner.probes.downloads_arc(),
+            node_locations: self.inner.probes.node_locations_arc(),
             validation: self.inner.validation.load(),
             compiled_warnings: self.inner.compiled.load(),
             compiled_json: self.inner.compiled_json.load(),
@@ -1516,20 +1462,23 @@ impl AppService {
         };
         let language = cfg.settings.language;
         let key = location::cache_key(&server, language);
-        {
-            let mut locations = self.inner.node_locations.write();
+        let should_lookup = self.inner.probes.with_node_locations_mut(|locations| {
             if locations
                 .get(&key)
                 .is_some_and(|entry| !entry.needs_refresh(now_unix()))
             {
-                return;
+                return false;
             }
             locations.entry(key.clone()).or_default().pending = true;
+            true
+        });
+        if !should_lookup {
+            return;
         }
         let service = self.clone();
         self.spawn(async move {
             let location = location::lookup(&server, language).await;
-            service.inner.node_locations.write().insert(key, location);
+            service.inner.probes.insert_node_location(key, location);
         });
     }
 
@@ -1540,7 +1489,7 @@ impl AppService {
         });
     }
 
-    fn request_all_node_locations_with<F, Fut>(&self, lookup: F)
+    pub(super) fn request_all_node_locations_with<F, Fut>(&self, lookup: F)
     where
         F: Fn(String, crate::settings::Language) -> Fut + Send + Sync + 'static,
         Fut: std::future::Future<Output = NodeLocation> + Send,
@@ -1566,8 +1515,7 @@ impl AppService {
                 )
             })
             .collect();
-        let targets: Vec<_> = {
-            let mut locations = self.inner.node_locations.write();
+        let targets: Vec<_> = self.inner.probes.with_node_locations_mut(|locations| {
             targets
                 .into_iter()
                 .filter(|(key, _)| {
@@ -1580,7 +1528,7 @@ impl AppService {
                     }
                 })
                 .collect()
-        };
+        });
         if targets.is_empty() {
             drop(op);
             self.toast(
@@ -1603,7 +1551,7 @@ impl AppService {
             let mut found = 0;
             while let Some((key, location)) = results.next().await {
                 found += usize::from(location.label.is_some());
-                service.inner.node_locations.write().insert(key, location);
+                service.inner.probes.insert_node_location(key, location);
             }
             drop(_op);
             service.toast(
@@ -3344,7 +3292,7 @@ impl AppService {
             model.updated_at = now_unix();
             Ok((true, ()))
         })?;
-        self.inner.latency.write().remove(node_id);
+        self.inner.probes.remove_latency(node_id);
         if let Err(err) = self.inner.store.remove_latency(node_id) {
             self.toast(ToastLevel::Warning, format!("清除节点测速缓存失败：{err}"));
         }
@@ -3609,7 +3557,7 @@ impl AppService {
                 return;
             }
         }
-        self.inner.latency.write().remove(node_id);
+        self.inner.probes.remove_latency(node_id);
         self.remove_health_targets(&[node_id.to_owned()]);
         self.refresh_doctor();
         self.mark_dirty();
@@ -3663,12 +3611,7 @@ impl AppService {
         if removed.is_empty() {
             return;
         }
-        {
-            let mut lat = self.inner.latency.write();
-            for id in &removed {
-                lat.remove(id);
-            }
-        }
+        self.inner.probes.remove_latencies(&removed);
         self.remove_health_targets(&removed);
         self.refresh_doctor();
         self.mark_dirty();
@@ -3897,7 +3840,7 @@ impl AppService {
                     }),
                 };
                 let _ = service.inner.store.set_latency(&entry);
-                service.inner.latency.write().insert(key.clone(), entry);
+                service.inner.probes.insert_latency(key.clone(), entry);
                 service.record_health_sample(sample);
                 op.release_key(&OpKind::LatencyTarget(key));
             }
@@ -3982,7 +3925,7 @@ impl AppService {
             let mut successful = 0;
             for (node_id, route) in routes {
                 op.add_subkey(OpKind::DownloadTarget(node_id.clone()));
-                service.inner.downloads.write().remove(&node_id);
+                service.inner.probes.remove_download(&node_id);
                 let _mesh_guard = if route.uses_mesh_gateway() {
                     Some(service.inner.mesh.operation.lock().await)
                 } else {
@@ -4030,11 +3973,7 @@ impl AppService {
                     bytes_used: entry.bytes,
                     err_stage,
                 });
-                service
-                    .inner
-                    .downloads
-                    .write()
-                    .insert(node_id.clone(), entry);
+                service.inner.probes.insert_download(node_id.clone(), entry);
                 op.release_key(&OpKind::DownloadTarget(node_id));
             }
             drop(op);
@@ -4048,28 +3987,19 @@ impl AppService {
     }
 
     pub fn clear_latency(&self) {
-        self.inner.latency.write().clear();
+        self.inner.probes.clear_latency();
         let _ = self.inner.store.clear_latency();
     }
 
     pub(crate) fn current_probe_budget_used(&self) -> u64 {
-        use chrono::Datelike;
-        let now = chrono::Local::now();
-        let cached = self.inner.probe_budget.load();
-        if cached.year == now.year() && cached.ordinal == now.ordinal() {
-            cached.used_bytes
-        } else {
-            0
-        }
+        self.inner.probes.current_probe_budget_used()
     }
 
     #[cfg(test)]
     pub(crate) fn set_probe_budget_cache_for_test(&self, year: i32, ordinal: u32, used_bytes: u64) {
-        self.inner.probe_budget.store(Arc::new(ProbeBudgetCache {
-            year,
-            ordinal,
-            used_bytes,
-        }));
+        self.inner
+            .probes
+            .set_probe_budget_cache(year, ordinal, used_bytes);
     }
 
     pub fn probe_budget_exhausted(&self) -> bool {
@@ -4089,11 +4019,9 @@ impl AppService {
         let now = chrono::Local::now();
         let today = now.format("%Y-%m-%d").to_string();
         let total = self.inner.store.add_probe_budget_usage(&today, bytes);
-        self.inner.probe_budget.store(Arc::new(ProbeBudgetCache {
-            year: now.year(),
-            ordinal: now.ordinal(),
-            used_bytes: total,
-        }));
+        self.inner
+            .probes
+            .set_probe_budget_cache(now.year(), now.ordinal(), total);
         total
     }
 
@@ -4110,15 +4038,14 @@ impl AppService {
             self.add_probe_budget_usage(sample.bytes_used);
         }
         let target_key = sample.target_key.clone();
-        let stored = {
-            let mut health = self.inner.health.lock();
+        let stored = self.inner.probes.with_health(|health| {
             if health.record_probe(sample.clone()) {
                 let _ = self.inner.store.record_health_probe(&sample);
                 true
             } else {
                 false
             }
-        };
+        });
         if stored {
             self.refresh_health_view(&target_key);
         }
@@ -4148,9 +4075,8 @@ impl AppService {
             };
             let _ = self.inner.store.set_latency(&entry);
             self.inner
-                .latency
-                .write()
-                .insert(target_key.to_owned(), entry);
+                .probes
+                .insert_latency(target_key.to_owned(), entry);
         }
         let rtt_ms = match outcome.latency_mode {
             crate::settings::HttpLatencyMode::Unified => outcome.latency_ms,
@@ -4177,32 +4103,24 @@ impl AppService {
                     .unwrap_or(crate::runtime::health::ErrStage::Timeout)
             },
         };
-        {
-            let mut health = self.inner.health.lock();
+        self.inner.probes.with_health(|health| {
             health.set_reachability(target_key, outcome.report.clone());
             if (!outcome.from_cache || rtt_ms.is_some()) && health.record_probe(sample.clone()) {
                 let _ = self.inner.store.record_health_probe(&sample);
             }
-        }
+        });
         self.refresh_health_view(target_key);
     }
 
     pub(crate) fn refresh_health_view(&self, target_key: &str) {
         let now = now_unix();
-        let view = self.inner.health.lock().build_view(target_key, now);
-        {
-            let mut views = self.inner.health_views.write();
-            let map = Arc::make_mut(&mut *views);
-            match view {
-                Some(v) => {
-                    map.insert(target_key.to_owned(), v);
-                }
-                None => {
-                    map.remove(target_key);
-                }
-            }
-        }
-        self.publish_health_views();
+        let view = self
+            .inner
+            .probes
+            .with_health(|health| health.build_view(target_key, now));
+        self.inner
+            .probes
+            .update_health_view(target_key, view, self.settings().privacy_mode);
     }
 
     pub(crate) fn refresh_health_targets(&self, keys: &BTreeSet<String>) {
@@ -4210,34 +4128,25 @@ impl AppService {
             return;
         }
         let now = now_unix();
-        let computed: Vec<_> = {
-            let health = self.inner.health.lock();
+        let computed: Vec<_> = self.inner.probes.with_health(|health| {
             keys.iter()
                 .map(|k| (k.clone(), health.build_view(k, now)))
                 .collect()
-        };
-        {
-            let mut views = self.inner.health_views.write();
-            let map = Arc::make_mut(&mut *views);
-            for (k, view) in computed {
-                match view {
-                    Some(v) => {
-                        map.insert(k, v);
-                    }
-                    None => {
-                        map.remove(&k);
-                    }
-                }
-            }
-        }
-        self.publish_health_views();
+        });
+        self.inner
+            .probes
+            .update_health_views(computed, self.settings().privacy_mode);
     }
 
     pub(crate) fn refresh_health_views(&self) {
         let now = now_unix();
-        let all = self.inner.health.lock().build_all_views(now);
-        *self.inner.health_views.write() = Arc::new(all);
-        self.publish_health_views();
+        let all = self
+            .inner
+            .probes
+            .with_health(|health| health.build_all_views(now));
+        self.inner
+            .probes
+            .replace_health_views(all, self.settings().privacy_mode);
     }
 
     pub fn evaluate_node_health(
@@ -4246,31 +4155,28 @@ impl AppService {
         profile: crate::model::HealthProfile,
     ) -> Option<crate::runtime::health::ProfileEvaluation> {
         self.inner
-            .health
-            .lock()
-            .evaluate_for_profile(target_key, profile, now_unix())
+            .probes
+            .with_health(|health| health.evaluate_for_profile(target_key, profile, now_unix()))
     }
 
     pub(crate) fn remove_health_targets(&self, keys: &[String]) {
         if keys.is_empty() {
             return;
         }
-        self.inner.health.lock().remove_targets(keys);
+        self.inner
+            .probes
+            .with_health(|health| health.remove_targets(keys));
         let _ = self.inner.store.remove_health_targets(keys);
-        {
-            let mut views = self.inner.health_views.write();
-            let map = Arc::make_mut(&mut *views);
-            for key in keys {
-                map.remove(key);
-            }
-        }
-        self.publish_health_views();
+        self.inner
+            .probes
+            .remove_health_views(keys, self.settings().privacy_mode);
     }
 
     pub fn clear_health_data(&self) {
-        self.inner.health.lock().clear_all();
-        *self.inner.health_views.write() = Arc::default();
-        self.publish_health_views();
+        self.inner.probes.with_health(|health| health.clear_all());
+        self.inner
+            .probes
+            .clear_health_views(self.settings().privacy_mode);
         let _ = self.inner.store.clear_health_data();
     }
 
@@ -4361,9 +4267,14 @@ impl AppService {
                 }),
             };
             let _ = self.inner.store.save_reachability(&node.id, None, &report);
-            self.inner.health.lock().set_reachability(&node.id, report);
+            self.inner
+                .probes
+                .with_health(|health| health.set_reachability(&node.id, report));
         }
-        let hourly = self.inner.health.lock().take_dirty_hourly_buckets();
+        let hourly = self
+            .inner
+            .probes
+            .with_health(|health| health.take_dirty_hourly_buckets());
         if !hourly.is_empty() {
             let min_bucket = (now_unix().div_euclid(3600) - 168) * 3600;
             let _ = self.inner.store.save_hourly_buckets(&hourly, min_bucket);
@@ -5357,13 +5268,13 @@ impl AppService {
                 .store
                 .set_stored_health_latency_mode(saved.http_latency_mode);
             let now = now_unix();
-            let views = {
-                let mut health = self.inner.health.lock();
+            let views = self.inner.probes.with_health(|health| {
                 health.reset_http_history();
                 health.build_all_views(now)
-            };
-            *self.inner.health_views.write() = Arc::new(views);
-            self.publish_health_views();
+            });
+            self.inner
+                .probes
+                .replace_health_views(views, saved.privacy_mode);
         }
         if saved.system_notifications != old.system_notifications {
             self.inner
@@ -6929,7 +6840,9 @@ impl AppService {
             )
         };
         if epoch.is_none() || epoch_changed {
-            self.inner.health.lock().clear_active_flows();
+            self.inner
+                .probes
+                .with_health(|health| health.clear_active_flows());
         }
         if epoch != CoreEpoch::from_state(&self.process_state()) {
             return;
@@ -6946,12 +6859,14 @@ impl AppService {
                 .statistics_context()
                 .map(|(m, _, _)| m)
                 .unwrap_or_else(|| (*self.model()).clone());
-            let changed = self.inner.health.lock().observe_passive_singbox(
-                &connections,
-                &speeds,
-                |chains| Self::resolve_chain_target_key(&model, chains),
-                now_unix(),
-            );
+            let changed = self.inner.probes.with_health(|health| {
+                health.observe_passive_singbox(
+                    &connections,
+                    &speeds,
+                    |chains| Self::resolve_chain_target_key(&model, chains),
+                    now_unix(),
+                )
+            });
             if !changed.is_empty() {
                 self.refresh_health_targets(&changed);
             }
@@ -7302,8 +7217,8 @@ impl AppService {
         let mut stale_health = vec![format!("mesh-exit-{id}")];
         stale_health.extend(
             self.inner
-                .health_views
-                .read()
+                .probes
+                .health_views_arc()
                 .keys()
                 .filter(|k| k.starts_with(&peer_prefix))
                 .cloned(),
@@ -9189,7 +9104,7 @@ ZmFrZQ==
         draft.name = "edited".into();
         draft.server = "after.example.com".into();
         draft.port = 8443;
-        service.inner.latency.write().insert(
+        service.inner.probes.insert_latency(
             id.clone(),
             crate::storage::LatencyEntry {
                 key: id.clone(),
@@ -11165,7 +11080,7 @@ proxy-groups:
             model.nodes = nodes;
         });
         let pending_key = location::cache_key("pending.example", language);
-        service.inner.node_locations.write().insert(
+        service.inner.probes.insert_node_location(
             pending_key.clone(),
             NodeLocation {
                 pending: true,
@@ -11173,7 +11088,7 @@ proxy-groups:
             },
         );
         let refreshed_key = location::cache_key("server-0.example", language);
-        service.inner.node_locations.write().insert(
+        service.inner.probes.insert_node_location(
             refreshed_key.clone(),
             NodeLocation {
                 label: Some("旧位置".into()),
@@ -11218,19 +11133,12 @@ proxy-groups:
             .unwrap();
         });
         assert_eq!(calls.load(Ordering::SeqCst), 6);
-        let locations = service.inner.node_locations.read();
+        let locations = service.inner.probes.node_locations_arc();
         assert_eq!(locations[&refreshed_key].label.as_deref(), Some("演示位置"));
         let failed = &locations[&location::cache_key("server-5.example", language)];
         assert!(!failed.pending && failed.label.is_none() && failed.checked_at > 0);
         assert!(locations[&pending_key].pending);
         assert!(!locations.contains_key(&location::cache_key("disabled.example", language)));
-    }
-
-    #[test]
-    fn empty_location_batch_clears_busy_without_lookup() {
-        let (service, _dir) = service();
-        service.request_all_node_locations_with(|_, _| async { panic!("empty batch") });
-        assert!(!service.is_busy(&OpKind::NodeLocations));
     }
 
     #[test]
@@ -12153,26 +12061,6 @@ proxy-groups:
 
         service.remove_binary(CoreKind::SingBox, "1.12.0");
         assert!(service.snapshot().binaries.is_empty());
-    }
-
-    #[test]
-    fn cross_day_probe_budget_rollover_does_not_touch_sqlite() {
-        let (service, _dir) = service();
-        service.set_probe_budget_cache_for_test(2000, 1, 524_288);
-        let _conn = service.inner.store.lock_connection_for_test();
-
-        let (tx, rx) = std::sync::mpsc::channel();
-        let reader = service.clone();
-        let handle = std::thread::spawn(move || {
-            let _ = tx.send(reader.snapshot().probe_budget_used_bytes);
-        });
-
-        let used = rx
-            .recv_timeout(std::time::Duration::from_millis(500))
-            .expect("snapshot blocked on SQLite during cross-day probe budget rollover");
-        assert_eq!(used, 0);
-        drop(_conn);
-        handle.join().unwrap();
     }
 
     #[test]

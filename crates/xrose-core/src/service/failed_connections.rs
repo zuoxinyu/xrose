@@ -28,7 +28,10 @@ impl AppService {
                 .map(|(m, _, _)| m)
                 .unwrap_or_else(|| (*service.model()).clone());
             let now = now_unix();
-            let offline = service.inner.health.lock().is_host_offline(now);
+            let offline = service
+                .inner
+                .probes
+                .with_health(|health| health.is_host_offline(now));
             let view = {
                 let mut tracker = service.inner.failed_connections.lock();
                 tracker.set_external_host_offline(offline);
@@ -46,7 +49,10 @@ impl AppService {
         model: &AppModel,
     ) {
         let now = now_unix();
-        let offline = self.inner.health.lock().is_host_offline(now);
+        let offline = self
+            .inner
+            .probes
+            .with_health(|health| health.is_host_offline(now));
         let view = {
             let mut tracker = self.inner.failed_connections.lock();
             if epoch_changed {
@@ -61,7 +67,10 @@ impl AppService {
 
     pub(super) fn publish_failed_connections(&self) {
         let now = now_unix();
-        let offline = self.inner.health.lock().is_host_offline(now);
+        let offline = self
+            .inner
+            .probes
+            .with_health(|health| health.is_host_offline(now));
         let view = {
             let mut tracker = self.inner.failed_connections.lock();
             tracker.set_external_host_offline(offline);

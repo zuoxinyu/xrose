@@ -186,9 +186,8 @@ impl AppService {
                 Ok(()) => {
                     service
                         .inner
-                        .latency
-                        .write()
-                        .remove(&format!("mesh-exit-{}", prepared.next_profile.id));
+                        .probes
+                        .remove_latency(&format!("mesh-exit-{}", prepared.next_profile.id));
                     service.refresh_doctor();
                     service.mark_dirty();
                     service.toast(
@@ -331,8 +330,8 @@ impl AppService {
             }
             return Err(Error::other(format!("切换出口失败，已恢复原组网：{error}")));
         }
-        self.inner.latency.write().remove(&node_id);
-        self.inner.downloads.write().remove(&node_id);
+        self.inner.probes.remove_latency(&node_id);
+        self.inner.probes.remove_download(&node_id);
         self.refresh_doctor();
         self.mark_dirty();
         Ok(())
