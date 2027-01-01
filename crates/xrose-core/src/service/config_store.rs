@@ -19,7 +19,10 @@ use crate::storage::{ProfileMeta, Store};
 use crate::subscription::Subscription;
 use crate::util::now_unix;
 
-use super::{AppService, ConfigSubdomain, ProfileRevisions, ToastLevel};
+use super::{
+    AppService, ConfigSubdomain, ProfileRevisions, ToastLevel, config_import,
+    published::PublishedMappedOption, routing_transfer,
+};
 
 /// Immutable snapshot of all persisted user configuration and its revision counters.
 #[derive(Debug, Clone, Default)]
@@ -62,6 +65,14 @@ pub(super) struct ConfigStore {
     writer: Mutex<()>,
     store: Arc<Store>,
     paths: AppPaths,
+    route_import: PublishedMappedOption<
+        Option<routing_transfer::PendingImport>,
+        (String, crate::route::transfer::ImportSummary),
+    >,
+    config_import: PublishedMappedOption<
+        Option<config_import::PendingConfigImport>,
+        crate::config_import::ConfigImportView,
+    >,
 }
 
 impl ConfigStore {
@@ -71,7 +82,83 @@ impl ConfigStore {
             writer: Mutex::new(()),
             store,
             paths,
+            route_import: PublishedMappedOption::new(None, |p| {
+                p.as_ref().map(|p| (p.id.clone(), p.plan.summary.clone()))
+            }),
+            config_import: PublishedMappedOption::new(None, |p| {
+                p.as_ref().map(config_import::PendingConfigImport::view)
+            }),
         }
+    }
+
+    pub(super) fn published_route_import(
+        &self,
+    ) -> Option<Arc<(String, crate::route::transfer::ImportSummary)>> {
+        self.route_import.load()
+    }
+
+    pub(super) fn set_route_import(&self, pending: routing_transfer::PendingImport) {
+        *self.route_import.lock() = Some(pending);
+    }
+
+    pub(super) fn clear_route_import(&self) {
+        self.route_import.lock().take();
+    }
+
+    pub(super) fn cancel_route_import(&self, id: &str) {
+        let mut pending = self.route_import.lock();
+        if pending.as_ref().is_some_and(|p| p.id == id) {
+            pending.take();
+        }
+    }
+
+    pub(super) fn take_route_import(&self, id: &str) -> Option<routing_transfer::PendingImport> {
+        self.route_import.lock().take_if(|p| p.id == id)
+    }
+
+    pub(super) fn published_config_import(
+        &self,
+    ) -> Option<Arc<crate::config_import::ConfigImportView>> {
+        self.config_import.load()
+    }
+
+    pub(super) fn set_config_import(&self, pending: config_import::PendingConfigImport) {
+        *self.config_import.lock() = Some(pending);
+    }
+
+    pub(super) fn with_config_import_mut<T>(
+        &self,
+        id: &str,
+        f: impl FnOnce(&mut config_import::PendingConfigImport) -> T,
+    ) -> Option<T> {
+        let mut guard = self.config_import.lock();
+        guard.as_mut().filter(|p| p.id == id).map(f)
+    }
+
+    pub(super) fn clone_config_import_prepared(
+        &self,
+        id: &str,
+    ) -> Option<(Option<String>, crate::config_import::PreparedConfigImport)> {
+        let guard = self.config_import.lock();
+        guard
+            .as_ref()
+            .filter(|p| p.id == id)
+            .map(|p| (p.profile.clone(), p.prepared.clone()))
+    }
+
+    pub(super) fn cancel_config_import(&self, id: &str) {
+        let mut guard = self.config_import.lock();
+        if guard.as_ref().is_some_and(|p| p.id == id) {
+            guard.take();
+        }
+    }
+
+    pub(super) fn clear_config_import(&self) {
+        self.config_import.lock().take();
+    }
+
+    pub(super) fn take_config_import_if(&self, id: &str) {
+        self.config_import.lock().take_if(|p| p.id == id);
     }
 
     pub(super) fn state(&self) -> Arc<ConfigState> {

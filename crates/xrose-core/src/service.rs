@@ -997,14 +997,6 @@ struct Inner {
     helper: PublishedHelper,
     rule_set_updates: PublishedMapped<BTreeMap<String, RuleSetUpdate>, Vec<RuleSetUpdate>>,
     rule_set_lock: tokio::sync::Mutex<()>,
-    route_import: PublishedMappedOption<
-        Option<routing_transfer::PendingImport>,
-        (String, crate::route::transfer::ImportSummary),
-    >,
-    config_import: PublishedMappedOption<
-        Option<config_import::PendingConfigImport>,
-        crate::config_import::ConfigImportView,
-    >,
     trace: PublishedOption<TraceSession>,
     trace_generation: AtomicU64,
     recording: PublishedCell<DiagnosticRecording>,
@@ -1237,12 +1229,6 @@ impl AppService {
                 map.values().cloned().collect()
             }),
             rule_set_lock: Default::default(),
-            route_import: PublishedMappedOption::new(None, |p| {
-                p.as_ref().map(|p| (p.id.clone(), p.plan.summary.clone()))
-            }),
-            config_import: PublishedMappedOption::new(None, |p| {
-                p.as_ref().map(config_import::PendingConfigImport::view)
-            }),
             trace: PublishedOption::new(None),
             trace_generation: AtomicU64::new(0),
             recording: PublishedCell::new(DiagnosticRecording::default()),
@@ -1580,8 +1566,8 @@ impl AppService {
             auto_reload_pending,
             recovery_note: self.inner.recovery_note.load(),
             rule_set_updates: self.inner.rule_set_updates.load(),
-            route_import: self.inner.route_import.load(),
-            config_import: self.inner.config_import.load(),
+            route_import: self.inner.config.published_route_import(),
+            config_import: self.inner.config.published_config_import(),
             trace: self.inner.trace.load(),
             recording: self.inner.recording.load(),
             failed_connections: self.inner.failed_connections_view.load(),

@@ -12,7 +12,7 @@ use crate::error::{Error, Result};
 
 pub(super) struct PendingConfigImport {
     pub id: String,
-    profile: Option<String>,
+    pub(super) profile: Option<String>,
     pub prepared: PreparedConfigImport,
 }
 
@@ -36,7 +36,7 @@ impl AppService {
         let prepared = config_import::prepare(text, source_name)?;
         let summary = prepared.summary();
         let id = crate::util::new_id("cfg-import");
-        *self.inner.config_import.lock() = Some(PendingConfigImport {
+        self.inner.config.set_config_import(PendingConfigImport {
             id: id.clone(),
             profile,
             prepared,
@@ -50,37 +50,29 @@ impl AppService {
         id: &str,
         profile_index: usize,
     ) -> Result<ConfigImportSummary> {
-        let mut guard = self.inner.config_import.lock();
-        let pending = guard
-            .as_mut()
-            .filter(|p| p.id == id)
-            .ok_or_else(|| Error::config("导入预览已失效，请重新选择配置文件"))?;
-        pending.prepared.select_profile(profile_index)
+        self.inner
+            .config
+            .with_config_import_mut(id, |pending| pending.prepared.select_profile(profile_index))
+            .ok_or_else(|| Error::config("导入预览已失效，请重新选择配置文件"))?
     }
 
     /// Discards an active configuration import preview from memory.
     pub fn cancel_config_import(&self, id: &str) {
-        let mut guard = self.inner.config_import.lock();
-        if guard.as_ref().is_some_and(|p| p.id == id) {
-            guard.take();
-        }
+        self.inner.config.cancel_config_import(id);
     }
 
     /// Discards any active configuration import preview regardless of id.
     pub fn clear_config_import(&self) {
-        self.inner.config_import.lock().take();
+        self.inner.config.clear_config_import();
     }
 
     /// Applies the reviewed configuration import in one encrypted SQLite transaction.
     pub fn commit_config_import(&self, id: &str, options: &ImportOptions) -> Result<ImportResult> {
-        let (profile, prepared) = {
-            let guard = self.inner.config_import.lock();
-            let pending = guard
-                .as_ref()
-                .filter(|p| p.id == id)
-                .ok_or_else(|| Error::config("导入预览已失效，请重新选择配置文件"))?;
-            (pending.profile.clone(), pending.prepared.clone())
-        };
+        let (profile, prepared) = self
+            .inner
+            .config
+            .clone_config_import_prepared(id)
+            .ok_or_else(|| Error::config("导入预览已失效，请重新选择配置文件"))?;
 
         let active_profile = self.active_profile_id();
         if profile != active_profile {
@@ -131,7 +123,7 @@ impl AppService {
             Ok((update, (result, removed_node_ids, model_changed)))
         })?;
 
-        self.inner.config_import.lock().take_if(|p| p.id == id);
+        self.inner.config.take_config_import_if(id);
 
         if !removed_node_ids.is_empty() {
             let mut latency = self.inner.latency.write();

@@ -17,7 +17,7 @@ impl AppService {
         let plan = transfer::prepare(text, &cfg.model)?;
         let summary = plan.summary.clone();
         let id = crate::util::new_id("import");
-        *self.inner.route_import.lock() = Some(PendingImport {
+        self.inner.config.set_route_import(PendingImport {
             id: id.clone(),
             profile,
             plan,
@@ -26,18 +26,14 @@ impl AppService {
     }
 
     pub fn cancel_route_import(&self, id: &str) {
-        let mut pending = self.inner.route_import.lock();
-        if pending.as_ref().is_some_and(|p| p.id == id) {
-            pending.take();
-        }
+        self.inner.config.cancel_route_import(id);
     }
 
     pub fn commit_route_import(&self, id: &str) -> Result<bool> {
         let pending = self
             .inner
-            .route_import
-            .lock()
-            .take_if(|p| p.id == id)
+            .config
+            .take_route_import(id)
             .ok_or_else(|| Error::config("导入预览已失效，请重新选择文件"))?;
         self.commit_model_change(|model| {
             if pending.profile != self.active_profile_id() {
@@ -73,7 +69,7 @@ impl AppService {
 
     pub fn open_route_file(&self, path: PathBuf) {
         self.route_file_job(move |service| {
-            service.inner.route_import.lock().take();
+            service.inner.config.clear_route_import();
             service.preview_route_import(&transfer::read_file(&path)?)?;
             Ok("已读取文件，请核对路由页中的导入预览")
         });
