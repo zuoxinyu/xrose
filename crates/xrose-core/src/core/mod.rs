@@ -452,38 +452,10 @@ impl CoreManager {
         config_path: PathBuf,
     ) -> Result<StartOutcome> {
         let binary = self.resolve_and_register_binary(core, settings)?;
-        let mut detected_version = None;
-        if model.work_mode == crate::model::WorkMode::Proxy
-            && core == CoreKind::SingBox
-            && model.nodes.iter().any(|n| n.enabled && n.protocol.is_vpn())
-        {
-            let (status, output) = crate::core::process::run_capture(
-                &binary,
-                &["version".into()],
-                std::time::Duration::from_secs(5),
-            )
+        let dataplane = adapters::dataplane_for(core);
+        let detected_version = dataplane
+            .check_binary_requirements(&binary, model, uses_native_tun(model, core))
             .await?;
-            detected_version = regex::Regex::new(r"\b(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)")
-                .unwrap()
-                .captures(&output)
-                .and_then(|c| semver::Version::parse(&c[1]).ok());
-            if status != 0 || detected_version.is_none() {
-                return Err(Error::binary(
-                    "无法确认 sing-box 版本；OpenVPN / OpenConnect 需要 1.14.0 或更新版本",
-                ));
-            }
-        }
-        if core == CoreKind::Xray {
-            let version = binary::xray_version(&binary).await;
-            if uses_native_tun(model, core)
-                && !adapters::xray::is_xray_at_least(version.as_ref(), 26, 6, 27)
-            {
-                return Err(Error::binary(
-                    "Xray 自动 TUN 需要 26.6.27 或更新版本，请在设置中更新内核",
-                ));
-            }
-            detected_version = version;
-        }
         #[cfg(windows)]
         if uses_native_tun(model, core) {
             let archive = crate::mesh::driver::install(
@@ -512,7 +484,7 @@ impl CoreManager {
         let compiled = if let Some(bridge) = bridge {
             adapters::compile_exit_gateway(model, settings, &ctx, bridge.port, &bridge.password.0)?
         } else {
-            adapters::adapter_for(core).compile(model, settings, &ctx)?
+            dataplane.compile_model(model, settings, &ctx)?
         };
         for warning in &compiled.warnings {
             self.logs
@@ -526,7 +498,7 @@ impl CoreManager {
             format!("已生成配置：{}", config_path.display()),
         );
 
-        let report = adapters::validate(core, &binary, &config_path).await?;
+        let report = dataplane.validate(&binary, &config_path).await?;
         if !report.ok {
             self.logs.push(
                 LogStream::App,
@@ -706,10 +678,7 @@ impl CoreManager {
         let _guard = self.operation.lock().await;
         let applied = self.applied.lock().clone();
         if let Some(applied) = applied
-            && applied.core == CoreKind::SingBox
-            && adapters::singbox::selector_defaults(&applied.compiled)
-                .next()
-                .is_some()
+            && adapters::dataplane_for(applied.core).has_persisted_selectors(&applied.compiled)
         {
             self.stop_for_replacement().await?;
             let result = self.spawn_applied(&applied).await;
@@ -734,7 +703,8 @@ impl CoreManager {
         let Some(applied) = applied.as_mut() else {
             return;
         };
-        if applied.core != CoreKind::SingBox {
+        let dataplane = adapters::dataplane_for(applied.core);
+        if !dataplane.capabilities(None).native_selector {
             return;
         }
         applied.model.select_node(group_id, node_id);
@@ -746,18 +716,7 @@ impl CoreManager {
         {
             applied.compiled.default_proxy.node = Some(node_id.to_owned());
         }
-        if let Some(outbounds) = applied.compiled.json["outbounds"].as_array_mut() {
-            for outbound in outbounds {
-                if outbound["type"] == "selector"
-                    && outbound["tag"] == group_tag
-                    && outbound["outbounds"]
-                        .as_array()
-                        .is_some_and(|members| members.iter().any(|m| m == outbound_tag))
-                {
-                    outbound["default"] = serde_json::json!(outbound_tag);
-                }
-            }
-        }
+        dataplane.record_selector_default(&mut applied.compiled, group_tag, outbound_tag);
     }
 
     pub fn last_tail(&self) -> Vec<String> {
@@ -885,7 +844,9 @@ impl CoreManager {
         }
         let guard = self.applied.lock();
         let applied = guard.as_ref()?;
-        (applied.core == CoreKind::SingBox)
+        adapters::dataplane_for(applied.core)
+            .capabilities(None)
+            .vpn_control_api
             .then(|| applied.compiled.vpn_api.clone())
             .flatten()
     }
@@ -1078,22 +1039,21 @@ impl CoreManager {
         core: CoreKind,
     ) -> Result<(CompiledConfig, ValidationReport)> {
         let binary = self.resolve_binary(core, settings)?;
+        let dataplane = adapters::dataplane_for(core);
         let mut ctx = adapters::CompileContext::new(
             settings,
             self.paths.data_dir.clone(),
             self.paths.runtime_dir.clone(),
         )
         .with_host_defaults();
-        if core == CoreKind::Xray {
-            ctx.core_version = binary::xray_version(&binary).await;
-        }
+        ctx.core_version = dataplane.detect_version(&binary).await;
         ctx.mesh = self.mesh.lock().clone();
         ctx.mesh_exit = self.mesh_exit.lock().clone();
         let bridge = self.exit_bridge.lock().clone();
         let compiled = if let Some(bridge) = bridge {
             adapters::compile_exit_gateway(model, settings, &ctx, bridge.port, &bridge.password.0)?
         } else {
-            adapters::adapter_for(core).compile(model, settings, &ctx)?
+            dataplane.compile_model(model, settings, &ctx)?
         };
         let temp_path = self.paths.runtime_dir.join(format!(
             "mcp-check-{}-{}.json",
@@ -1102,7 +1062,7 @@ impl CoreManager {
         ));
         let pretty = compiled.to_pretty_string()?;
         atomic_write_private(&temp_path, pretty.as_bytes())?;
-        let result = adapters::validate(core, &binary, &temp_path).await;
+        let result = dataplane.validate(&binary, &temp_path).await;
         let _ = std::fs::remove_file(&temp_path);
         let report = result?;
         Ok((compiled, report))
@@ -1115,9 +1075,12 @@ fn allocate_vpn_api(
     version: Option<&semver::Version>,
 ) -> Result<Option<(u16, String)>> {
     if model.work_mode != crate::model::WorkMode::Proxy
-        || core != CoreKind::SingBox
         || !model.nodes.iter().any(|n| n.enabled && n.protocol.is_vpn())
-        || !version.is_some_and(|v| *v >= semver::Version::new(1, 14, 0))
+        || !version.is_some_and(|v| {
+            adapters::dataplane_for(core)
+                .capabilities(Some(v))
+                .vpn_control_api
+        })
     {
         return Ok(None);
     }
@@ -1212,14 +1175,7 @@ fn uses_native_tun(model: &AppModel, core: CoreKind) -> bool {
 }
 
 pub fn run_args(core: CoreKind, config_path: &Path) -> Vec<String> {
-    match core {
-        CoreKind::Xray => vec![
-            "run".into(),
-            "-config".into(),
-            config_path.display().to_string(),
-        ],
-        CoreKind::SingBox => vec!["run".into(), "-c".into(), config_path.display().to_string()],
-    }
+    adapters::dataplane_for(core).run_args(config_path)
 }
 
 /// Convenience for the UI/settings screen.

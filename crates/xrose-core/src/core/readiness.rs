@@ -1,7 +1,7 @@
 //! Keep unverified starts out of the applied configuration and the watchdog.
 use super::{
-    CompiledConfig, CoreKind, CoreManager, Error, LogStream, ProcessPhase, ProcessState,
-    ProcessSupervisor, Result, Settings, SpawnSpec, WatchdogConfig, adapters, startup_ready,
+    CompiledConfig, CoreManager, Error, LogStream, ProcessPhase, ProcessState, ProcessSupervisor,
+    Result, Settings, SpawnSpec, WatchdogConfig, adapters, startup_ready,
 };
 use crate::{
     runtime::{ClashClient, clash::ProxiesResponse},
@@ -66,11 +66,7 @@ impl CoreManager {
         settings: &Settings,
         replacing: bool,
     ) -> Result<()> {
-        let selectors: Vec<_> = if compiled.core == CoreKind::SingBox {
-            adapters::singbox::selector_defaults(compiled).collect()
-        } else {
-            Vec::new()
-        };
+        let selectors = adapters::dataplane_for(compiled.core).selector_defaults(compiled);
         let requested = watchdog(settings);
         if !replacing && selectors.is_empty() {
             return self.supervisor.start(spec, requested).await;

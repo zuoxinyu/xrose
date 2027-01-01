@@ -323,12 +323,7 @@ fn validate_start(
     let bytes = std::fs::read(config).map_err(|_| Error::config("无法读取 TUN 配置"))?;
     let value: serde_json::Value =
         serde_json::from_slice(&bytes).map_err(|_| Error::config("TUN 配置不是有效 JSON"))?;
-    if !value["inbounds"].as_array().is_some_and(|items| {
-        items.iter().any(|i| match record.core {
-            crate::model::CoreKind::SingBox => i["type"] == "tun",
-            crate::model::CoreKind::Xray => i["protocol"] == "tun",
-        })
-    }) {
+    if !crate::adapters::dataplane_for(record.core).has_tun_inbound(&value) {
         return Err(Error::config("提权启动请求缺少 TUN 入站"));
     }
     Ok(record.core)

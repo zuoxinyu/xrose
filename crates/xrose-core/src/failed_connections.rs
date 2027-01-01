@@ -1040,7 +1040,7 @@ impl FailedConnectionTracker {
         Some(id)
     }
 
-    fn observe_singbox_line(&mut self, line: &str, model: &AppModel, now: i64) {
+    pub(crate) fn observe_singbox_line(&mut self, line: &str, model: &AppModel, now: i64) {
         let Some((level, cid, elapsed_ms, body)) = parse_singbox_envelope(line) else {
             return;
         };
@@ -1374,7 +1374,7 @@ impl FailedConnectionTracker {
         }
     }
 
-    fn observe_xray_line(&mut self, line: &str, model: &AppModel, now: i64) {
+    pub(crate) fn observe_xray_line(&mut self, line: &str, model: &AppModel, now: i64) {
         let lower = line.to_ascii_lowercase();
         if !lower.contains("failed to")
             && !lower.contains("i/o timeout")

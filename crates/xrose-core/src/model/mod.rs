@@ -66,40 +66,7 @@ impl CoreKind {
         [CoreKind::Xray, CoreKind::SingBox]
     }
     pub fn capabilities(&self) -> Capabilities {
-        match self {
-            CoreKind::Xray => Capabilities {
-                native_tun: true,
-                native_selector: false,
-                native_urltest: true,
-                native_rule_set: true,
-                hysteria2: true,
-                tuic: false,
-                anytls: false,
-                wireguard: true,
-                openvpn: false,
-                openconnect: false,
-                clash_connections: false,
-                fake_ip: false,
-                dns_split: true,
-                process_rules: true,
-            },
-            CoreKind::SingBox => Capabilities {
-                native_tun: true,
-                native_selector: true,
-                native_urltest: true,
-                native_rule_set: true,
-                hysteria2: true,
-                tuic: true,
-                anytls: true,
-                wireguard: true,
-                openvpn: true,
-                openconnect: true,
-                clash_connections: true,
-                fake_ip: true,
-                dns_split: true,
-                process_rules: true,
-            },
-        }
+        crate::adapters::dataplane_for(*self).capabilities(None)
     }
 }
 
@@ -109,7 +76,8 @@ impl std::fmt::Display for CoreKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct Capabilities {
     pub native_tun: bool,
     pub native_selector: bool,
@@ -117,18 +85,26 @@ pub struct Capabilities {
     pub native_rule_set: bool,
     pub hysteria2: bool,
     pub tuic: bool,
-    #[serde(default)]
     pub anytls: bool,
-    #[serde(default)]
     pub wireguard: bool,
-    #[serde(default)]
     pub openvpn: bool,
-    #[serde(default)]
     pub openconnect: bool,
     pub clash_connections: bool,
     pub fake_ip: bool,
     pub dns_split: bool,
     pub process_rules: bool,
+    pub split_mixed_inbound_ports: bool,
+    pub clash_api: bool,
+    pub rich_failure_telemetry: bool,
+    pub tun_coexists_with_exit_gateway: bool,
+    pub bundled_geo_assets: bool,
+    pub srs_rule_set: bool,
+    pub vpn_control_api: bool,
+    pub singbox_only_protocols: bool,
+    pub xhttp_transport: bool,
+    pub kcp_transport: bool,
+    pub vless_encryption: bool,
+    pub probe_preresolves_entry_hop: bool,
 }
 
 /// Reserved UI identity. The local monitor is never a stored proxy node.

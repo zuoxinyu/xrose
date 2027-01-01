@@ -1,10 +1,12 @@
 //! Compile the intent model into core-specific JSON and validate it with the
 //! real core binary. All schema knowledge lives here.
 
+pub mod dataplane;
 mod mesh;
 pub mod singbox;
 pub mod xray;
 
+pub use dataplane::{ApplyMode, DataPlane, ExternalRunning, Running, RuntimeSample, dataplane_for};
 pub use mesh::{MeshExitRuntime, compile_exit_gateway, mesh_runtime_model};
 
 use std::collections::BTreeSet;
