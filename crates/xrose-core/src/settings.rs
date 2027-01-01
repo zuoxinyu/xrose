@@ -210,6 +210,7 @@ pub struct Settings {
     pub pac_port: u16,
     pub tun_enabled: bool,
     pub tun_strict_route: bool,
+    pub tun_ipv6: bool,
     pub outbound_interface_mode: OutboundInterfaceMode,
     pub outbound_interface: String,
     pub autostart: bool,
@@ -304,6 +305,7 @@ impl Default for Settings {
             pac_port: 7891,
             tun_enabled: false,
             tun_strict_route: true,
+            tun_ipv6: true,
             outbound_interface_mode: OutboundInterfaceMode::default(),
             outbound_interface: String::new(),
             autostart: false,
@@ -498,7 +500,9 @@ impl Settings {
         {
             return true;
         }
-        if self.effective_tun() && self.tun_strict_route != old.tun_strict_route {
+        if (self.effective_tun() || model.work_mode == crate::model::WorkMode::Mesh)
+            && (self.tun_strict_route != old.tun_strict_route || self.tun_ipv6 != old.tun_ipv6)
+        {
             return true;
         }
         if self.outbound_interface_mode != old.outbound_interface_mode
@@ -961,5 +965,32 @@ mod tests {
         let mut manual_other = loaded.clone();
         manual_other.outbound_interface = "en0".into();
         assert!(manual_other.requires_core_restart(&loaded, &model));
+    }
+
+    #[test]
+    fn tun_ipv6_defaults_to_true_and_restarts_only_when_tun_active() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, r#"{"tun_enabled":true}"#).unwrap();
+
+        let loaded = Settings::load(&path).unwrap();
+        assert!(loaded.tun_ipv6);
+
+        let mut model = crate::model::AppModel::default();
+        let mut disabled = loaded.clone();
+        disabled.tun_ipv6 = false;
+        assert!(disabled.requires_core_restart(&loaded, &model));
+        disabled.save(&path).unwrap();
+        assert!(!Settings::load(&path).unwrap().tun_ipv6);
+
+        let mut proxy_only = Settings::default();
+        let mut proxy_only_v4 = proxy_only.clone();
+        proxy_only_v4.tun_ipv6 = false;
+        assert!(!proxy_only_v4.requires_core_restart(&proxy_only, &model));
+
+        model.work_mode = crate::model::WorkMode::Mesh;
+        assert!(proxy_only_v4.requires_core_restart(&proxy_only, &model));
+        proxy_only.tun_enabled = false;
+        assert!(proxy_only_v4.requires_core_restart(&proxy_only, &model));
     }
 }

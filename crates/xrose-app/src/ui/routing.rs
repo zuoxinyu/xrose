@@ -442,12 +442,14 @@ impl AppView {
                             vec![
                                 self.tr("保持域名", "Keep domain"),
                                 self.tr("优先 IPv4", "Prefer IPv4"),
+                                self.tr("仅 IPv4", "IPv4 only"),
                                 self.tr("优先 IPv6", "Prefer IPv6"),
                                 self.tr("未匹配时解析", "Resolve if unmatched"),
                             ],
                             [
                                 DomainStrategy::AsIs,
                                 DomainStrategy::PreferIpv4,
+                                DomainStrategy::Ipv4Only,
                                 DomainStrategy::PreferIpv6,
                                 DomainStrategy::IpIfNonMatch,
                             ]
@@ -462,6 +464,7 @@ impl AppView {
                                 [
                                     DomainStrategy::AsIs,
                                     DomainStrategy::PreferIpv4,
+                                    DomainStrategy::Ipv4Only,
                                     DomainStrategy::PreferIpv6,
                                     DomainStrategy::IpIfNonMatch,
                                 ][*index],

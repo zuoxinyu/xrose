@@ -1145,6 +1145,8 @@ impl AppView {
                 toggle("tun", self.tr("启用 TUN", "Enable TUN"), settings.tun_enabled || self.snapshot.model.work_mode == xrose_core::model::WorkMode::Mesh).disabled(self.snapshot.model.work_mode == xrose_core::model::WorkMode::Mesh).on_change(cx.listener(|this, checked, _, cx| { this.service.set_tun_enabled(*checked); this.sync(cx); }))))
             .child(setting_row(&p, self.tr("严格路由", "Strict routing"), with_reload_note(lang, settings.hot_reload, "限制流量绕过 TUN", "Restrict traffic from bypassing TUN"),
                 toggle("tun-strict-route", self.tr("启用严格路由", "Enable strict routing"), settings.tun_strict_route).on_change(cx.listener(|this, checked, _, cx| this.modify_settings(cx, |s| s.tun_strict_route = *checked)))))
+            .child(setting_row(&p, "TUN IPv6", with_reload_note(lang, settings.hot_reload, "为 TUN 虚拟网卡分配 IPv6 地址与路由；纯 IPv4 环境可关闭", "Assign an IPv6 address and route to TUN; disable on IPv4-only networks"),
+                toggle("tun-ipv6", self.tr("启用 TUN IPv6", "Enable TUN IPv6"), settings.tun_ipv6).on_change(cx.listener(|this, checked, _, cx| this.modify_settings(cx, |s| s.tun_ipv6 = *checked)))))
             .child(setting_row(&p, self.tr("系统代理", "System proxy"), proxy_hint,
                 div().flex().items_center().gap_2()
                     .child(toggle("system-proxy", self.tr("由 Xrose 设置系统代理", "Let Xrose manage the system proxy"), self.snapshot.system_proxy_active)

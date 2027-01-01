@@ -492,7 +492,8 @@ fn parse_singbox_route(
         .and_then(|d| d.get("strategy"))
         .and_then(Value::as_str)
         .and_then(|s| match s {
-            "prefer_ipv4" | "ipv4_only" => Some(DomainStrategy::PreferIpv4),
+            "prefer_ipv4" => Some(DomainStrategy::PreferIpv4),
+            "ipv4_only" => Some(DomainStrategy::Ipv4Only),
             "prefer_ipv6" | "ipv6_only" => Some(DomainStrategy::PreferIpv6),
             _ => None,
         });

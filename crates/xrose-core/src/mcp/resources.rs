@@ -612,7 +612,7 @@ pub fn catalog_resources_for_grant(grant: &GrantRecord, active_profile_id: Optio
             "config",
             McpComponent::Settings,
             vec!["config.write"],
-            json!({"additionalProperties": false, "properties": {"core": {"type": "string"}, "hot_reload": {"type": "boolean"}, "log_level": {"type": "string"}, "system_proxy": {"type": "boolean"}, "pac_enabled": {"type": "boolean"}, "tun_enabled": {"type": "boolean"}, "allow_lan": {"type": "boolean"}, "separate_lan_port": {"type": "boolean"}, "lan_port": {"type": "integer"}}}),
+            json!({"additionalProperties": false, "properties": {"core": {"type": "string"}, "hot_reload": {"type": "boolean"}, "log_level": {"type": "string"}, "system_proxy": {"type": "boolean"}, "pac_enabled": {"type": "boolean"}, "tun_enabled": {"type": "boolean"}, "tun_ipv6": {"type": "boolean"}, "allow_lan": {"type": "boolean"}, "separate_lan_port": {"type": "boolean"}, "lan_port": {"type": "integer"}}}),
         ),
         (
             "core.apply",
@@ -1115,6 +1115,7 @@ pub(crate) fn read_resource(
                 "pac_enabled": settings.pac_enabled,
                 "tun_enabled": settings.tun_enabled,
                 "tun_strict_route": settings.tun_strict_route,
+                "tun_ipv6": settings.tun_ipv6,
                 "outbound_interface_mode": settings.outbound_interface_mode,
                 "outbound_interface": if visibility.is_masked() && !settings.outbound_interface.is_empty() {
                     "•••".to_string()

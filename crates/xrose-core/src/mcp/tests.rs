@@ -1266,3 +1266,57 @@ fn review_uses_live_mesh_exit_runtime_context() {
         "expected IPv6 degradation warning for IPv4-only exit: {findings:?}"
     );
 }
+
+#[test]
+fn settings_update_exposes_and_toggles_tun_ipv6() {
+    let (service, _dir) = make_service();
+    let grant = service
+        .create_mcp_grant("Settings", all_scopes(), all_components())
+        .unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+
+    let before = dispatch(
+        &rt,
+        &service,
+        &grant.token,
+        "resource.read",
+        json!({ "uri": "xrose://local/global/settings" }),
+    );
+    assert!(before.ok);
+    let before_res = before.result.unwrap();
+    assert_eq!(before_res["data"]["tun_ipv6"], json!(true));
+    let rev = before_res["revision"].as_str().unwrap().to_string();
+
+    let plan = dispatch(
+        &rt,
+        &service,
+        &grant.token,
+        "tool.plan",
+        json!({
+            "kind": "config",
+            "target": "xrose://local/global/settings",
+            "base_revision": rev,
+            "changes": [{
+                "op": "settings.update",
+                "params": { "tun_ipv6": false }
+            }]
+        }),
+    );
+    assert!(plan.ok, "plan failed: {:?}", plan.error);
+    let plan_id = plan.result.unwrap()["plan_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let commit = dispatch(
+        &rt,
+        &service,
+        &grant.token,
+        "tool.commit",
+        json!({ "plan_id": plan_id }),
+    );
+    assert!(commit.ok, "commit failed: {:?}", commit.error);
+    assert!(!service.settings().tun_ipv6);
+
+    service.shutdown();
+}

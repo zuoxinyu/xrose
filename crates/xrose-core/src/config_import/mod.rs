@@ -1794,4 +1794,19 @@ ZmFrZQ==
         assert_eq!(model.nodes[0].server, "vpn.example");
         assert_eq!(model.nodes[0].port, 1194);
     }
+
+    #[test]
+    fn imports_singbox_dns_ipv4_only_strategy() {
+        let sb_json = r#"{
+            "dns": {
+                "strategy": "ipv4_only",
+                "servers": [{"type": "local", "tag": "local"}]
+            },
+            "outbounds": [{"type": "socks", "tag": "s1", "server": "s.example", "server_port": 1080}],
+            "route": {"final": "s1"}
+        }"#;
+        let prepared = prepare(sb_json, Some("ipv4.json".into())).unwrap();
+        let routing = prepared.parsed.profiles[0].routing.as_ref().unwrap();
+        assert_eq!(routing.domain_strategy, Some(DomainStrategy::Ipv4Only));
+    }
 }

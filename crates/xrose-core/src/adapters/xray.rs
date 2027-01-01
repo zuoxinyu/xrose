@@ -259,7 +259,10 @@ impl CoreAdapter for XrayAdapter {
             }
             return Err(Error::config("没有可编译的出站节点"));
         }
-        outbounds.push(json!({"tag": "direct", "protocol": "freedom", "settings": {"domainStrategy": "UseIP"}}));
+        let ipv4_only = model.routing.domain_strategy == DomainStrategy::Ipv4Only
+            || (ctx.mesh_transport && ctx.mesh_exit.as_ref().is_some_and(|exit| !exit.ipv6));
+        let direct_domain_strategy = if ipv4_only { "UseIPv4" } else { "UseIP" };
+        outbounds.push(json!({"tag": "direct", "protocol": "freedom", "settings": {"domainStrategy": direct_domain_strategy}}));
         outbounds.push(json!({"tag": "block", "protocol": "blackhole", "settings": {}}));
         if model.dns.enabled {
             outbounds.push(json!({"tag": "dns-out", "protocol": "dns", "settings": {}}));
@@ -604,8 +607,6 @@ impl CoreAdapter for XrayAdapter {
             }
             dns_servers.push(fallback);
             dns_servers.extend(backups);
-            let ipv4_only =
-                ctx.mesh_transport && ctx.mesh_exit.as_ref().is_some_and(|exit| !exit.ipv6);
             if ipv4_only {
                 for entry in &mut dns_servers {
                     if entry.get("queryStrategy").is_some() {
@@ -728,7 +729,7 @@ fn xray_domain_strategy(strategy: DomainStrategy) -> &'static str {
 
 fn xray_query_strategy(strategy: DomainStrategy) -> &'static str {
     match strategy {
-        DomainStrategy::PreferIpv4 => "UseIPv4",
+        DomainStrategy::PreferIpv4 | DomainStrategy::Ipv4Only => "UseIPv4",
         DomainStrategy::PreferIpv6 => "UseIPv6",
         DomainStrategy::AsIs => "AsIs",
         _ => "UseIP",
@@ -3418,5 +3419,44 @@ mod tests {
             probe["outbounds"][0]["settings"]["servers"][0]["users"][0]["user"],
             "test-user"
         );
+    }
+
+    #[test]
+    fn tun_ipv6_toggle_and_ipv4_only_domain_strategy() {
+        let (mut model, mut settings, ctx) = sample();
+        settings.core = CoreKind::Xray;
+        settings.tun_enabled = true;
+        settings.tun_ipv6 = false;
+        settings.sync_inbounds(&mut model);
+        model.routing.domain_strategy = DomainStrategy::Ipv4Only;
+        model.dns.servers[0].strategy = Some("prefer_ipv6".into());
+
+        let compiled = XrayAdapter.compile(&model, &settings, &ctx).unwrap();
+        let tun = compiled.json["inbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["protocol"] == "tun")
+            .unwrap();
+        assert_eq!(tun["settings"]["gateway"], json!(["172.19.0.1/30"]));
+        assert_eq!(tun["settings"]["dns"], json!(["172.19.0.2"]));
+        let routes = tun["settings"]["autoSystemRoutingTable"]
+            .as_array()
+            .unwrap();
+        assert_eq!(routes, &vec![json!("0.0.0.0/0")]);
+
+        assert_eq!(compiled.json["dns"]["queryStrategy"], "UseIPv4");
+        for server in compiled.json["dns"]["servers"].as_array().unwrap() {
+            if let Some(qs) = server.get("queryStrategy") {
+                assert_eq!(qs, "UseIPv4");
+            }
+        }
+        let direct = compiled.json["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["tag"] == "direct")
+            .unwrap();
+        assert_eq!(direct["settings"]["domainStrategy"], "UseIPv4");
     }
 }
