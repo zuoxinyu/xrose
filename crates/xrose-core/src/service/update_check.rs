@@ -71,16 +71,17 @@ impl AppService {
         if !Self::same_binary(core, checked, &current) {
             return false;
         }
-        let mut updates = self.inner.updates.lock();
-        let status = updates.cores.entry(core.as_str().into()).or_default();
-        status.checked_at = Some(now_unix());
-        match result {
-            Ok(candidate) => {
-                status.candidate = candidate;
-                status.error = None;
+        self.inner.shell.with_updates_mut(|updates| {
+            let status = updates.cores.entry(core.as_str().into()).or_default();
+            status.checked_at = Some(now_unix());
+            match result {
+                Ok(candidate) => {
+                    status.candidate = candidate;
+                    status.error = None;
+                }
+                Err(error) => status.error = Some(error.to_string()),
             }
-            Err(error) => status.error = Some(error.to_string()),
-        }
+        });
         true
     }
 
@@ -90,7 +91,12 @@ impl AppService {
     }
 
     pub(super) fn check_core_release(&self, core: CoreKind, manual: bool) {
-        let Some(_op) = self.inner.ops.try_acquire_one(OpKind::UpdatesCore(core)) else {
+        let Some(_op) = self
+            .inner
+            .shell
+            .ops()
+            .try_acquire_one(OpKind::UpdatesCore(core))
+        else {
             return;
         };
         let service = self.clone();
@@ -101,8 +107,8 @@ impl AppService {
             // background release requests; a manual check always retries.
             let recent = service
                 .inner
-                .updates
-                .lock()
+                .shell
+                .updates_arc()
                 .cores
                 .get(core.as_str())
                 .and_then(|s| s.checked_at)
@@ -154,7 +160,7 @@ impl AppService {
         let Some(repository) = self.project_repository() else {
             return;
         };
-        let Some(_op) = self.inner.ops.try_acquire_one(OpKind::UpdatesApp) else {
+        let Some(_op) = self.inner.shell.ops().try_acquire_one(OpKind::UpdatesApp) else {
             return;
         };
         let service = self.clone();
@@ -163,8 +169,7 @@ impl AppService {
             let result =
                 updates::check_app_update(repository, APP_VERSION, &service.resource_network())
                     .await;
-            let message = {
-                let mut status = service.inner.updates.lock();
+            let message = service.inner.shell.with_updates_mut(|status| {
                 status.checked_at = Some(now_unix());
                 match result {
                     Ok(candidate) => {
@@ -182,7 +187,7 @@ impl AppService {
                         (ToastLevel::Warning, message)
                     }
                 }
-            };
+            });
             if manual {
                 service.toast(message.0, message.1);
             }

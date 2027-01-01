@@ -310,7 +310,8 @@ impl AppService {
                 let Some(probe_op) =
                     service
                         .inner
-                        .ops
+                        .shell
+                        .ops()
                         .try_acquire_probe(OpKind::AutoProbe, &[], [])
                 else {
                     continue;
@@ -324,7 +325,7 @@ impl AppService {
                 drop(probe_op);
                 match result {
                     Ok(Some(decision)) if service.switch_session_current(&process) => {
-                        let Some(core_op) = service.inner.ops.try_acquire_one(OpKind::Core) else {
+                        let Some(core_op) = service.inner.shell.ops().try_acquire_one(OpKind::Core) else {
                             continue;
                         };
                         state.last_error = None;
@@ -410,7 +411,8 @@ impl AppService {
                 let Some(probe_op) =
                     service
                         .inner
-                        .ops
+                        .shell
+                        .ops()
                         .try_acquire_probe(OpKind::AutoProbe, &[], [])
                 else {
                     continue;
@@ -429,7 +431,8 @@ impl AppService {
                     Ok(Some(decision)) if service.exit_switch_session_current(&core, &process) => {
                         let Some(exit_op) = service
                             .inner
-                            .ops
+                            .shell
+                            .ops()
                             .try_acquire_blocked(&[OpKind::ExitPolicy], &[OpKind::Core])
                         else {
                             continue;

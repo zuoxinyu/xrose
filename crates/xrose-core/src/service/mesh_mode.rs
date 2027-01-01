@@ -48,10 +48,11 @@ impl AppService {
     }
 
     pub fn select_mesh_exit_mode(&self, profile_id: String, peer_id: String) {
-        let Some(op) = self
-            .inner
-            .ops
-            .try_acquire(&[OpKind::Mesh, OpKind::MeshExit, OpKind::Core])
+        let Some(op) =
+            self.inner
+                .shell
+                .ops()
+                .try_acquire(&[OpKind::Mesh, OpKind::MeshExit, OpKind::Core])
         else {
             return;
         };
@@ -500,7 +501,7 @@ impl AppService {
         if self.inner.mesh_client_profile.lock().is_none() {
             return;
         }
-        let Some(_op) = self.inner.ops.try_acquire_one(OpKind::Core) else {
+        let Some(_op) = self.inner.shell.ops().try_acquire_one(OpKind::Core) else {
             return;
         };
         let service = self.clone();

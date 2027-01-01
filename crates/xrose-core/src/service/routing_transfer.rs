@@ -54,7 +54,7 @@ impl AppService {
     }
 
     fn route_file_job(&self, task: impl FnOnce(&Self) -> Result<&'static str> + Send + 'static) {
-        let Some(_op) = self.inner.ops.try_acquire_one(OpKind::RouteFile) else {
+        let Some(_op) = self.inner.shell.ops().try_acquire_one(OpKind::RouteFile) else {
             return;
         };
         let service = self.clone();

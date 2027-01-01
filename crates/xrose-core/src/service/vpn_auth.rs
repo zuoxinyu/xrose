@@ -166,7 +166,8 @@ impl AppService {
             .unwrap_or_else(|| format!("node-{node_id}"));
         let Some(_op) = self
             .inner
-            .ops
+            .shell
+            .ops()
             .try_acquire_one(OpKind::VpnAuth(node_id.clone()))
         else {
             return;
@@ -210,7 +211,8 @@ impl AppService {
             .unwrap_or_else(|| format!("node-{node_id}"));
         let Some(_op) = self
             .inner
-            .ops
+            .shell
+            .ops()
             .try_acquire_one(OpKind::VpnAuth(node_id.clone()))
         else {
             return;

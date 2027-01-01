@@ -253,7 +253,7 @@ impl AppService {
         self.inner
             .exit_policy_revision
             .fetch_add(1, Ordering::AcqRel);
-        let Some(op) = self.inner.ops.try_acquire_one(OpKind::ExitPolicy) else {
+        let Some(op) = self.inner.shell.ops().try_acquire_one(OpKind::ExitPolicy) else {
             return;
         };
         let service = self.clone();

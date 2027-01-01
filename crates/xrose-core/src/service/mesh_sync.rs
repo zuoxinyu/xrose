@@ -132,7 +132,7 @@ impl AppService {
             return;
         };
         let service = self.clone();
-        let Some(_op) = self.inner.ops.try_acquire_one(OpKind::MeshShare) else {
+        let Some(_op) = self.inner.shell.ops().try_acquire_one(OpKind::MeshShare) else {
             return;
         };
         self.inner.rt.spawn_blocking(move || {
@@ -180,7 +180,7 @@ impl AppService {
             return;
         }
         let service = self.clone();
-        let Some(op) = self.inner.ops.try_acquire_one(OpKind::MeshShare) else {
+        let Some(op) = self.inner.shell.ops().try_acquire_one(OpKind::MeshShare) else {
             return;
         };
         self.inner.rt.spawn_blocking(move || {
@@ -271,7 +271,7 @@ impl AppService {
         self.receive_legacy(profile, peer, String::new());
     }
     fn receive_legacy(&self, profile: String, peer: String, code: String) {
-        let Some(op) = self.inner.ops.try_acquire_one(OpKind::MeshSync) else {
+        let Some(op) = self.inner.shell.ops().try_acquire_one(OpKind::MeshSync) else {
             return;
         };
         let service = self.clone();
@@ -362,7 +362,7 @@ impl AppService {
         self.publish_mesh_view();
     }
     pub fn merge_mesh_data(&self, id: String, keys: BTreeSet<String>) {
-        let Some(op) = self.inner.ops.try_acquire_one(OpKind::MeshSync) else {
+        let Some(op) = self.inner.shell.ops().try_acquire_one(OpKind::MeshSync) else {
             return;
         };
         let service = self.clone();

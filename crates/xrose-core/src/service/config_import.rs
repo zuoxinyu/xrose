@@ -151,7 +151,7 @@ impl AppService {
         &self,
         task: impl FnOnce(&Self) -> Result<Option<String>> + Send + 'static,
     ) {
-        let Some(_op) = self.inner.ops.try_acquire_one(OpKind::ConfigImport) else {
+        let Some(_op) = self.inner.shell.ops().try_acquire_one(OpKind::ConfigImport) else {
             return;
         };
         let service = self.clone();

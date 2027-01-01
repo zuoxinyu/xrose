@@ -95,7 +95,7 @@ impl AppService {
         if running {
             return;
         }
-        let op = self.inner.ops.try_acquire_one(OpKind::Proxy);
+        let op = self.inner.shell.ops().try_acquire_one(OpKind::Proxy);
         let service = self.clone();
         self.inner
             .rt
@@ -132,7 +132,7 @@ impl AppService {
             .store(true, Ordering::Release);
         if self.settings().system_proxy || self.inner.paths.proxy_snapshot().exists() {
             self.set_system_proxy(false);
-            self.inner.ops.wait_idle(&[OpKind::Proxy]).await;
+            self.inner.shell.ops().wait_idle(&[OpKind::Proxy]).await;
             if self.inner.paths.proxy_snapshot().exists() {
                 return Err(Error::other(
                     "系统代理未能还原，请先关闭系统代理后重试组网模式",

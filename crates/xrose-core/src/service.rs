@@ -28,6 +28,7 @@ mod published;
 mod recovery;
 mod reload;
 mod routing_transfer;
+mod shell;
 mod system_proxy;
 mod tasks;
 mod traffic_statistics;
@@ -864,69 +865,6 @@ impl Drop for PublishedHelperGuard<'_> {
     }
 }
 
-struct PublishedToasts {
-    inner: Mutex<Vec<Toast>>,
-    published: arc_swap::ArcSwap<Vec<Toast>>,
-}
-
-impl Default for PublishedToasts {
-    fn default() -> Self {
-        Self {
-            inner: Mutex::new(Vec::new()),
-            published: arc_swap::ArcSwap::from_pointee(Vec::new()),
-        }
-    }
-}
-
-impl PublishedToasts {
-    fn lock(&self) -> PublishedToastsGuard<'_> {
-        PublishedToastsGuard {
-            guard: self.inner.lock(),
-            published: &self.published,
-        }
-    }
-
-    fn active_arc(&self) -> Arc<Vec<Toast>> {
-        let current = self.published.load_full();
-        let cutoff = now_unix() - TOAST_TTL_SECS;
-        if !current.iter().any(|t| t.at < cutoff) {
-            return current;
-        }
-        if let Some(mut guard) = self.inner.try_lock() {
-            guard.retain(|t| t.at >= cutoff);
-            let next = Arc::new(guard.clone());
-            self.published.store(next.clone());
-            next
-        } else {
-            Arc::new(current.iter().filter(|t| t.at >= cutoff).cloned().collect())
-        }
-    }
-}
-
-struct PublishedToastsGuard<'a> {
-    guard: parking_lot::MutexGuard<'a, Vec<Toast>>,
-    published: &'a arc_swap::ArcSwap<Vec<Toast>>,
-}
-
-impl std::ops::Deref for PublishedToastsGuard<'_> {
-    type Target = Vec<Toast>;
-    fn deref(&self) -> &Self::Target {
-        &self.guard
-    }
-}
-
-impl std::ops::DerefMut for PublishedToastsGuard<'_> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.guard
-    }
-}
-
-impl Drop for PublishedToastsGuard<'_> {
-    fn drop(&mut self) {
-        self.published.store(Arc::new(self.guard.clone()));
-    }
-}
-
 struct Inner {
     app_version: Arc<String>,
     local_binaries: Arc<PublishedCell<BTreeMap<String, crate::core::binary::LocalBinaryStatus>>>,
@@ -969,8 +907,7 @@ struct Inner {
     probe_budget: arc_swap::ArcSwap<ProbeBudgetCache>,
     downloads: PublishedCell<BTreeMap<String, crate::runtime::probe::DownloadResult>>,
     node_locations: PublishedCell<BTreeMap<String, NodeLocation>>,
-    ops: Arc<ops::OpRegistry>,
-    toasts: PublishedToasts,
+    shell: shell::Shell,
     proxy: Mutex<ProxyManager>,
     proxy_backend: system::ProxyBackend,
     #[cfg(target_os = "macos")]
@@ -986,7 +923,6 @@ struct Inner {
     apply_seq: AtomicU64,
     core_generation: AtomicU64,
     helper_update_attempted: AtomicBool,
-    updates: PublishedCell<UpdateStatus>,
     doctor: PublishedCell<Vec<DoctorCheck>>,
     network_report: PublishedArcOption<system::net_diag::NetworkReport>,
     dns_comparison: PublishedArcOption<dns::probe::Comparison>,
@@ -995,26 +931,20 @@ struct Inner {
     doctor_generation: AtomicU64,
     recovery_note: PublishedOption<String>,
     helper: PublishedHelper,
-    rule_set_updates: PublishedMapped<BTreeMap<String, RuleSetUpdate>, Vec<RuleSetUpdate>>,
-    rule_set_lock: tokio::sync::Mutex<()>,
     trace: PublishedOption<TraceSession>,
     trace_generation: AtomicU64,
     recording: PublishedCell<DiagnosticRecording>,
     failed_connections: Mutex<crate::failed_connections::FailedConnectionTracker>,
     failed_connections_view: PublishedArc<crate::failed_connections::FailedConnectionsView>,
-    toast_seq: AtomicU64,
     startup_started: AtomicBool,
     last_start_failed: AtomicBool,
     failed_proxy_probe: Mutex<Option<tray::ProbeTarget>>,
-    notification_sender: RwLock<Option<std::sync::mpsc::Sender<NotificationEvent>>>,
     install_lock: tokio::sync::Mutex<()>,
     helper_lock: tokio::sync::Mutex<()>,
-    tasks: Arc<crate::tasks::TaskManager>,
     taildrop_tracker: Mutex<tasks::TaildropTracker>,
     mesh_peer_prefs: RwLock<BTreeMap<String, crate::mesh::MeshPeerPrefs>>,
     tailremote: RwLock<crate::tailremote::TailRemoteStatus>,
     tailremote_bridges: mesh_tools::TailRemoteBridgeManager,
-    mcp: Arc<crate::mcp::McpEngine>,
 }
 
 /// Cheap to clone; all state lives behind Arc.
@@ -1126,7 +1056,6 @@ impl AppService {
             ..Default::default()
         };
         let (reload_done_tx, _) = tokio::sync::watch::channel(ApplyReceipt::default());
-        let mcp = Arc::new(crate::mcp::McpEngine::new(paths.clone()));
         let initial_privacy = settings.privacy_mode;
         let initial_published_health = if initial_privacy {
             Arc::new(
@@ -1158,7 +1087,7 @@ impl AppService {
             paths.clone(),
         );
         let (reload_wake, _) = tokio::sync::watch::channel(());
-        let ops = ops::OpRegistry::new(reload_wake.clone());
+        let shell = shell::Shell::new(&paths, reload_wake.clone(), rule_set_updates);
         let inner = Arc::new(Inner {
             app_version: Arc::new(APP_VERSION.into()),
             local_binaries: Arc::new(PublishedCell::default()),
@@ -1197,8 +1126,7 @@ impl AppService {
             probe_budget,
             downloads: PublishedCell::new(BTreeMap::new()),
             node_locations: PublishedCell::new(BTreeMap::new()),
-            ops,
-            toasts: PublishedToasts::default(),
+            shell,
             proxy_backend,
             #[cfg(target_os = "macos")]
             proxy_observation: Default::default(),
@@ -1216,7 +1144,6 @@ impl AppService {
             apply_seq: AtomicU64::new(0),
             core_generation: AtomicU64::new(0),
             helper_update_attempted: AtomicBool::new(false),
-            updates: PublishedCell::new(UpdateStatus::default()),
             doctor: PublishedCell::new(Vec::new()),
             network_report: PublishedArcOption::new(None),
             dns_comparison: PublishedArcOption::new(None),
@@ -1225,10 +1152,6 @@ impl AppService {
             doctor_generation: AtomicU64::new(0),
             recovery_note: PublishedOption::new(None),
             helper,
-            rule_set_updates: PublishedMapped::new(rule_set_updates, |map| {
-                map.values().cloned().collect()
-            }),
-            rule_set_lock: Default::default(),
             trace: PublishedOption::new(None),
             trace_generation: AtomicU64::new(0),
             recording: PublishedCell::new(DiagnosticRecording::default()),
@@ -1238,19 +1161,15 @@ impl AppService {
             failed_connections_view: PublishedArc::new(Arc::new(
                 crate::failed_connections::FailedConnectionsView::default(),
             )),
-            toast_seq: AtomicU64::new(1),
             startup_started: AtomicBool::new(false),
             last_start_failed: AtomicBool::new(false),
             failed_proxy_probe: Mutex::new(None),
-            notification_sender: RwLock::new(None),
             install_lock: tokio::sync::Mutex::new(()),
             helper_lock: tokio::sync::Mutex::new(()),
-            tasks: crate::tasks::TaskManager::new(),
             taildrop_tracker: Default::default(),
             mesh_peer_prefs: RwLock::new(mesh_peer_prefs),
             tailremote: RwLock::new(initial_tailremote),
             tailremote_bridges: mesh_tools::TailRemoteBridgeManager::default(),
-            mcp,
         });
         let service = Self {
             inner: inner.clone(),
@@ -1333,7 +1252,7 @@ impl AppService {
     }
 
     pub fn mcp(&self) -> &Arc<crate::mcp::McpEngine> {
-        &self.inner.mcp
+        self.inner.shell.mcp()
     }
 
     pub(crate) fn spawn_mcp_task(
@@ -1345,12 +1264,13 @@ impl AppService {
 
     pub fn start_mcp_owner(&self) -> Result<()> {
         self.inner
-            .mcp
+            .shell
+            .mcp()
             .start_owner(self, self.inner.rt.handle().clone())
     }
 
     pub fn stop_mcp_owner(&self) {
-        self.inner.mcp.stop_owner();
+        self.inner.shell.mcp().stop_owner();
     }
 
     pub fn set_mcp_enabled(&self, enabled: bool) -> Result<()> {
@@ -1375,15 +1295,18 @@ impl AppService {
         scopes: BTreeSet<crate::mcp::grants::McpScope>,
         components: BTreeSet<crate::mcp::grants::McpComponent>,
     ) -> Result<crate::mcp::grants::IssuedGrant> {
-        self.inner.mcp.create_grant(name, scopes, components)
+        self.inner
+            .shell
+            .mcp()
+            .create_grant(name, scopes, components)
     }
 
     pub fn revoke_mcp_grant(&self, id: &str) -> Result<bool> {
-        self.inner.mcp.revoke_grant(id)
+        self.inner.shell.mcp().revoke_grant(id)
     }
 
     pub fn delete_mcp_grant(&self, id: &str) -> Result<bool> {
-        self.inner.mcp.delete_grant(id)
+        self.inner.shell.mcp().delete_grant(id)
     }
 
     pub(super) fn publish_runtime_view(&self) {
@@ -1548,15 +1471,15 @@ impl AppService {
             compiled_json: self.inner.compiled_json.load(),
             binaries: self.inner.core.binaries().cached_list(),
             local_binaries: self.inner.local_binaries.load(),
-            toasts: self.inner.toasts.active_arc(),
-            busy: self.inner.ops.snapshot(),
-            tasks: self.inner.tasks.snapshot_arc(),
+            toasts: self.inner.shell.active_toasts_arc(),
+            busy: self.inner.shell.ops().snapshot(),
+            tasks: self.inner.shell.tasks().snapshot_arc(),
             platform: self.inner.helper.platform(),
             doctor: self.inner.doctor.load(),
             network_report: self.inner.network_report.load(),
             dns_comparison: self.inner.dns_comparison.load(),
             nat_probe: self.inner.published_nat_probe.load_full(),
-            updates: self.inner.updates.load(),
+            updates: self.inner.shell.updates_arc(),
             system_proxy_active,
             system_proxy_status,
             pac_url: self.inner.pac.load(),
@@ -1565,17 +1488,17 @@ impl AppService {
             config_dirty,
             auto_reload_pending,
             recovery_note: self.inner.recovery_note.load(),
-            rule_set_updates: self.inner.rule_set_updates.load(),
+            rule_set_updates: self.inner.shell.rule_set_updates_arc(),
             route_import: self.inner.config.published_route_import(),
             config_import: self.inner.config.published_config_import(),
             trace: self.inner.trace.load(),
             recording: self.inner.recording.load(),
             failed_connections: self.inner.failed_connections_view.load(),
-            mcp_running: self.inner.mcp.is_running(),
-            mcp_conflict: self.inner.mcp.has_conflict(),
-            mcp_endpoint: self.inner.mcp.endpoint_arc(),
-            mcp_grants: self.inner.mcp.list_grants_arc(),
-            mcp_audit: self.inner.mcp.list_audit_arc(),
+            mcp_running: self.inner.shell.mcp().is_running(),
+            mcp_conflict: self.inner.shell.mcp().has_conflict(),
+            mcp_endpoint: self.inner.shell.mcp().endpoint_arc(),
+            mcp_grants: self.inner.shell.mcp().list_grants_arc(),
+            mcp_audit: self.inner.shell.mcp().list_audit_arc(),
         }
     }
 
@@ -1622,7 +1545,12 @@ impl AppService {
         F: Fn(String, crate::settings::Language) -> Fut + Send + Sync + 'static,
         Fut: std::future::Future<Output = NodeLocation> + Send,
     {
-        let Some(op) = self.inner.ops.try_acquire_one(OpKind::NodeLocations) else {
+        let Some(op) = self
+            .inner
+            .shell
+            .ops()
+            .try_acquire_one(OpKind::NodeLocations)
+        else {
             return;
         };
         let language = self.settings().language;
@@ -1701,17 +1629,18 @@ impl AppService {
     }
 
     pub fn is_busy(&self, kind: &OpKind) -> bool {
-        self.inner.ops.contains(kind)
+        self.inner.shell.ops().contains(kind)
     }
 
     pub fn try_acquire_op(&self, kind: OpKind) -> Option<OpGuard> {
-        self.inner.ops.try_acquire_one(kind)
+        self.inner.shell.ops().try_acquire_one(kind)
     }
 
     #[cfg(test)]
     pub(crate) fn hold_busy_for_test(&self, kind: OpKind) -> OpGuard {
         self.inner
-            .ops
+            .shell
+            .ops()
             .try_acquire_one(kind)
             .expect("test busy operation already held")
     }
@@ -1723,7 +1652,7 @@ impl AppService {
             enabled: self.settings().system_notifications,
             user_initiated: false,
         });
-        *self.inner.notification_sender.write() = Some(sender);
+        self.inner.shell.set_notification_sender(sender);
         receiver
     }
 
@@ -1754,41 +1683,14 @@ impl AppService {
 
     /// Keep active in-app toasts alive while the user hovers over the toast stack.
     pub fn touch_toasts(&self) {
-        let now = now_unix();
-        let cutoff = now - TOAST_TTL_SECS;
-        let mut toasts = self.inner.toasts.lock();
-        for toast in toasts.iter_mut() {
-            if !toast.system_notification && toast.at >= cutoff {
-                toast.at = now;
-            }
-        }
+        self.inner.shell.touch_toasts();
     }
 
     fn push_toast(&self, level: ToastLevel, message: String, native: bool) {
-        let now = now_unix();
-        let id = self.inner.toast_seq.fetch_add(1, Ordering::SeqCst);
         let deliver_native = native && self.settings().system_notifications;
-        let toast = Toast {
-            id,
-            level,
-            message: message.clone(),
-            at: now,
-            system_notification: deliver_native,
-        };
-        if deliver_native {
-            if let Some(sender) = self.inner.notification_sender.read().as_ref() {
-                let _ = sender.send(NotificationEvent::Show(toast.clone()));
-            }
-        }
-        let mut toasts = self.inner.toasts.lock();
-        if !deliver_native {
-            let cutoff = now - TOAST_TTL_SECS;
-            toasts.retain(|t| t.system_notification || t.at < cutoff || t.message != toast.message);
-        }
-        toasts.push(toast);
-        while toasts.len() > 20 {
-            toasts.remove(0);
-        }
+        self.inner
+            .shell
+            .push_toast(level, message.clone(), deliver_native);
         let log_level = match level {
             ToastLevel::Info | ToastLevel::Success => LogLevel::Info,
             ToastLevel::Warning => LogLevel::Warn,
@@ -1801,12 +1703,12 @@ impl AppService {
     }
 
     pub fn dismiss_toast(&self, id: u64) {
-        self.inner.toasts.lock().retain(|t| t.id != id);
+        self.inner.shell.dismiss_toast(id);
     }
 
     #[cfg(test)]
-    fn active_toasts(&self) -> Vec<Toast> {
-        (*self.inner.toasts.active_arc()).clone()
+    pub(super) fn active_toasts(&self) -> Vec<Toast> {
+        (*self.inner.shell.active_toasts_arc()).clone()
     }
 
     pub fn read_model_with_revisions(&self) -> (Arc<AppModel>, Arc<Settings>, ProfileRevisions) {
@@ -1897,14 +1799,13 @@ impl AppService {
         }
         let old = &outcome.old;
         let saved = &outcome.saved;
-        {
-            let mut updates = self.inner.updates.lock();
+        self.inner.shell.with_updates_mut(|updates| {
             for core in CoreKind::all() {
                 if !Self::same_binary(core, old, saved) {
                     updates.cores.remove(core.as_str());
                 }
             }
-        }
+        });
         if saved.hot_reload != old.hot_reload {
             self.reload_preference_changed();
             self.inner
@@ -1958,7 +1859,12 @@ impl AppService {
     // ------------------------------------------------------------------
 
     pub fn switch_profile(&self, id: &str) -> Result<()> {
-        if self.inner.ops.any_of(&[OpKind::Core, OpKind::MeshExit]) {
+        if self
+            .inner
+            .shell
+            .ops()
+            .any_of(&[OpKind::Core, OpKind::MeshExit])
+        {
             return Err(Error::other("正在应用配置，请完成后再管理配置"));
         }
         if self.is_running() {
@@ -1979,7 +1885,12 @@ impl AppService {
     }
 
     pub fn create_profile(&self, name: impl Into<String>) -> Result<()> {
-        if self.inner.ops.any_of(&[OpKind::Core, OpKind::MeshExit]) {
+        if self
+            .inner
+            .shell
+            .ops()
+            .any_of(&[OpKind::Core, OpKind::MeshExit])
+        {
             return Err(Error::other("正在应用配置，请完成后再管理配置"));
         }
         if self.is_running() {
@@ -1994,7 +1905,12 @@ impl AppService {
     }
 
     pub fn delete_profile(&self, id: &str) -> Result<()> {
-        if self.inner.ops.any_of(&[OpKind::Core, OpKind::MeshExit]) {
+        if self
+            .inner
+            .shell
+            .ops()
+            .any_of(&[OpKind::Core, OpKind::MeshExit])
+        {
             return Err(Error::other("正在应用配置，请完成后再管理配置"));
         }
         if self.is_running() {
@@ -2067,7 +1983,7 @@ impl AppService {
 
     fn change_subscription(&self, id: &str, change: impl FnOnce(&mut Subscription)) -> Result<()> {
         self.inner.config.edit_subscriptions(false, |subs, store| {
-            if self.inner.ops.has_subscription(id) {
+            if self.inner.shell.ops().has_subscription(id) {
                 return Err(Error::other("订阅正在更新，请稍后再试"));
             }
             let index = subs
@@ -2179,7 +2095,7 @@ impl AppService {
     ) -> Result<()> {
         let disable_routing_cleanup =
             self.inner.config.edit_subscriptions(false, |subs, store| {
-                if self.inner.ops.has_subscription(id) {
+                if self.inner.shell.ops().has_subscription(id) {
                     return Err(Error::other("订阅正在更新，请稍后再试"));
                 }
                 let index = subs
@@ -2195,7 +2111,7 @@ impl AppService {
                 if import_dns {
                     for (other_idx, other) in subs.iter().enumerate() {
                         if other_idx != index && other.import_dns {
-                            if self.inner.ops.has_subscription(&other.id) {
+                            if self.inner.shell.ops().has_subscription(&other.id) {
                                 return Err(Error::other("其他订阅正在更新，请稍后再试"));
                             }
                             let mut next_other = other.clone();
@@ -2254,7 +2170,7 @@ impl AppService {
         }
         if expired_ids
             .iter()
-            .any(|id| self.inner.ops.has_subscription(id))
+            .any(|id| self.inner.shell.ops().has_subscription(id))
         {
             return Err(Error::other("部分过期订阅正在更新，请稍后再试"));
         }
@@ -2302,7 +2218,7 @@ impl AppService {
 
     pub fn delete_subscription(&self, id: &str) -> Result<()> {
         self.inner.config.edit_subscriptions(true, |subs, store| {
-            if self.inner.ops.has_subscription(id) {
+            if self.inner.shell.ops().has_subscription(id) {
                 return Err(Error::other("订阅正在更新，请稍后再试"));
             }
             store.delete_subscription(id)?;
@@ -2426,7 +2342,8 @@ impl AppService {
         };
         let Some(op) = self
             .inner
-            .ops
+            .shell
+            .ops()
             .try_acquire_one(OpKind::Subscription(id.to_owned()))
         else {
             return Err(SubscriptionRefresh::Busy);
@@ -3455,7 +3372,12 @@ impl AppService {
     }
 
     fn select_work_mode(&self, mode: WorkMode) -> Result<()> {
-        if self.inner.ops.any_of(&[OpKind::Core, OpKind::MeshExit]) {
+        if self
+            .inner
+            .shell
+            .ops()
+            .any_of(&[OpKind::Core, OpKind::MeshExit])
+        {
             return Err(Error::other("内核忙，请稍后重试"));
         }
         let core = self.settings().core;
@@ -3486,7 +3408,12 @@ impl AppService {
         if group_id.is_empty() && self.select_saved_mesh_gateway(node_id) {
             return;
         }
-        if self.inner.ops.any_of(&[OpKind::Core, OpKind::MeshExit]) {
+        if self
+            .inner
+            .shell
+            .ops()
+            .any_of(&[OpKind::Core, OpKind::MeshExit])
+        {
             return;
         }
         let settings = self.settings();
@@ -3811,7 +3738,8 @@ impl AppService {
     fn test_latency_scope(&self, scope: LatencyScope, force_http: bool) {
         if self
             .inner
-            .ops
+            .shell
+            .ops()
             .any_of(&[OpKind::Latency, OpKind::Download, OpKind::AutoProbe])
         {
             return;
@@ -3858,7 +3786,7 @@ impl AppService {
             self.toast(ToastLevel::Warning, "没有可测试的节点");
             return;
         }
-        let Some(op) = self.inner.ops.try_acquire_probe(
+        let Some(op) = self.inner.shell.ops().try_acquire_probe(
             OpKind::Latency,
             &[],
             targets
@@ -3995,7 +3923,8 @@ impl AppService {
     pub fn test_downloads(&self, ids: &[String]) {
         if self
             .inner
-            .ops
+            .shell
+            .ops()
             .any_of(&[OpKind::Download, OpKind::Latency, OpKind::AutoProbe])
         {
             return;
@@ -4035,10 +3964,11 @@ impl AppService {
         let first_subkey = routes
             .first()
             .map(|(first_id, _)| OpKind::DownloadTarget(first_id.clone()));
-        let Some(op) = self
-            .inner
-            .ops
-            .try_acquire_probe(OpKind::Download, &[], first_subkey)
+        let Some(op) =
+            self.inner
+                .shell
+                .ops()
+                .try_acquire_probe(OpKind::Download, &[], first_subkey)
         else {
             return;
         };
@@ -4484,7 +4414,7 @@ impl AppService {
         if !sets.iter().any(missing_file) {
             return Ok(());
         }
-        let _lock = self.inner.rule_set_lock.lock().await;
+        let _lock = self.inner.shell.lock_rule_sets().await;
         let missing: Vec<_> = sets.into_iter().filter(missing_file).collect();
         if missing.is_empty() {
             return Ok(());
@@ -4547,7 +4477,12 @@ impl AppService {
             LogLevel::Info,
             format!("正在下载 {} 内核…", settings.core.display_name()),
         );
-        let install_op = self.inner.ops.acquire_async(&[OpKind::Install]).await;
+        let install_op = self
+            .inner
+            .shell
+            .ops()
+            .acquire_async(&[OpKind::Install])
+            .await;
         let result: Result<_> = async {
             let network = self.resource_network();
             let candidate = updates::check_core_update(settings.core, None, &network)
@@ -4557,7 +4492,7 @@ impl AppService {
                 Some(url) => updates::download_checksum(&url, &network).await?,
                 None => None,
             };
-            let handle = self.inner.tasks.start(
+            let handle = self.inner.shell.tasks().start(
                 crate::tasks::TaskKind::CoreDownload,
                 format!(
                     "下载 {} {}",
@@ -4623,7 +4558,7 @@ impl AppService {
             self.recover_system_proxy();
         }
         self.spawn(async move {
-            service.inner.ops.wait_idle(&[OpKind::Proxy]).await;
+            service.inner.shell.ops().wait_idle(&[OpKind::Proxy]).await;
             if recovering && !service.inner.paths.proxy_snapshot().exists() {
                 *service.inner.recovery_note.write() =
                     Some("已恢复上次异常退出时的系统代理设置".into());
@@ -4650,7 +4585,7 @@ impl AppService {
                     && settings.proxy_resource_updates
                     && settings.update_proxy.as_str().is_empty()
                 {
-                    service.inner.ops.wait_idle(&[OpKind::Core]).await;
+                    service.inner.shell.ops().wait_idle(&[OpKind::Core]).await;
                 }
                 service.check_core_release(settings.core, false);
                 service.check_app_release(false);
@@ -4678,10 +4613,15 @@ impl AppService {
         if self.is_running() {
             return;
         }
-        let Some((op, ())) = self.inner.ops.try_acquire_if(&[OpKind::Core], &[], || {
-            self.inner.core_recovery.lock().cancel(false);
-            Some(())
-        }) else {
+        let Some((op, ())) = self
+            .inner
+            .shell
+            .ops()
+            .try_acquire_if(&[OpKind::Core], &[], || {
+                self.inner.core_recovery.lock().cancel(false);
+                Some(())
+            })
+        else {
             return;
         };
         let seq = self.inner.apply_seq.fetch_add(1, Ordering::SeqCst) + 1;
@@ -4794,10 +4734,15 @@ impl AppService {
         self.inner
             .mesh_takeover_requested
             .store(false, Ordering::Release);
-        let Some((op, ())) = self.inner.ops.try_acquire_if(&[OpKind::Core], &[], || {
-            self.inner.core_recovery.lock().cancel(false);
-            self.is_running().then_some(())
-        }) else {
+        let Some((op, ())) = self
+            .inner
+            .shell
+            .ops()
+            .try_acquire_if(&[OpKind::Core], &[], || {
+                self.inner.core_recovery.lock().cancel(false);
+                self.is_running().then_some(())
+            })
+        else {
             self.inner
                 .core_recovery
                 .lock()
@@ -4847,11 +4792,12 @@ impl AppService {
 
     /// Start or stop both proxy core and mesh networks from a single control.
     pub fn toggle_proxy_and_mesh(&self) {
-        if self
-            .inner
-            .ops
-            .any_of(&[OpKind::Core, OpKind::Mesh, OpKind::MeshExit, OpKind::Power])
-        {
+        if self.inner.shell.ops().any_of(&[
+            OpKind::Core,
+            OpKind::Mesh,
+            OpKind::MeshExit,
+            OpKind::Power,
+        ]) {
             return;
         }
         let core_running = self.is_running();
@@ -4897,7 +4843,7 @@ impl AppService {
             if !core_running && disconnect_providers.is_empty() {
                 return;
             }
-            let Some(power_op) = self.inner.ops.try_acquire_one(OpKind::Power) else {
+            let Some(power_op) = self.inner.shell.ops().try_acquire_one(OpKind::Power) else {
                 return;
             };
             if core_running {
@@ -4911,7 +4857,8 @@ impl AppService {
                     .await;
                 service
                     .inner
-                    .ops
+                    .shell
+                    .ops()
                     .wait_idle(&[OpKind::Core, OpKind::Mesh])
                     .await;
             });
@@ -4929,7 +4876,7 @@ impl AppService {
         if !plan.start_core && plan.mesh_profile_ids.is_empty() {
             return;
         }
-        let Some(power_op) = self.inner.ops.try_acquire_one(OpKind::Power) else {
+        let Some(power_op) = self.inner.shell.ops().try_acquire_one(OpKind::Power) else {
             return;
         };
         if plan.start_core {
@@ -4942,7 +4889,8 @@ impl AppService {
             service.connect_mesh_sequence(&mesh_ids).await;
             service
                 .inner
-                .ops
+                .shell
+                .ops()
                 .wait_idle(&[OpKind::Core, OpKind::Mesh])
                 .await;
         });
@@ -4962,11 +4910,12 @@ impl AppService {
         for item in items {
             // mesh_action has a shared operation gate; await each item rather than dropping the next request.
             self.inner
-                .ops
+                .shell
+                .ops()
                 .wait_idle(&[OpKind::Mesh, OpKind::Core])
                 .await;
             step(item);
-            self.inner.ops.wait_idle(&[OpKind::Mesh]).await;
+            self.inner.shell.ops().wait_idle(&[OpKind::Mesh]).await;
         }
     }
 
@@ -5263,7 +5212,7 @@ impl AppService {
     }
 
     pub fn validate_config(&self) {
-        let Some(op) = self.inner.ops.try_acquire_one(OpKind::Validate) else {
+        let Some(op) = self.inner.shell.ops().try_acquire_one(OpKind::Validate) else {
             return;
         };
         if let Err(err) = self.sync_model_settings(false) {
@@ -5417,18 +5366,18 @@ impl AppService {
             self.publish_health_views();
         }
         if saved.system_notifications != old.system_notifications {
-            if let Some(sender) = self.inner.notification_sender.read().as_ref() {
-                let _ = sender.send(NotificationEvent::Configure {
+            self.inner
+                .shell
+                .send_notification(NotificationEvent::Configure {
                     enabled: saved.system_notifications,
                     user_initiated: true,
                 });
-            }
         }
         if saved.autostart != old.autostart {
             let service = self.clone();
             let new_login_enabled = saved.login_enabled();
             let old_autostart = old.autostart;
-            let op = self.inner.ops.try_acquire_one(OpKind::Autostart);
+            let op = self.inner.shell.ops().try_acquire_one(OpKind::Autostart);
             self.spawn(async move {
                 let result = tokio::task::spawn_blocking(move || {
                     system::autostart::set_enabled(new_login_enabled)
@@ -6056,7 +6005,7 @@ impl AppService {
     /// Re-probes the helper in the background and updates the snapshot.
     pub fn refresh_helper_status(&self) {
         privilege::invalidate_status();
-        let doctor_op = self.inner.ops.track_shared(OpKind::Doctor);
+        let doctor_op = self.inner.shell.ops().track_shared(OpKind::Doctor);
         let service = self.clone();
         self.spawn(async move {
             let _doctor_op = doctor_op;
@@ -6123,7 +6072,8 @@ impl AppService {
             return None;
         }
         self.inner
-            .ops
+            .shell
+            .ops()
             .try_acquire_if(&[OpKind::Helper], &[], || {
                 (!self
                     .inner
@@ -6230,7 +6180,7 @@ impl AppService {
         restore_after: bool,
         action: fn() -> Result<String>,
     ) {
-        let Some(op) = self.inner.ops.try_acquire_one(OpKind::Helper) else {
+        let Some(op) = self.inner.shell.ops().try_acquire_one(OpKind::Helper) else {
             return;
         };
         let service = self.clone();
@@ -6412,7 +6362,7 @@ impl AppService {
         let state = self.inner.core.state();
         let pid = state.phase.is_alive().then_some(state.pid).flatten();
         let generation = self.inner.doctor_generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let doctor_op = self.inner.ops.track_shared(OpKind::Doctor);
+        let doctor_op = self.inner.shell.ops().track_shared(OpKind::Doctor);
         let service = self.clone();
         self.spawn(async move {
             let _doctor_op = doctor_op;
@@ -6597,7 +6547,7 @@ impl AppService {
     }
 
     pub fn install_core_update(&self, core: CoreKind) {
-        let Some(op) = self.inner.ops.try_acquire_one(OpKind::Install) else {
+        let Some(op) = self.inner.shell.ops().try_acquire_one(OpKind::Install) else {
             return;
         };
         let service = self.clone();
@@ -6642,7 +6592,7 @@ impl AppService {
                 LogLevel::Info,
                 format!("正在下载 {} {}…", core.display_name(), candidate.version),
             );
-            let handle = service.inner.tasks.start(
+            let handle = service.inner.shell.tasks().start(
                 crate::tasks::TaskKind::CoreDownload,
                 format!("下载 {} {}", core.display_name(), candidate.version),
                 "正在下载并校验…",
@@ -6714,10 +6664,15 @@ impl AppService {
         let busy_error = || Error::config("规则集正在使用，请在更新或内核操作完成后重试");
         let _lock = self
             .inner
-            .rule_set_lock
-            .try_lock()
-            .map_err(|_| busy_error())?;
-        if self.inner.ops.any_of(&[OpKind::RuleSets, OpKind::Core]) {
+            .shell
+            .try_lock_rule_sets()
+            .ok_or_else(busy_error)?;
+        if self
+            .inner
+            .shell
+            .ops()
+            .any_of(&[OpKind::RuleSets, OpKind::Core])
+        {
             return Err(busy_error());
         }
         let mut changed_tags = Vec::new();
@@ -6749,24 +6704,25 @@ impl AppService {
             );
             Ok(true)
         })? {
-            let mut updates = self.inner.rule_set_updates.write();
-            for tag in changed_tags {
-                if let Some(result) = updates.get_mut(&tag) {
-                    result.status = "cached".into();
-                    result.error = None;
+            self.inner.shell.with_rule_set_updates_mut(|updates| {
+                for tag in changed_tags {
+                    if let Some(result) = updates.get_mut(&tag) {
+                        result.status = "cached".into();
+                        result.error = None;
+                    }
                 }
-            }
+            });
         }
         Ok(())
     }
 
     pub fn sync_rule_sets(&self) {
-        let Some(op) = self.inner.ops.try_acquire_one(OpKind::RuleSets) else {
+        let Some(op) = self.inner.shell.ops().try_acquire_one(OpKind::RuleSets) else {
             return;
         };
         let service = self.clone();
         self.spawn(async move {
-            let _lock = service.inner.rule_set_lock.lock().await;
+            let _lock = service.inner.shell.lock_rule_sets().await;
             let sets = crate::adapters::downloadable_rule_sets(&service.model());
             let results = service.download_rule_sets(&sets).await;
             let updated = results.iter().filter(|r| r.status == "updated").count();
@@ -6919,7 +6875,12 @@ impl AppService {
     }
 
     pub fn export_recording(&self) {
-        let Some(_op) = self.inner.ops.try_acquire_one(OpKind::RecordingExport) else {
+        let Some(_op) = self
+            .inner
+            .shell
+            .ops()
+            .try_acquire_one(OpKind::RecordingExport)
+        else {
             return;
         };
         let recording = self.inner.recording.lock().clone();
@@ -7041,7 +7002,7 @@ impl AppService {
 
     /// Firewall shortcuts apply the saved rule immediately to the running core.
     pub fn block_connection_target(&self, target: DiagnosticTarget, kind: DiagnosticRuleKind) {
-        let Some(_op) = self.inner.ops.try_acquire_one(OpKind::FirewallRule) else {
+        let Some(_op) = self.inner.shell.ops().try_acquire_one(OpKind::FirewallRule) else {
             return;
         };
         let service = self.clone();
@@ -7113,7 +7074,12 @@ impl AppService {
         if !self.is_running() {
             return;
         }
-        let Some(_op) = self.inner.ops.try_acquire_one(OpKind::ConnectionsRefresh) else {
+        let Some(_op) = self
+            .inner
+            .shell
+            .ops()
+            .try_acquire_one(OpKind::ConnectionsRefresh)
+        else {
             return;
         };
         let service = self.clone();
@@ -7150,7 +7116,12 @@ impl AppService {
             self.toast(ToastLevel::Warning, "请先启动支持连接管理的 sing-box 内核");
             return;
         }
-        let Some(_op) = self.inner.ops.try_acquire_one(OpKind::ConnectionClose) else {
+        let Some(_op) = self
+            .inner
+            .shell
+            .ops()
+            .try_acquire_one(OpKind::ConnectionClose)
+        else {
             return;
         };
         let service = self.clone();
@@ -7206,7 +7177,8 @@ impl AppService {
         }
         let Some(op) = self
             .inner
-            .ops
+            .shell
+            .ops()
             .try_acquire(&[OpKind::Mesh, OpKind::MeshForward])
         else {
             return Err(Error::other("正在处理组网操作，请稍后重试"));
@@ -7376,7 +7348,7 @@ impl AppService {
         value: String,
         provider: Option<crate::mesh::MeshProvider>,
     ) {
-        let Some(op) = self.inner.ops.try_acquire_one(OpKind::Mesh) else {
+        let Some(op) = self.inner.shell.ops().try_acquire_one(OpKind::Mesh) else {
             return;
         };
         let service = self.clone();
@@ -7620,7 +7592,7 @@ impl AppService {
         // During automatic replacement the old child can briefly be Stopped.
         // A user stop in that interval must also cancel the incoming child.
         let claimed = (automatic && previous != plan)
-            .then(|| self.inner.ops.try_acquire_one(OpKind::Core))
+            .then(|| self.inner.shell.ops().try_acquire_one(OpKind::Core))
             .flatten();
         let result = self.apply_mesh_plan(plan.clone()).await;
         drop(claimed);
@@ -7664,7 +7636,7 @@ impl AppService {
                 if inner.shutting_down.load(Ordering::Acquire) {
                     break;
                 }
-                let taildrop_active = inner.tasks.snapshot().iter().any(|t| {
+                let taildrop_active = inner.shell.tasks().snapshot().iter().any(|t| {
                     t.is_active()
                         && matches!(
                             t.kind,
@@ -7721,10 +7693,11 @@ impl AppService {
                                     .is_ok_and(|profile| profile.auto_reconnect)
                             })
                         && !service.is_running()
-                        && !service
-                            .inner
-                            .ops
-                            .any_of(&[OpKind::Core, OpKind::Mesh, OpKind::Helper])
+                        && !service.inner.shell.ops().any_of(&[
+                            OpKind::Core,
+                            OpKind::Mesh,
+                            OpKind::Helper,
+                        ])
                         && service.helper_status().running
                     {
                         service.start_core();
@@ -7751,7 +7724,11 @@ impl AppService {
                 }
                 if (wake.settled || taildrop_active || tick.is_multiple_of(2))
                     && !wake.recovering
-                    && !service.inner.ops.any_of(&[OpKind::Core, OpKind::Helper])
+                    && !service
+                        .inner
+                        .shell
+                        .ops()
+                        .any_of(&[OpKind::Core, OpKind::Helper])
                     && !inner.shutting_down.load(Ordering::Acquire)
                     && let Ok(_guard) = inner.mesh.operation.try_lock()
                 {
@@ -7915,7 +7892,7 @@ impl AppService {
         self.inner.mesh_trust.close();
         self.inner.vpn_monitor.lock().stop();
         self.inner.vpn_endpoints.write().clear();
-        self.inner.mcp.stop_owner();
+        self.inner.shell.mcp().stop_owner();
         self.inner.tailremote_bridges.clear_all();
         self.inner.mesh_reconnect.lock().close();
         self.inner.core_recovery.lock().cancel(false);
@@ -8050,7 +8027,7 @@ impl AppService {
     }
 
     pub fn probe_nat(&self) {
-        let Some(_op) = self.inner.ops.try_acquire_one(OpKind::Stun) else {
+        let Some(_op) = self.inner.shell.ops().try_acquire_one(OpKind::Stun) else {
             return;
         };
         let service = self.clone();
@@ -9007,33 +8984,6 @@ ZmFrZQ==
     }
 
     #[test]
-    fn in_app_toasts_deduplicate_identical_messages_and_touch_refreshes_expiry() {
-        let (service, _dir) = service();
-        service.toast(ToastLevel::Warning, "same warning");
-        let first_id = service.active_toasts().last().unwrap().id;
-        service.toast(ToastLevel::Warning, "same warning");
-        let active = service.active_toasts();
-        assert_eq!(
-            active
-                .iter()
-                .filter(|t| t.message == "same warning")
-                .count(),
-            1
-        );
-        assert!(active.last().unwrap().id > first_id);
-
-        // Touching refreshes timestamps of active in-app toasts (hover pause).
-        {
-            let mut guard = service.inner.toasts.lock();
-            guard.last_mut().unwrap().at = now_unix() - (TOAST_TTL_SECS - 1);
-        }
-        let before = service.inner.toasts.lock().last().unwrap().at;
-        service.touch_toasts();
-        let after = service.inner.toasts.lock().last().unwrap().at;
-        assert!(after >= before);
-    }
-
-    #[test]
     fn mesh_startup_selection_saves_with_forms_and_keeps_providers_independent() {
         use crate::mesh::{MeshProfile, MeshProvider, MeshSecret};
         let (service, _dir) = service();
@@ -9165,37 +9115,9 @@ ZmFrZQ==
         }
         assert!(!service.settings().system_proxy);
         assert!(service.settings().tun_enabled);
-        let before = service.inner.toast_seq.load(Ordering::SeqCst);
+        let before = service.inner.shell.toast_seq_value();
         service.run_startup_actions();
-        assert_eq!(service.inner.toast_seq.load(Ordering::SeqCst), before);
-    }
-
-    #[test]
-    fn notification_controls_survive_pending_delivery_and_disabled_startup() {
-        let (service, _dir) = service();
-        service.edit_settings(|settings| settings.system_notifications = false);
-        let receiver = service.subscribe_notifications();
-        assert!(matches!(
-            receiver.try_recv().unwrap(),
-            NotificationEvent::Configure {
-                enabled: false,
-                user_initiated: false
-            }
-        ));
-        service.edit_settings(|settings| settings.system_notifications = true);
-        for index in 0..40 {
-            service.notify(ToastLevel::Info, format!("fixture {index}"));
-        }
-        service.edit_settings(|settings| settings.system_notifications = false);
-        let events: Vec<_> = receiver.try_iter().collect();
-        assert_eq!(events.len(), 42);
-        assert!(matches!(
-            events.last().unwrap(),
-            NotificationEvent::Configure {
-                enabled: false,
-                user_initiated: true
-            }
-        ));
+        assert_eq!(service.inner.shell.toast_seq_value(), before);
     }
 
     #[test]
@@ -11690,7 +11612,7 @@ proxy-groups:
         let model = service.model();
         let settings = service.settings();
         service.inner.rt.block_on(async {
-            let _manual_download = service.inner.rule_set_lock.lock().await;
+            let _manual_download = service.inner.shell.lock_rule_sets().await;
             tokio::time::timeout(
                 std::time::Duration::from_secs(1),
                 service.ensure_rule_sets(&model, &settings),

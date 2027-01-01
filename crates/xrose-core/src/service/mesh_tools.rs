@@ -509,7 +509,7 @@ impl AppService {
         port: u16,
         remember: bool,
     ) {
-        let Some(_op) = self.inner.ops.try_acquire_one(OpKind::MeshSsh) else {
+        let Some(_op) = self.inner.shell.ops().try_acquire_one(OpKind::MeshSsh) else {
             return;
         };
         let approved = Instant::now();
@@ -546,7 +546,7 @@ impl AppService {
     }
 
     pub fn refresh_tailremote(&self) {
-        let Some(_op) = self.inner.ops.try_acquire_one(OpKind::TailRemote) else {
+        let Some(_op) = self.inner.shell.ops().try_acquire_one(OpKind::TailRemote) else {
             return;
         };
         let service = self.clone();
@@ -559,13 +559,13 @@ impl AppService {
     }
 
     pub fn install_tailremote(&self) {
-        let Some(_op) = self.inner.ops.try_acquire_one(OpKind::TailRemote) else {
+        let Some(_op) = self.inner.shell.ops().try_acquire_one(OpKind::TailRemote) else {
             return;
         };
         let service = self.clone();
         self.spawn(async move {
             let _op = _op;
-            let handle = service.inner.tasks.start(
+            let handle = service.inner.shell.tasks().start(
                 TaskKind::TailRemoteDownload,
                 format!("下载 TailRemote ({})", crate::tailremote::VERSION),
                 "准备下载并校验 SHA-256…",
@@ -604,7 +604,7 @@ impl AppService {
     }
 
     pub fn uninstall_tailremote(&self) {
-        let Some(_op) = self.inner.ops.try_acquire_one(OpKind::TailRemote) else {
+        let Some(_op) = self.inner.shell.ops().try_acquire_one(OpKind::TailRemote) else {
             return;
         };
         let service = self.clone();
@@ -630,7 +630,7 @@ impl AppService {
     }
 
     pub fn start_tailremote(&self) {
-        let Some(_op) = self.inner.ops.try_acquire_one(OpKind::TailRemote) else {
+        let Some(_op) = self.inner.shell.ops().try_acquire_one(OpKind::TailRemote) else {
             return;
         };
         let service = self.clone();
@@ -651,7 +651,7 @@ impl AppService {
     }
 
     pub fn stop_tailremote(&self) {
-        let Some(_op) = self.inner.ops.try_acquire_one(OpKind::TailRemote) else {
+        let Some(_op) = self.inner.shell.ops().try_acquire_one(OpKind::TailRemote) else {
             return;
         };
         let service = self.clone();
@@ -685,7 +685,7 @@ impl AppService {
     }
 
     pub fn mesh_open_remote_desktop(&self, target: MeshLaunchTarget) {
-        let Some(_op) = self.inner.ops.try_acquire_one(OpKind::MeshDesktop) else {
+        let Some(_op) = self.inner.shell.ops().try_acquire_one(OpKind::MeshDesktop) else {
             return;
         };
         let approved = Instant::now();

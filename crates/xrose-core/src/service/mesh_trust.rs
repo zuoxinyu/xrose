@@ -405,7 +405,7 @@ impl AppService {
         op_kind: OpKind,
         run: impl FnOnce(Self) -> F + Send + 'static,
     ) {
-        let Some(op) = self.inner.ops.try_acquire_one(op_kind) else {
+        let Some(op) = self.inner.shell.ops().try_acquire_one(op_kind) else {
             return;
         };
         let service = self.clone();

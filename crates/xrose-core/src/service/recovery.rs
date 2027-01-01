@@ -118,7 +118,7 @@ impl AppService {
         } else {
             0
         };
-        let Some((op, (target, attempt))) = self.inner.ops.try_acquire_if(
+        let Some((op, (target, attempt))) = self.inner.shell.ops().try_acquire_if(
             &[OpKind::Core],
             &[
                 OpKind::Helper,

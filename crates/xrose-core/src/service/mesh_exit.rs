@@ -154,7 +154,8 @@ impl AppService {
         }
         let Some(op) = self
             .inner
-            .ops
+            .shell
+            .ops()
             .try_acquire(&[OpKind::Mesh, OpKind::MeshExit])
         else {
             self.toast(
@@ -231,10 +232,11 @@ impl AppService {
     }
 
     pub fn select_mesh_exit(&self, profile_id: String, peer_id: String, group_id: String) {
-        let Some(op) = self
-            .inner
-            .ops
-            .try_acquire(&[OpKind::Mesh, OpKind::MeshExit, OpKind::Core])
+        let Some(op) =
+            self.inner
+                .shell
+                .ops()
+                .try_acquire(&[OpKind::Mesh, OpKind::MeshExit, OpKind::Core])
         else {
             return;
         };

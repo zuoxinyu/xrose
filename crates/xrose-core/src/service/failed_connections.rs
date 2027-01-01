@@ -117,7 +117,7 @@ impl AppService {
         kind: DiagnosticRuleKind,
         action: RouteAction,
     ) {
-        let Some(_op) = self.inner.ops.try_acquire_one(OpKind::FailedRule) else {
+        let Some(_op) = self.inner.shell.ops().try_acquire_one(OpKind::FailedRule) else {
             return;
         };
         let service = self.clone();
@@ -157,7 +157,7 @@ impl AppService {
         action: RouteAction,
         immediate_reload: bool,
     ) {
-        let Some(_op) = self.inner.ops.try_acquire_one(OpKind::FailedRule) else {
+        let Some(_op) = self.inner.shell.ops().try_acquire_one(OpKind::FailedRule) else {
             return;
         };
         let service = self.clone();

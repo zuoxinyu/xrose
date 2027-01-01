@@ -46,13 +46,13 @@ fn file_list_summary(names: &[String]) -> String {
 
 impl AppService {
     pub fn cancel_task(&self, id: &str) {
-        if self.inner.tasks.cancel(id) {
+        if self.inner.shell.tasks().cancel(id) {
             self.toast(ToastLevel::Info, "已请求取消后台任务");
         }
     }
 
     pub fn clear_finished_tasks(&self) {
-        self.inner.tasks.clear_finished();
+        self.inner.shell.tasks().clear_finished();
     }
 
     pub fn open_path(&self, path: &str) {
@@ -91,7 +91,7 @@ impl AppService {
             return Vec::new();
         }
         let total = sets.len() as u32;
-        let handle = self.inner.tasks.start(
+        let handle = self.inner.shell.tasks().start(
             TaskKind::RuleSetUpdate,
             format!("更新规则集（0/{total}）"),
             "准备连接…",
@@ -104,10 +104,9 @@ impl AppService {
             &self.resource_network(),
             &cancel,
             |result| {
-                self.inner
-                    .rule_set_updates
-                    .write()
-                    .insert(result.tag.clone(), result.clone());
+                self.inner.shell.with_rule_set_updates_mut(|updates| {
+                    updates.insert(result.tag.clone(), result.clone());
+                });
             },
             |done, total_items, tag, bytes_done, bytes_total, speed| {
                 handle.set_title(format!("更新规则集（{done}/{total_items}）"));
@@ -154,7 +153,7 @@ impl AppService {
             return Ok(());
         }
         let total = missing.len() as u32;
-        let handle = self.inner.tasks.start(
+        let handle = self.inner.shell.tasks().start(
             TaskKind::GeoDownload,
             format!("下载 Xray 地理数据（0/{total}）"),
             missing.join(", "),
@@ -191,7 +190,7 @@ impl AppService {
     }
 
     pub(super) async fn install_tailscale_component_task(&self) -> Result<()> {
-        let handle = self.inner.tasks.start(
+        let handle = self.inner.shell.tasks().start(
             TaskKind::MeshComponentDownload,
             format!(
                 "下载 Tailscale 组件 ({})",
@@ -243,7 +242,7 @@ impl AppService {
             return Ok(());
         }
         let target = crate::mesh::driver::archive_path(&self.inner.paths);
-        let handle = self.inner.tasks.start(
+        let handle = self.inner.shell.tasks().start(
             TaskKind::MeshComponentDownload,
             "下载 Wintun 虚拟网卡驱动",
             target
@@ -395,7 +394,7 @@ impl AppService {
         let cancel_service = self.clone();
         let cancel_profile = profile_id.to_owned();
         let cancel_transfer = transfer_id.clone();
-        self.inner.tasks.upsert_external(
+        self.inner.shell.tasks().upsert_external(
             BackgroundTask {
                 id: task_id.clone(),
                 kind: TaskKind::TaildropSend,
@@ -435,7 +434,7 @@ impl AppService {
             };
             if let Err(err) = result {
                 let msg = err.to_string();
-                service.inner.tasks.upsert_external(
+                service.inner.shell.tasks().upsert_external(
                     BackgroundTask {
                         id: task_id,
                         kind: TaskKind::TaildropSend,
@@ -542,7 +541,7 @@ impl AppService {
                 .collect();
             for (k, task_id, sender_name, size, last_bytes) in interrupted {
                 tracker.active_receiving.remove(&k);
-                self.inner.tasks.upsert_external(
+                self.inner.shell.tasks().upsert_external(
                     BackgroundTask {
                         id: task_id,
                         kind: TaskKind::TaildropReceive,
@@ -613,7 +612,7 @@ impl AppService {
                         .taildrop_dir
                         .as_ref()
                         .map(|dir| TaskAction::OpenDir { path: dir.clone() });
-                    self.inner.tasks.upsert_external(
+                    self.inner.shell.tasks().upsert_external(
                         BackgroundTask {
                             id: task_id,
                             kind: TaskKind::TaildropReceive,
@@ -681,7 +680,7 @@ impl AppService {
                 let cancel_profile = profile_id.clone();
                 let cancel_sender = rec.sender_id.clone();
                 let cancel_name = rec.name.clone();
-                self.inner.tasks.upsert_external(
+                self.inner.shell.tasks().upsert_external(
                     BackgroundTask {
                         id: task_id,
                         kind: TaskKind::TaildropReceive,
@@ -720,11 +719,12 @@ impl AppService {
                 if let Some(prev) = tracker.active_receiving.remove(&k) {
                     let was_canceled = self
                         .inner
-                        .tasks
+                        .shell
+                        .tasks()
                         .get(&prev.task_id)
                         .is_some_and(|t| t.phase == TaskPhase::Canceled);
                     if !was_canceled {
-                        self.inner.tasks.upsert_external(
+                        self.inner.shell.tasks().upsert_external(
                             BackgroundTask {
                                 id: prev.task_id,
                                 kind: TaskKind::TaildropReceive,
@@ -854,7 +854,7 @@ impl AppService {
                     TaskPhase::Completed => total_items,
                     _ => send.current_file_index.min(total_items),
                 };
-                self.inner.tasks.upsert_external(
+                self.inner.shell.tasks().upsert_external(
                     BackgroundTask {
                         id: task_id,
                         kind: TaskKind::TaildropSend,

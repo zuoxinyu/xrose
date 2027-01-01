@@ -196,7 +196,7 @@ impl AppService {
         bool,
         OpGuard,
     )> {
-        if self.inner.ops.any_of(&[
+        if self.inner.shell.ops().any_of(&[
             OpKind::Core,
             OpKind::Mesh,
             OpKind::Latency,
@@ -238,10 +238,11 @@ impl AppService {
             }
         };
         let subkeys: Vec<OpKind> = targets.iter().map(|(t, _)| subkey(t.key())).collect();
-        let op = self
-            .inner
-            .ops
-            .try_acquire_probe(kind, &[OpKind::Core, OpKind::Mesh], subkeys)?;
+        let op = self.inner.shell.ops().try_acquire_probe(
+            kind,
+            &[OpKind::Core, OpKind::Mesh],
+            subkeys,
+        )?;
         Some((targets, core, binary, bypass_tun, op))
     }
 

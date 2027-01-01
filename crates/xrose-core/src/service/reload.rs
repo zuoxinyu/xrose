@@ -152,22 +152,25 @@ impl AppService {
     /// edit starts a new debounce period even while the operation is in flight.
     pub(super) fn claim_config_apply(&self, automatic: bool) -> Option<(OpGuard, u64)> {
         let settings = self.settings();
-        self.inner.ops.try_acquire_if(&[OpKind::Core], &[], || {
-            let mut reload = self.inner.reload.lock();
-            if automatic
-                && (!(settings.hot_reload || reload.force_immediate)
-                    || self.inner.network_recovering.load(Ordering::Acquire)
-                    || !self.is_running()
-                    || !reload.ready(Instant::now()))
-            {
-                return None;
-            }
-            reload.due = None;
-            reload.force_immediate = false;
-            let seq = self.inner.apply_seq.fetch_add(1, Ordering::SeqCst) + 1;
-            reload.target_seq = seq;
-            Some(seq)
-        })
+        self.inner
+            .shell
+            .ops()
+            .try_acquire_if(&[OpKind::Core], &[], || {
+                let mut reload = self.inner.reload.lock();
+                if automatic
+                    && (!(settings.hot_reload || reload.force_immediate)
+                        || self.inner.network_recovering.load(Ordering::Acquire)
+                        || !self.is_running()
+                        || !reload.ready(Instant::now()))
+                {
+                    return None;
+                }
+                reload.due = None;
+                reload.force_immediate = false;
+                let seq = self.inner.apply_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                reload.target_seq = seq;
+                Some(seq)
+            })
     }
 
     pub(super) fn publish_apply_receipt(&self, receipt: ApplyReceipt) {

@@ -51,7 +51,12 @@ impl AppService {
     }
 
     pub fn set_traffic_statistics_enabled(&self, enabled: bool) {
-        let Some(op) = self.inner.ops.try_acquire_one(OpKind::TrafficSetting) else {
+        let Some(op) = self
+            .inner
+            .shell
+            .ops()
+            .try_acquire_one(OpKind::TrafficSetting)
+        else {
             return;
         };
         let service = self.clone();
@@ -101,7 +106,7 @@ impl AppService {
             current.loading = current.range_start.is_none();
             current.query_error = None;
         }
-        let _query_op = self.inner.ops.track_shared(OpKind::TrafficQuery);
+        let _query_op = self.inner.shell.ops().track_shared(OpKind::TrafficQuery);
         let service = self.clone();
         self.spawn(async move {
             let _query_op = _query_op;
@@ -169,7 +174,7 @@ impl AppService {
     }
 
     pub fn clear_traffic_statistics(&self) {
-        let Some(op) = self.inner.ops.try_acquire_one(OpKind::TrafficClear) else {
+        let Some(op) = self.inner.shell.ops().try_acquire_one(OpKind::TrafficClear) else {
             return;
         };
         // Invalidate requests already in flight before waiting for the writer.

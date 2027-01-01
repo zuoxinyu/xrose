@@ -68,7 +68,12 @@ impl AppService {
     }
 
     pub fn refresh_network_report(&self) {
-        let Some(_op) = self.inner.ops.try_acquire_one(OpKind::NetworkReport) else {
+        let Some(_op) = self
+            .inner
+            .shell
+            .ops()
+            .try_acquire_one(OpKind::NetworkReport)
+        else {
             return;
         };
         self.refresh_doctor();
@@ -90,7 +95,7 @@ impl AppService {
                 "DNS 对比需要域名，请在链路测试中输入域名或网址",
             ));
         }
-        let Some(_op) = self.inner.ops.try_acquire_one(OpKind::DnsProbe) else {
+        let Some(_op) = self.inner.shell.ops().try_acquire_one(OpKind::DnsProbe) else {
             return Ok(());
         };
         *self.inner.dns_comparison.write() = None;

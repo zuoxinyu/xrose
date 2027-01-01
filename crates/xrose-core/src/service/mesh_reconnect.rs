@@ -306,7 +306,7 @@ impl AppService {
         if !helper.running || helper.needs_update {
             return;
         }
-        let Some(op) = self.inner.ops.try_acquire_blocked(
+        let Some(op) = self.inner.shell.ops().try_acquire_blocked(
             &[OpKind::Mesh],
             &[
                 OpKind::Helper,

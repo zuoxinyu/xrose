@@ -161,7 +161,7 @@ impl AppService {
                 .inner
                 .mesh_trust
                 .contact(Some(&profile), |_, d| d.peer == peer)?;
-            let task = service.inner.tasks.start(
+            let task = service.inner.shell.tasks().start(
                 TaskKind::TaildropSend,
                 "受控文件发送",
                 "正在核对设备…",
@@ -400,7 +400,7 @@ impl AppService {
         })
         .await
         .map_err(|_| denied())??;
-        let task = self.inner.tasks.start(
+        let task = self.inner.shell.tasks().start(
             TaskKind::TaildropReceive,
             "受控文件接收",
             "正在暂存文件…",
