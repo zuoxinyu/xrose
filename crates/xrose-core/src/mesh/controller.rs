@@ -175,6 +175,8 @@ pub struct MeshController {
     helper_executable: RwLock<Option<String>>,
     exit_bridges: RwLock<std::collections::BTreeMap<String, super::ExitBridge>>,
     installed: RwLock<bool>,
+    #[cfg(test)]
+    trust_test_session: std::sync::atomic::AtomicBool,
     pub operation: tokio::sync::Mutex<()>,
 }
 impl MeshController {
@@ -199,6 +201,8 @@ impl MeshController {
             helper_executable: Default::default(),
             exit_bridges: Default::default(),
             installed: RwLock::new(installed),
+            #[cfg(test)]
+            trust_test_session: std::sync::atomic::AtomicBool::new(false),
             operation: tokio::sync::Mutex::new(()),
         })
     }
@@ -766,6 +770,8 @@ impl MeshController {
 
     #[cfg(test)]
     pub(crate) fn set_trust_test_session(&self, view: MeshRuntimeView, generation: u64) {
+        self.trust_test_session
+            .store(true, std::sync::atomic::Ordering::Release);
         let mut networks = self.networks.write();
         networks.retain(|net| net.provider != view.provider);
         let mut discovery = self.discovery.write();
@@ -844,6 +850,13 @@ impl MeshController {
     }
     /// Query this exact session even if the last cached status was terminal.
     pub(crate) async fn poll_status(&self) -> Result<()> {
+        #[cfg(test)]
+        if self
+            .trust_test_session
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Ok(());
+        }
         self.send(MeshCommand::Status)
             .await
             .inspect_err(|_| self.suspend_discovery())

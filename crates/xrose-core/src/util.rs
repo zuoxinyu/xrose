@@ -41,7 +41,7 @@ pub fn atomic_write(path: &Path, contents: &[u8]) -> Result<()> {
         f.flush().map_err(|e| io_context(&tmp, e))?;
         f.sync_all().ok();
     }
-    fs::rename(&tmp, path).map_err(|e| io_context(path, e))?;
+    replace_file_with_retry(&tmp, path).map_err(|e| io_context(path, e))?;
     Ok(())
 }
 
@@ -55,8 +55,55 @@ pub fn atomic_write_private(path: &Path, contents: &[u8]) -> Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(parent).map_err(|e| io_context(parent, e))?;
     file.write_all(contents).map_err(|e| io_context(path, e))?;
     file.as_file().sync_all().map_err(|e| io_context(path, e))?;
-    file.persist(path).map_err(|e| io_context(path, e.error))?;
+    persist_tempfile_with_retry(file, path).map_err(|e| io_context(path, e))?;
     Ok(())
+}
+
+#[cfg(windows)]
+fn is_transient_replace_error(err: &std::io::Error) -> bool {
+    // Windows Defender / Search Indexer briefly holds handles on newly synced
+    // or replaced files, causing MoveFileExW / rename to return ACCESS_DENIED
+    // (5) or SHARING_VIOLATION (32).
+    matches!(err.raw_os_error(), Some(5 | 32))
+}
+
+#[cfg(windows)]
+const WINDOWS_REPLACE_RETRY_DELAYS_MS: [u64; 8] = [5, 10, 15, 25, 40, 60, 80, 100];
+
+fn replace_file_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        for delay_ms in WINDOWS_REPLACE_RETRY_DELAYS_MS {
+            match fs::rename(from, to) {
+                Ok(()) => return Ok(()),
+                Err(err) if is_transient_replace_error(&err) => {
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+    fs::rename(from, to)
+}
+
+fn persist_tempfile_with_retry(
+    mut file: tempfile::NamedTempFile,
+    path: &Path,
+) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        for delay_ms in WINDOWS_REPLACE_RETRY_DELAYS_MS {
+            match file.persist(path) {
+                Ok(_) => return Ok(()),
+                Err(err) if is_transient_replace_error(&err.error) => {
+                    file = err.file;
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                }
+                Err(err) => return Err(err.error),
+            }
+        }
+    }
+    file.persist(path).map(|_| ()).map_err(|e| e.error)
 }
 
 pub fn atomic_write_json<T: serde::Serialize>(path: &Path, value: &T) -> Result<()> {
