@@ -40,11 +40,13 @@ impl AppService {
     /// Called after settings have been saved, including general settings updates.
     pub(super) fn statistics_setting_changed(&self, enabled: bool) {
         self.inner
-            .statistics
+            .telemetry
+            .statistics()
             .generation
             .fetch_add(1, Ordering::SeqCst);
         self.inner
-            .statistics
+            .telemetry
+            .statistics()
             .data
             .lock()
             .rebase(enabled, CoreEpoch::from_state(&self.inner.core.state()));
@@ -61,7 +63,7 @@ impl AppService {
         };
         let service = self.clone();
         self.spawn(async move {
-            let _guard = service.inner.statistics.operation.lock().await;
+            let _guard = service.inner.telemetry.statistics().operation.lock().await;
             let save = service.clone();
             let result = tokio::task::spawn_blocking(move || {
                 save.try_edit_settings(|settings| {
@@ -80,7 +82,14 @@ impl AppService {
                 ),
             }
             drop(_guard);
-            let query = service.inner.statistics.view.read().query.clone();
+            let query = service
+                .inner
+                .telemetry
+                .statistics()
+                .view
+                .read()
+                .query
+                .clone();
             service.query_traffic_statistics(query);
             drop(op);
         });
@@ -89,12 +98,13 @@ impl AppService {
     pub fn query_traffic_statistics(&self, query: TrafficQuery) {
         let generation = self
             .inner
-            .statistics
+            .telemetry
+            .statistics()
             .query_generation
             .fetch_add(1, Ordering::SeqCst)
             + 1;
         {
-            let mut view = self.inner.statistics.view.write();
+            let mut view = self.inner.telemetry.statistics().view.write();
             let current = Arc::make_mut(&mut view);
             if current.query != query {
                 *current = TrafficStatisticsView {
@@ -110,18 +120,19 @@ impl AppService {
         let service = self.clone();
         self.spawn(async move {
             let _query_op = _query_op;
-            let _guard = service.inner.statistics.operation.lock().await;
+            let _guard = service.inner.telemetry.statistics().operation.lock().await;
             if generation
                 != service
                     .inner
-                    .statistics
+                    .telemetry
+                    .statistics()
                     .query_generation
                     .load(Ordering::SeqCst)
             {
                 return;
             }
             let (session, pending, save_error, collection_error) = {
-                let data = service.inner.statistics.data.lock();
+                let data = service.inner.telemetry.statistics().data.lock();
                 (
                     data.session.clone(),
                     data.buckets.values().cloned().collect::<Vec<_>>(),
@@ -151,13 +162,14 @@ impl AppService {
             if generation
                 != service
                     .inner
-                    .statistics
+                    .telemetry
+                    .statistics()
                     .query_generation
                     .load(Ordering::SeqCst)
             {
                 return;
             }
-            let mut view = service.inner.statistics.view.write();
+            let mut view = service.inner.telemetry.statistics().view.write();
             match result {
                 Ok(Ok(mut result)) => {
                     result.save_error = save_error;
@@ -179,16 +191,18 @@ impl AppService {
         };
         // Invalidate requests already in flight before waiting for the writer.
         self.inner
-            .statistics
+            .telemetry
+            .statistics()
             .generation
             .fetch_add(1, Ordering::SeqCst);
         self.inner
-            .statistics
+            .telemetry
+            .statistics()
             .query_generation
             .fetch_add(1, Ordering::SeqCst);
         let service = self.clone();
         self.spawn(async move {
-            let _guard = service.inner.statistics.operation.lock().await;
+            let _guard = service.inner.telemetry.statistics().operation.lock().await;
             let store = service.inner.store.clone();
             let result =
                 tokio::task::spawn_blocking(move || store.clear_traffic_statistics()).await;
@@ -196,12 +210,14 @@ impl AppService {
                 Ok(Ok(())) => {
                     service
                         .inner
-                        .statistics
+                        .telemetry
+                        .statistics()
                         .generation
                         .fetch_add(1, Ordering::SeqCst);
                     service
                         .inner
-                        .statistics
+                        .telemetry
+                        .statistics()
                         .data
                         .lock()
                         .clear(CoreEpoch::from_state(&service.inner.core.state()));
@@ -209,7 +225,14 @@ impl AppService {
                 _ => service.toast(ToastLevel::Error, "清空统计失败，请检查数据库权限后重试"),
             }
             drop(_guard);
-            let query = service.inner.statistics.view.read().query.clone();
+            let query = service
+                .inner
+                .telemetry
+                .statistics()
+                .view
+                .read()
+                .query
+                .clone();
             service.query_traffic_statistics(query);
             drop(op);
         });
@@ -231,7 +254,7 @@ impl AppService {
             }
         }
         let (session, started, records) = {
-            let data = self.inner.statistics.data.lock();
+            let data = self.inner.telemetry.statistics().data.lock();
             (
                 data.session.clone(),
                 data.started_at,
@@ -249,7 +272,7 @@ impl AppService {
             store.write_traffic_statistics(&session, started, &records)
         })
         .await;
-        let mut data = self.inner.statistics.data.lock();
+        let mut data = self.inner.telemetry.statistics().data.lock();
         match result {
             Ok(Ok(())) => {
                 data.dirty.clear();
@@ -260,12 +283,13 @@ impl AppService {
                     Some("统计尚未保存，正在重试；请检查磁盘空间和数据目录权限".into());
             }
         }
-        Arc::make_mut(&mut self.inner.statistics.view.write()).save_error = data.save_error.clone();
-        *self.inner.statistics.last_flush.lock() = std::time::Instant::now();
+        Arc::make_mut(&mut self.inner.telemetry.statistics().view.write()).save_error =
+            data.save_error.clone();
+        *self.inner.telemetry.statistics().last_flush.lock() = std::time::Instant::now();
     }
 
     pub(super) async fn flush_traffic_statistics(&self) {
-        let _guard = self.inner.statistics.operation.lock().await;
+        let _guard = self.inner.telemetry.statistics().operation.lock().await;
         self.flush_statistics_locked().await;
     }
 
@@ -280,7 +304,7 @@ impl AppService {
 
     /// Serialize manual refreshes and monitor ticks against the same counter baselines.
     pub(super) async fn poll_traffic_statistics(&self) {
-        let _guard = self.inner.statistics.operation.lock().await;
+        let _guard = self.inner.telemetry.statistics().operation.lock().await;
         let state = self.inner.core.state();
         let Some(epoch) = CoreEpoch::from_state(&state) else {
             return;
@@ -288,9 +312,20 @@ impl AppService {
         let Some((model, settings, inbound_tags)) = self.inner.core.statistics_context() else {
             return;
         };
-        let generation = self.inner.statistics.generation.load(Ordering::SeqCst);
+        let generation = self
+            .inner
+            .telemetry
+            .statistics()
+            .generation
+            .load(Ordering::SeqCst);
         let valid = || {
-            generation == self.inner.statistics.generation.load(Ordering::SeqCst)
+            generation
+                == self
+                    .inner
+                    .telemetry
+                    .statistics()
+                    .generation
+                    .load(Ordering::SeqCst)
                 && CoreEpoch::from_state(&self.inner.core.state()).as_ref() == Some(&epoch)
         };
         let at = crate::util::now_unix;
@@ -298,16 +333,14 @@ impl AppService {
             match ClashClient::new(settings.api_port, "").connections().await {
                 Ok(response) if valid() => {
                     self.inner
-                        .traffic
+                        .telemetry
+                        .sample_traffic(response.upload_total, response.download_total);
+                    self.inner
+                        .telemetry
+                        .statistics()
+                        .data
                         .lock()
-                        .sample(response.upload_total, response.download_total);
-                    self.inner.statistics.data.lock().observe_singbox(
-                        epoch.clone(),
-                        &model,
-                        &response,
-                        stats::today(),
-                        at(),
-                    );
+                        .observe_singbox(epoch.clone(), &model, &response, stats::today(), at());
                     self.update_connections(Some(epoch.clone()), response.connections);
                     true
                 }
@@ -321,9 +354,8 @@ impl AppService {
                 Ok(traffic) if valid() => {
                     let sampled = self
                         .inner
-                        .traffic
-                        .lock()
-                        .sample(traffic.uplink, traffic.downlink);
+                        .telemetry
+                        .sample_traffic(traffic.uplink, traffic.downlink);
                     if model.work_mode == crate::model::WorkMode::Proxy {
                         if let Some(node_id) = model
                             .default_group_id()
@@ -339,7 +371,7 @@ impl AppService {
                             });
                         }
                     }
-                    self.inner.statistics.data.lock().observe_xray(
+                    self.inner.telemetry.statistics().data.lock().observe_xray(
                         epoch.clone(),
                         &model,
                         &traffic,
@@ -356,14 +388,22 @@ impl AppService {
             false
         };
         if valid() {
-            let mut data = self.inner.statistics.data.lock();
+            let mut data = self.inner.telemetry.statistics().data.lock();
             if !success && data.enabled {
                 data.mark_collection_gap();
             }
-            Arc::make_mut(&mut self.inner.statistics.view.write()).collection_error =
+            Arc::make_mut(&mut self.inner.telemetry.statistics().view.write()).collection_error =
                 data.collection_error;
         }
-        if self.inner.statistics.last_flush.lock().elapsed() >= std::time::Duration::from_secs(10) {
+        if self
+            .inner
+            .telemetry
+            .statistics()
+            .last_flush
+            .lock()
+            .elapsed()
+            >= std::time::Duration::from_secs(10)
+        {
             self.flush_statistics_locked().await;
         }
     }
@@ -400,7 +440,7 @@ mod tests {
             helper_session: None,
         };
         {
-            let mut data = service.inner.statistics.data.lock();
+            let mut data = service.inner.telemetry.statistics().data.lock();
             data.rebase(true, None);
             data.observe_singbox(
                 epoch.clone(),
@@ -417,16 +457,22 @@ mod tests {
             .inner
             .rt
             .block_on(service.flush_traffic_statistics());
-        service.inner.statistics.data.lock().observe_singbox(
-            epoch,
-            &Default::default(),
-            &ConnectionsResponse {
-                upload_total: 150,
-                ..Default::default()
-            },
-            stats::today(),
-            2,
-        );
+        service
+            .inner
+            .telemetry
+            .statistics()
+            .data
+            .lock()
+            .observe_singbox(
+                epoch,
+                &Default::default(),
+                &ConnectionsResponse {
+                    upload_total: 150,
+                    ..Default::default()
+                },
+                stats::today(),
+                2,
+            );
         service.query_traffic_statistics(TrafficQuery::default());
         wait_query(&service);
         assert_eq!(service.snapshot().traffic_statistics.total.upload, 150);
@@ -454,11 +500,11 @@ mod tests {
                 .unwrap()
                 .traffic_statistics_enabled
         );
-        assert!(service.inner.statistics.data.lock().enabled);
+        assert!(service.inner.telemetry.statistics().data.lock().enabled);
         assert!(!service.snapshot().config_dirty);
         service.set_traffic_statistics_enabled(false);
         wait_query(&service);
-        assert!(!service.inner.statistics.data.lock().enabled);
+        assert!(!service.inner.telemetry.statistics().data.lock().enabled);
     }
 
     #[test]

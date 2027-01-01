@@ -32,13 +32,12 @@ impl AppService {
                 .inner
                 .probes
                 .with_health(|health| health.is_host_offline(now));
-            let view = {
-                let mut tracker = service.inner.failed_connections.lock();
+            let view = service.inner.telemetry.with_failed_connections(|tracker| {
                 tracker.set_external_host_offline(offline);
                 tracker.observe_log_line(core, line, &model, now);
                 tracker.snapshot(now)
-            };
-            *service.inner.failed_connections_view.write() = Arc::new(view);
+            });
+            service.inner.telemetry.set_failed_connections_view(view);
         });
     }
 
@@ -53,16 +52,15 @@ impl AppService {
             .inner
             .probes
             .with_health(|health| health.is_host_offline(now));
-        let view = {
-            let mut tracker = self.inner.failed_connections.lock();
+        let view = self.inner.telemetry.with_failed_connections(|tracker| {
             if epoch_changed {
                 tracker.on_core_epoch_changed();
             }
             tracker.set_external_host_offline(offline);
             tracker.observe_clash_connections(connections, model, now);
             tracker.snapshot(now)
-        };
-        *self.inner.failed_connections_view.write() = Arc::new(view);
+        });
+        self.inner.telemetry.set_failed_connections_view(view);
     }
 
     pub(super) fn publish_failed_connections(&self) {
@@ -71,23 +69,25 @@ impl AppService {
             .inner
             .probes
             .with_health(|health| health.is_host_offline(now));
-        let view = {
-            let mut tracker = self.inner.failed_connections.lock();
+        let view = self.inner.telemetry.with_failed_connections(|tracker| {
             tracker.set_external_host_offline(offline);
             tracker.snapshot(now)
-        };
-        *self.inner.failed_connections_view.write() = Arc::new(view);
+        });
+        self.inner.telemetry.set_failed_connections_view(view);
     }
 
     pub fn clear_failed_connections(&self) {
-        {
-            self.inner.failed_connections.lock().clear();
-        }
+        self.inner
+            .telemetry
+            .with_failed_connections(|tracker| tracker.clear());
         self.publish_failed_connections();
     }
 
     pub fn dismiss_failed_connection(&self, id: u64) {
-        let removed = self.inner.failed_connections.lock().dismiss(id);
+        let removed = self
+            .inner
+            .telemetry
+            .with_failed_connections(|tracker| tracker.dismiss(id));
         if removed {
             self.publish_failed_connections();
         }
@@ -98,7 +98,11 @@ impl AppService {
     /// record's recommended action, debounced through `mark_dirty()` so rapid
     /// fixes merge into a single reload.
     pub fn quick_fix_failed_connection(&self, id: u64) {
-        let Some(record) = self.inner.failed_connections.lock().record(id) else {
+        let Some(record) = self
+            .inner
+            .telemetry
+            .with_failed_connections(|tracker| tracker.record(id))
+        else {
             return;
         };
         let work_mode = self.model().work_mode;
@@ -136,9 +140,8 @@ impl AppService {
             let result = tokio::task::spawn_blocking(move || {
                 let record = worker
                     .inner
-                    .failed_connections
-                    .lock()
-                    .record(id)
+                    .telemetry
+                    .with_failed_connections(|tracker| tracker.record(id))
                     .ok_or_else(|| Error::config("该失败记录已过期或被清空"))?;
                 let (expr, matchers) = matchers_for_record_kind(&record, kind)?;
                 worker.commit_failed_rules_sync(&[id], vec![(expr, matchers)], action, false)
@@ -204,8 +207,7 @@ impl AppService {
         let mut explicit_ids = Vec::with_capacity(drafts.len());
         let mut specs = Vec::new();
         let mut seen_exprs = HashSet::new();
-        {
-            let tracker = self.inner.failed_connections.lock();
+        self.inner.telemetry.with_failed_connections(|tracker| {
             for draft in drafts {
                 let Some(record) = tracker.record(draft.record_id) else {
                     continue;
@@ -216,7 +218,8 @@ impl AppService {
                     specs.push((expr, matchers));
                 }
             }
-        }
+            Ok::<_, Error>(())
+        })?;
         if specs.is_empty() {
             return Err(Error::config("所选失败记录已过期或缺少可用的域名/IP"));
         }
@@ -304,10 +307,9 @@ impl AppService {
                 },
             )?;
 
-        let records_marked = {
-            let mut tracker = self.inner.failed_connections.lock();
+        let records_marked = self.inner.telemetry.with_failed_connections(|tracker| {
             tracker.mark_rules_applied(explicit_ids, &applied_entries)
-        };
+        });
         self.publish_failed_connections();
         self.mark_dirty();
         self.apply_prepared_mesh_route(prepared_mesh, immediate_reload);

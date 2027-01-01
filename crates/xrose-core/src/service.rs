@@ -32,6 +32,7 @@ mod routing_transfer;
 mod shell;
 mod system_proxy;
 mod tasks;
+mod telemetry;
 mod traffic_statistics;
 mod tray;
 pub use tray::{TrayIndicator, TrayStatus};
@@ -62,7 +63,7 @@ use crate::model::{
 };
 use crate::paths::AppPaths;
 use crate::runtime::location::{self, NodeLocation};
-use crate::runtime::{ClashClient, ClashConnection, ClashProxy, TrafficHistory, TrafficSample};
+use crate::runtime::{ClashClient, ClashConnection, ClashProxy, TrafficSample};
 use crate::settings::LogLevel;
 use crate::settings::Settings;
 use crate::storage::{LatencyEntry, ProfileMeta, Store};
@@ -77,8 +78,7 @@ use crate::traffic_statistics::CoreEpoch;
 use crate::updates::{self, AppUpdate, RuleSetUpdate, UpdateCandidate};
 use crate::util::now_unix;
 use published::{
-    PublishedArc, PublishedArcOption, PublishedCell, PublishedMapped, PublishedMappedOption,
-    PublishedOption,
+    PublishedArcOption, PublishedCell, PublishedMapped, PublishedMappedOption, PublishedOption,
 };
 
 // Pasted links have historically shared this synthetic source, not a node subscription.
@@ -715,18 +715,6 @@ impl UiSnapshot {
     }
 }
 
-#[derive(Default)]
-struct ConnectionState {
-    rows: Arc<Vec<ClashConnection>>,
-    live: Arc<crate::flow::LiveTraffic>,
-}
-
-impl ConnectionState {
-    fn clear(&mut self) {
-        *self = Self::default();
-    }
-}
-
 struct ServiceRuntime(Option<Runtime>);
 
 impl ServiceRuntime {
@@ -760,7 +748,6 @@ impl Drop for ServiceRuntime {
         }
     }
 }
-
 struct PublishedHelper {
     inner: RwLock<HelperStatus>,
     published: arc_swap::ArcSwap<PlatformInfo>,
@@ -882,17 +869,7 @@ struct Inner {
     rt: ServiceRuntime,
     shutdown: Once,
     shutting_down: AtomicBool,
-    traffic: Mutex<TrafficHistory>,
-    published_runtime: arc_swap::ArcSwap<RuntimeView>,
-    statistics: traffic_statistics::StatisticsState,
-    connections: RwLock<ConnectionState>,
-    rate_tracker: Mutex<(
-        Option<crate::traffic_statistics::CoreEpoch>,
-        crate::flow::FlowRateTracker,
-    )>,
-    proxies: RwLock<Arc<BTreeMap<String, ClashProxy>>>,
-    vpn_endpoints: RwLock<BTreeMap<String, crate::runtime::VpnEndpointRuntime>>,
-    vpn_monitor: Mutex<vpn_auth::VpnMonitorState>,
+    telemetry: telemetry::Telemetry,
     probes: probes::Probes,
     shell: shell::Shell,
     proxy: Mutex<ProxyManager>,
@@ -918,11 +895,6 @@ struct Inner {
     doctor_generation: AtomicU64,
     recovery_note: PublishedOption<String>,
     helper: PublishedHelper,
-    trace: PublishedOption<TraceSession>,
-    trace_generation: AtomicU64,
-    recording: PublishedCell<DiagnosticRecording>,
-    failed_connections: Mutex<crate::failed_connections::FailedConnectionTracker>,
-    failed_connections_view: PublishedArc<crate::failed_connections::FailedConnectionsView>,
     startup_started: AtomicBool,
     last_start_failed: AtomicBool,
     failed_proxy_probe: Mutex<Option<tray::ProbeTarget>>,
@@ -1000,8 +972,7 @@ impl AppService {
         let mut model = model;
         settings.sync_inbounds(&mut model);
         mesh.sync_outbounds(&mut model);
-        let statistics =
-            traffic_statistics::StatisticsState::new(settings.traffic_statistics_enabled);
+        let telemetry = telemetry::Telemetry::new(settings.traffic_statistics_enabled);
         let rule_set_updates = updates::cached_rule_set_updates(&paths.rule_sets_dir());
         let now = now_unix();
         if store.stored_health_latency_mode() != Some(settings.http_latency_mode) {
@@ -1052,7 +1023,6 @@ impl AppService {
         let inner = Arc::new(Inner {
             app_version: Arc::new(APP_VERSION.into()),
             local_binaries: Arc::new(PublishedCell::default()),
-            statistics,
             mesh_sync: Default::default(),
             mesh_trust,
             mesh_reconnect: Default::default(),
@@ -1073,13 +1043,7 @@ impl AppService {
             rt,
             shutdown: Once::new(),
             shutting_down: AtomicBool::new(false),
-            traffic: Mutex::new(TrafficHistory::new(180)),
-            published_runtime: arc_swap::ArcSwap::from_pointee(RuntimeView::default()),
-            connections: Default::default(),
-            rate_tracker: Default::default(),
-            proxies: Default::default(),
-            vpn_endpoints: Default::default(),
-            vpn_monitor: Default::default(),
+            telemetry,
             probes,
             shell,
             proxy_backend,
@@ -1107,15 +1071,6 @@ impl AppService {
             doctor_generation: AtomicU64::new(0),
             recovery_note: PublishedOption::new(None),
             helper,
-            trace: PublishedOption::new(None),
-            trace_generation: AtomicU64::new(0),
-            recording: PublishedCell::new(DiagnosticRecording::default()),
-            failed_connections: Mutex::new(
-                crate::failed_connections::FailedConnectionTracker::new(),
-            ),
-            failed_connections_view: PublishedArc::new(Arc::new(
-                crate::failed_connections::FailedConnectionsView::default(),
-            )),
             startup_started: AtomicBool::new(false),
             last_start_failed: AtomicBool::new(false),
             failed_proxy_probe: Mutex::new(None),
@@ -1267,51 +1222,19 @@ impl AppService {
     pub(super) fn publish_runtime_view(&self) {
         let privacy_mode = self.settings().privacy_mode;
         let process = self.inner.core.state_arc();
-        let (up_total, down_total, up_speed, down_speed, history) = {
-            let traffic = self.inner.traffic.lock();
-            let (up_total, down_total, up_speed, down_speed) = traffic.snapshot();
-            let history = traffic.samples();
-            (up_total, down_total, up_speed, down_speed, history)
+        let running_proxy_node = self.running_proxy_node(process.phase);
+        let managed_nodes = if process.phase.is_alive() {
+            self.inner.core.managed_selections()
+        } else {
+            Default::default()
         };
-        let (connections, live_traffic) = {
-            let state = self.inner.connections.read();
-            (state.rows.clone(), state.live.clone())
-        };
-        let vpn_endpoints = {
-            let map = self.inner.vpn_endpoints.read();
-            if privacy_mode {
-                map.iter()
-                    .map(|(k, v)| (k.clone(), v.masked_for_privacy()))
-                    .collect()
-            } else {
-                map.clone()
-            }
-        };
-        let runtime = RuntimeView {
-            running_proxy_node: self.running_proxy_node(process.phase),
-            managed_nodes: if process.phase.is_alive() {
-                self.inner.core.managed_selections()
-            } else {
-                Default::default()
-            },
-            connections,
-            live_traffic,
-            proxies: self.inner.proxies.read().as_ref().clone(),
-            vpn_endpoints,
-            up_total,
-            down_total,
-            up_speed,
-            down_speed,
-            history,
-            error: None,
-        };
-        self.inner.published_runtime.store(Arc::new(runtime));
+        self.inner
+            .telemetry
+            .publish_runtime_view(privacy_mode, running_proxy_node, managed_nodes);
     }
 
     pub(super) fn reset_runtime_telemetry(&self) {
-        self.inner.traffic.lock().reset();
-        self.inner.connections.write().clear();
-        *self.inner.proxies.write() = Default::default();
+        self.inner.telemetry.reset_runtime_telemetry();
         self.publish_runtime_view();
     }
 
@@ -1405,8 +1328,8 @@ impl AppService {
             active_profile: cfg.profile_id.clone(),
             config: cfg,
             process,
-            runtime: self.inner.published_runtime.load_full(),
-            traffic_statistics: self.inner.statistics.view.load(),
+            runtime: self.inner.telemetry.published_runtime_arc(),
+            traffic_statistics: self.inner.telemetry.statistics().view.load(),
             latency: self.inner.probes.latency_arc(),
             node_health: self.inner.probes.published_health_views_arc(),
             probe_budget_used_bytes: self.current_probe_budget_used(),
@@ -1437,9 +1360,9 @@ impl AppService {
             rule_set_updates: self.inner.shell.rule_set_updates_arc(),
             route_import: self.inner.config.published_route_import(),
             config_import: self.inner.config.published_config_import(),
-            trace: self.inner.trace.load(),
-            recording: self.inner.recording.load(),
-            failed_connections: self.inner.failed_connections_view.load(),
+            trace: self.inner.telemetry.trace_arc(),
+            recording: self.inner.telemetry.recording_arc(),
+            failed_connections: self.inner.telemetry.failed_connections_view_arc(),
             mcp_running: self.inner.shell.mcp().is_running(),
             mcp_conflict: self.inner.shell.mcp().has_conflict(),
             mcp_endpoint: self.inner.shell.mcp().endpoint_arc(),
@@ -1694,7 +1617,7 @@ impl AppService {
     pub(crate) fn connections_collected(&self) -> bool {
         let state = self.process_state();
         let epoch = crate::traffic_statistics::CoreEpoch::from_state(&state);
-        epoch.is_some() && self.inner.rate_tracker.lock().0 == epoch
+        self.inner.telemetry.rate_tracker_matches_epoch(&epoch)
     }
 
     pub fn subscribe_apply_receipt(&self) -> (u64, tokio::sync::watch::Receiver<ApplyReceipt>) {
@@ -3388,8 +3311,8 @@ impl AppService {
                     && self.is_running()
                     && self
                         .inner
-                        .proxies
-                        .read()
+                        .telemetry
+                        .proxies_arc()
                         .get(&group.tag())
                         .and_then(|p| p.now.as_deref())
                         .is_some_and(|now| now != node.outbound_tag());
@@ -3450,11 +3373,7 @@ impl AppService {
                                 .inner
                                 .core
                                 .record_live_selection(&group_id, &group_tag, &node_id, &tag);
-                            let mut proxies = service.inner.proxies.write();
-                            Arc::make_mut(&mut proxies)
-                                .entry(group_tag)
-                                .or_default()
-                                .now = Some(tag);
+                            service.inner.telemetry.set_proxy_now(group_tag, tag);
                         }
                         service.publish_runtime_view();
                     }
@@ -3485,7 +3404,7 @@ impl AppService {
             return None;
         }
         self.inner.core.applied_proxy_node(|tag| {
-            let proxies = self.inner.proxies.read();
+            let proxies = self.inner.telemetry.proxies_arc();
             Some(
                 proxies
                     .get(tag)?
@@ -6767,22 +6686,15 @@ impl AppService {
     // ------------------------------------------------------------------
 
     pub fn start_recording(&self) {
-        let connections = self.inner.connections.read();
-        let mut recording = self.inner.recording.lock();
-        if recording.active {
-            return;
-        }
-        let now = now_unix();
-        recording.start(now);
-        recording.observe(&connections.rows, now);
+        self.inner.telemetry.start_recording(now_unix());
     }
 
     pub fn stop_recording(&self) {
-        self.inner.recording.lock().stop(now_unix());
+        self.inner.telemetry.stop_recording(now_unix());
     }
 
     pub fn clear_recording(&self) {
-        *self.inner.recording.lock() = DiagnosticRecording::default();
+        self.inner.telemetry.clear_recording();
     }
 
     pub fn export_recording(&self) {
@@ -6794,7 +6706,7 @@ impl AppService {
         else {
             return;
         };
-        let recording = self.inner.recording.lock().clone();
+        let recording = self.inner.telemetry.clone_recording();
         let path = self.inner.paths.logs_dir().join(format!(
             "connections-{}.json",
             chrono::Utc::now().format("%Y%m%d-%H%M%S-%3f")
@@ -6824,21 +6736,10 @@ impl AppService {
         connections: Vec<ClashConnection>,
     ) {
         // Aggregate and rank off the snapshot lock: rendering only clones two Arcs.
-        let mut epoch_changed = false;
-        let live = {
-            let mut tracking = self.inner.rate_tracker.lock();
-            let (previous_epoch, tracker) = &mut *tracking;
-            if *previous_epoch != epoch {
-                epoch_changed = true;
-                *tracker = Default::default();
-                *previous_epoch = epoch.clone();
-            }
-            tracker.observe(
-                connections.iter().map(crate::flow::FlowObservation::from),
-                std::time::Instant::now(),
-                chrono::Utc::now(),
-            )
-        };
+        let (epoch_changed, live) = self
+            .inner
+            .telemetry
+            .observe_connection_rates(epoch.clone(), &connections);
         if epoch.is_none() || epoch_changed {
             self.inner
                 .probes
@@ -6874,17 +6775,9 @@ impl AppService {
         } else if epoch_changed {
             self.observe_failed_clash_connections(true, &[], &self.model());
         }
-        {
-            let mut current = self.inner.connections.write();
-            self.inner
-                .recording
-                .lock()
-                .observe(&connections, now_unix());
-            *current = ConnectionState {
-                rows: Arc::new(connections),
-                live: Arc::new(live),
-            };
-        }
+        self.inner
+            .telemetry
+            .replace_connections_and_record(connections, live, now_unix());
         self.publish_runtime_view();
     }
 
@@ -7736,23 +7629,18 @@ impl AppService {
                 if tick.is_multiple_of(5) {
                     if let Some((_, settings, _)) = service.inner.core.statistics_context() {
                         if state.core == Some(CoreKind::SingBox) {
-                            let previous = inner.proxies.read().clone();
+                            let previous = inner.telemetry.proxies_arc();
                             if let Ok(response) =
                                 ClashClient::new(settings.api_port, "").proxies().await
                             {
-                                let updated = {
-                                    let mut proxies = inner.proxies.write();
-                                    // A hot switch or reload may have completed while the poll was in flight.
-                                    if Arc::ptr_eq(&previous, &proxies)
-                                        && CoreEpoch::from_state(&state)
+                                let updated = inner.telemetry.replace_proxies_if_unchanged(
+                                    &previous,
+                                    response.proxies,
+                                    || {
+                                        CoreEpoch::from_state(&state)
                                             == CoreEpoch::from_state(&service.process_state())
-                                    {
-                                        *proxies = Arc::new(response.proxies);
-                                        true
-                                    } else {
-                                        false
-                                    }
-                                };
+                                    },
+                                );
                                 if updated {
                                     service.publish_runtime_view();
                                 }
@@ -7805,8 +7693,7 @@ impl AppService {
     fn shutdown_inner(&self) {
         self.inner.shutting_down.store(true, Ordering::SeqCst);
         self.inner.mesh_trust.close();
-        self.inner.vpn_monitor.lock().stop();
-        self.inner.vpn_endpoints.write().clear();
+        self.inner.telemetry.stop_vpn_monitor();
         self.inner.shell.mcp().stop_owner();
         self.inner.tailremote_bridges.clear_all();
         self.inner.mesh_reconnect.lock().close();
@@ -7871,9 +7758,7 @@ impl AppService {
 
     pub fn start_trace(&self, target: &str) -> Result<()> {
         let parsed = trace::parse_target(target).map_err(Error::other)?;
-        let id = self.inner.trace_generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let session = TraceSession::new(id, &parsed);
-        *self.inner.trace.write() = Some(session.clone());
+        let session = self.inner.telemetry.start_trace_session(&parsed);
         let service = self.clone();
         self.spawn(async move {
             trace::run(service, session).await;
@@ -7882,32 +7767,15 @@ impl AppService {
     }
 
     pub fn clear_trace(&self) {
-        self.inner.trace_generation.fetch_add(1, Ordering::SeqCst);
-        *self.inner.trace.write() = None;
+        self.inner.telemetry.clear_trace();
     }
 
     pub(crate) fn publish_trace(&self, session: &TraceSession) {
-        let mut guard = self.inner.trace.write();
-        let current = guard.as_ref().map(|current| current.id);
-        if current == Some(session.id) {
-            if std::env::var_os("XROSE_DEBUG_TRACE").is_some() {
-                eprintln!(
-                    "[trace] publish {:?} success={:?} summary={:?}",
-                    session.phase, session.success, session.summary
-                );
-            }
-            *guard = Some(session.clone());
-            self.inner.recording.lock().observe_trace(session);
-        } else if std::env::var_os("XROSE_DEBUG_TRACE").is_some() {
-            eprintln!(
-                "[trace] drop publish id {} current {:?}",
-                session.id, current
-            );
-        }
+        self.inner.telemetry.publish_trace(session);
     }
 
     pub(crate) fn is_trace_current(&self, id: u64) -> bool {
-        self.inner.trace.read().as_ref().map(|s| s.id) == Some(id)
+        self.inner.telemetry.is_trace_current(id)
     }
 
     pub fn compiled_config(&self) -> Option<CompiledConfig> {
@@ -7915,23 +7783,11 @@ impl AppService {
     }
 
     pub fn trace_snapshot(&self) -> Option<Arc<TraceSession>> {
-        self.inner.trace.load()
+        self.inner.telemetry.trace_arc()
     }
 
     pub fn inspect_recorded_trace(&self, id: u64) {
-        let trace = self
-            .inner
-            .recording
-            .lock()
-            .traces
-            .iter()
-            .find(|trace| trace.id == id)
-            .cloned();
-        if let Some(mut trace) = trace {
-            // A fresh id prevents a cancelled probe from publishing into replay.
-            trace.id = self.inner.trace_generation.fetch_add(1, Ordering::SeqCst) + 1;
-            *self.inner.trace.write() = Some(trace);
-        }
+        self.inner.telemetry.inspect_recorded_trace(id);
     }
 
     pub fn open_url(&self, url: &str) {
@@ -10662,31 +10518,6 @@ esac
                 )
                 .is_ok()
         );
-    }
-
-    #[test]
-    fn recording_captures_finished_traces_and_replay_cancels_old_publishers() {
-        let (service, _dir) = service();
-        service.start_recording();
-        let target = trace::parse_target("tcp://192.0.2.1:443").unwrap();
-        let mut session = TraceSession::new(1, &target);
-        service.inner.trace_generation.store(1, Ordering::SeqCst);
-        *service.inner.trace.write() = Some(session.clone());
-        service.publish_trace(&session);
-        assert!(service.snapshot().recording.traces.is_empty());
-        session.phase = trace::TracePhase::Failed;
-        session.finished_at = Some(now_unix());
-        session.success = Some(false);
-        service.publish_trace(&session);
-        service.publish_trace(&session);
-        assert_eq!(service.snapshot().recording.traces.len(), 1);
-        service.stop_recording();
-        service.inspect_recorded_trace(1);
-        assert_ne!(service.trace_snapshot().unwrap().id, 1);
-        service.publish_trace(&session);
-        assert_ne!(service.trace_snapshot().unwrap().id, 1);
-        service.clear_recording();
-        assert!(service.snapshot().recording.traces.is_empty());
     }
 
     #[test]

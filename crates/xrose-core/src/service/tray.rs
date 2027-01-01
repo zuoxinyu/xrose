@@ -135,7 +135,7 @@ impl AppService {
             failed_probe,
             mesh_connected,
         );
-        let rt = self.inner.published_runtime.load();
+        let rt = self.inner.telemetry.published_runtime_arc();
         let (up, down, up_speed, down_speed) =
             (rt.up_total, rt.down_total, rt.up_speed, rt.down_speed);
         TrayStatus {
@@ -151,7 +151,11 @@ impl AppService {
             up_speed,
             down_speed,
             total_bytes: up.saturating_add(down),
-            unfixed_failed_connections: self.inner.failed_connections_view.load().unfixed_count,
+            unfixed_failed_connections: self
+                .inner
+                .telemetry
+                .failed_connections_view_arc()
+                .unfixed_count,
         }
     }
 }

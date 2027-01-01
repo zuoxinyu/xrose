@@ -42,16 +42,21 @@ impl AppService {
             None
         };
 
-        let mut monitor = self.inner.vpn_monitor.lock();
-        if monitor.target == desired {
+        let changed = self.inner.telemetry.with_vpn_monitor(|monitor| {
+            if monitor.target == desired {
+                return false;
+            }
+            monitor.stop();
+            monitor.target = desired.clone();
+            true
+        });
+        if !changed {
             return;
         }
-        monitor.stop();
-        self.inner.vpn_endpoints.write().clear();
+        self.inner.telemetry.clear_vpn_endpoints();
         self.publish_runtime_view();
-        monitor.target = desired.clone();
 
-        let Some((pid, helper_session, restarts, port, secret)) = desired else {
+        let Some((pid, helper_session, restarts, port, secret)) = desired.clone() else {
             return;
         };
 
@@ -110,7 +115,7 @@ impl AppService {
                                         service.notify(ToastLevel::Warning, notice);
                                     }
                                 }
-                                *inner.vpn_endpoints.write() = map;
+                                inner.telemetry.set_vpn_endpoints(map);
                                 service.publish_runtime_view();
                             }
                         }
@@ -128,12 +133,18 @@ impl AppService {
                     || state.helper_session != helper_session
                     || state.restarts != restarts
                 {
-                    inner.vpn_endpoints.write().clear();
+                    inner.telemetry.clear_vpn_endpoints();
                     AppService { inner }.publish_runtime_view();
                 }
             }
         });
-        monitor.task = Some(handle);
+        self.inner.telemetry.with_vpn_monitor(|monitor| {
+            if monitor.target == desired {
+                monitor.task = Some(handle);
+            } else {
+                handle.abort();
+            }
+        });
     }
 
     pub fn open_vpn_challenge_url(&self, url: &str) {
@@ -159,10 +170,8 @@ impl AppService {
         };
         let endpoint_tag = self
             .inner
-            .vpn_endpoints
-            .read()
-            .get(&node_id)
-            .map(|rt| rt.endpoint_tag.clone())
+            .telemetry
+            .vpn_endpoint_tag(&node_id)
             .unwrap_or_else(|| format!("node-{node_id}"));
         let Some(_op) = self
             .inner
@@ -204,10 +213,8 @@ impl AppService {
         };
         let endpoint_tag = self
             .inner
-            .vpn_endpoints
-            .read()
-            .get(&node_id)
-            .map(|rt| rt.endpoint_tag.clone())
+            .telemetry
+            .vpn_endpoint_tag(&node_id)
             .unwrap_or_else(|| format!("node-{node_id}"));
         let Some(_op) = self
             .inner
