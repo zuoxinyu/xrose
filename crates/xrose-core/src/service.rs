@@ -31,6 +31,7 @@ mod recovery;
 mod reload;
 mod routing_transfer;
 mod shell;
+mod system_integration;
 mod system_proxy;
 mod tasks;
 mod telemetry;
@@ -73,12 +74,12 @@ use crate::subscription::{
     subscription_route_group_name,
 };
 use crate::system::privilege::{self, HelperRequest, HelperStatus};
-use crate::system::{self, DoctorCheck, PacServer, ProxyManager};
+use crate::system::{self, DoctorCheck};
 use crate::trace::{self, TraceSession};
 use crate::traffic_statistics::CoreEpoch;
 use crate::updates::{self, AppUpdate, RuleSetUpdate, UpdateCandidate};
 use crate::util::now_unix;
-use published::{PublishedCell, PublishedMapped, PublishedMappedOption, PublishedOption};
+use published::{PublishedCell, PublishedMapped, PublishedOption};
 
 // Pasted links have historically shared this synthetic source, not a node subscription.
 const PASTED_SOURCE: &str = "import";
@@ -747,103 +748,6 @@ impl Drop for ServiceRuntime {
         }
     }
 }
-struct PublishedHelper {
-    inner: RwLock<HelperStatus>,
-    published: arc_swap::ArcSwap<PlatformInfo>,
-    proxy_backend: String,
-    log_dir: String,
-    data_dir: String,
-}
-
-impl PublishedHelper {
-    fn new(
-        initial: HelperStatus,
-        proxy_backend: String,
-        log_dir: String,
-        data_dir: String,
-    ) -> Self {
-        let info = Self::build(&initial, &proxy_backend, &log_dir, &data_dir);
-        Self {
-            inner: RwLock::new(initial),
-            published: arc_swap::ArcSwap::from_pointee(info),
-            proxy_backend,
-            log_dir,
-            data_dir,
-        }
-    }
-
-    fn build(
-        helper: &HelperStatus,
-        proxy_backend: &str,
-        log_dir: &str,
-        data_dir: &str,
-    ) -> PlatformInfo {
-        PlatformInfo {
-            os: std::env::consts::OS.into(),
-            arch: std::env::consts::ARCH.into(),
-            proxy_backend: proxy_backend.to_owned(),
-            elevated: helper.elevated,
-            helper_available: helper.running,
-            helper_installed: helper.installed,
-            helper_needs_update: helper.needs_update,
-            helper_supported: helper.supported,
-            helper_detail: helper.detail.clone(),
-            helper_path: helper.executable.clone(),
-            helper_tun_protocol: system::tun_process::VERSION,
-            helper_running_tun_protocol: helper.running_tun_protocol,
-            mesh_protocol: crate::mesh::PROTOCOL_VERSION,
-            helper_running_mesh_protocol: helper.running_mesh_protocol,
-            database_schema: crate::storage::SCHEMA_VERSION,
-            log_dir: log_dir.to_owned(),
-            data_dir: data_dir.to_owned(),
-        }
-    }
-
-    fn platform(&self) -> Arc<PlatformInfo> {
-        self.published.load_full()
-    }
-
-    fn read(&self) -> parking_lot::RwLockReadGuard<'_, HelperStatus> {
-        self.inner.read()
-    }
-
-    fn write(&self) -> PublishedHelperGuard<'_> {
-        PublishedHelperGuard {
-            guard: self.inner.write(),
-            parent: self,
-        }
-    }
-}
-
-struct PublishedHelperGuard<'a> {
-    guard: parking_lot::RwLockWriteGuard<'a, HelperStatus>,
-    parent: &'a PublishedHelper,
-}
-
-impl std::ops::Deref for PublishedHelperGuard<'_> {
-    type Target = HelperStatus;
-    fn deref(&self) -> &Self::Target {
-        &self.guard
-    }
-}
-
-impl std::ops::DerefMut for PublishedHelperGuard<'_> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.guard
-    }
-}
-
-impl Drop for PublishedHelperGuard<'_> {
-    fn drop(&mut self) {
-        let info = PublishedHelper::build(
-            &self.guard,
-            &self.parent.proxy_backend,
-            &self.parent.log_dir,
-            &self.parent.data_dir,
-        );
-        self.parent.published.store(Arc::new(info));
-    }
-}
 
 struct Inner {
     app_version: Arc<String>,
@@ -871,12 +775,7 @@ struct Inner {
     telemetry: telemetry::Telemetry,
     probes: probes::Probes,
     shell: shell::Shell,
-    proxy: Mutex<ProxyManager>,
-    proxy_backend: system::ProxyBackend,
-    #[cfg(target_os = "macos")]
-    proxy_observation: Arc<RwLock<system::proxy::observer::Observation>>,
-    proxy_requests: Mutex<system_proxy::Requests>,
-    pac: PublishedMappedOption<Option<PacServer>, String>,
+    system: system_integration::SystemIntegration,
     validation: PublishedOption<ValidationReport>,
     compiled: PublishedMapped<Option<CompiledConfig>, Vec<String>>,
     compiled_json: PublishedOption<String>,
@@ -885,14 +784,10 @@ struct Inner {
     reload_done_tx: tokio::sync::watch::Sender<ApplyReceipt>,
     apply_seq: AtomicU64,
     core_generation: AtomicU64,
-    helper_update_attempted: AtomicBool,
     diagnostics: diagnostics::Diagnostics,
-    helper: PublishedHelper,
     startup_started: AtomicBool,
     last_start_failed: AtomicBool,
     failed_proxy_probe: Mutex<Option<tray::ProbeTarget>>,
-    install_lock: tokio::sync::Mutex<()>,
-    helper_lock: tokio::sync::Mutex<()>,
     taildrop_tracker: Mutex<tasks::TaildropTracker>,
     mesh_peer_prefs: RwLock<BTreeMap<String, crate::mesh::MeshPeerPrefs>>,
     tailremote: RwLock<crate::tailremote::TailRemoteStatus>,
@@ -948,7 +843,7 @@ impl AppService {
             .into_iter()
             .map(|e| (e.key.clone(), e))
             .collect();
-        let proxy = ProxyManager::new(paths.proxy_snapshot());
+        let system = system_integration::SystemIntegration::new(&paths);
         if std::env::var_os("XROSE_DEBUG").is_some() {
             eprintln!("[debug] proxy backend detected");
         }
@@ -992,13 +887,6 @@ impl AppService {
             ..Default::default()
         };
         let (reload_done_tx, _) = tokio::sync::watch::channel(ApplyReceipt::default());
-        let proxy_backend = proxy.backend();
-        let helper = PublishedHelper::new(
-            privilege::initial_status(),
-            proxy_backend.label().to_string(),
-            paths.logs_dir().display().to_string(),
-            paths.data_dir.display().to_string(),
-        );
         let config = config_store::ConfigStore::new(
             ConfigState {
                 profile_id: active_profile,
@@ -1039,12 +927,7 @@ impl AppService {
             telemetry,
             probes,
             shell,
-            proxy_backend,
-            #[cfg(target_os = "macos")]
-            proxy_observation: Default::default(),
-            proxy: Mutex::new(proxy),
-            proxy_requests: Default::default(),
-            pac: PublishedMappedOption::new(None, |pac| pac.as_ref().map(|p| p.info.url.clone())),
+            system,
             validation: PublishedOption::new(None),
             compiled: PublishedMapped::new(None, |c| {
                 c.as_ref().map(|c| c.warnings.clone()).unwrap_or_default()
@@ -1055,14 +938,10 @@ impl AppService {
             reload_done_tx,
             apply_seq: AtomicU64::new(0),
             core_generation: AtomicU64::new(0),
-            helper_update_attempted: AtomicBool::new(false),
             diagnostics: diagnostics::Diagnostics::default(),
-            helper,
             startup_started: AtomicBool::new(false),
             last_start_failed: AtomicBool::new(false),
             failed_proxy_probe: Mutex::new(None),
-            install_lock: tokio::sync::Mutex::new(()),
-            helper_lock: tokio::sync::Mutex::new(()),
             taildrop_tracker: Default::default(),
             mesh_peer_prefs: RwLock::new(mesh_peer_prefs),
             tailremote: RwLock::new(initial_tailremote),
@@ -1325,7 +1204,7 @@ impl AppService {
             toasts: self.inner.shell.active_toasts_arc(),
             busy: self.inner.shell.ops().snapshot(),
             tasks: self.inner.shell.tasks().snapshot_arc(),
-            platform: self.inner.helper.platform(),
+            platform: self.inner.system.platform_info(),
             doctor: self.inner.diagnostics.doctor_arc(),
             network_report: self.inner.diagnostics.network_report_arc(),
             dns_comparison: self.inner.diagnostics.dns_comparison_arc(),
@@ -1333,7 +1212,7 @@ impl AppService {
             updates: self.inner.shell.updates_arc(),
             system_proxy_active,
             system_proxy_status,
-            pac_url: self.inner.pac.load(),
+            pac_url: self.inner.system.pac_url_arc(),
             active_proxy_addresses: endpoints.proxy_addresses.clone(),
             active_tun_interface: endpoints.tun_interface.clone(),
             config_dirty,
@@ -1661,9 +1540,7 @@ impl AppService {
         });
         if saved.hot_reload != old.hot_reload {
             self.reload_preference_changed();
-            self.inner
-                .helper_update_attempted
-                .store(false, Ordering::SeqCst);
+            self.inner.system.reset_helper_update_attempted();
             if saved.hot_reload && self.inner.startup_started.load(Ordering::SeqCst) {
                 let service = self.clone();
                 self.spawn(async move { service.check_helper_update().await });
@@ -4265,7 +4142,7 @@ impl AppService {
     }
 
     async fn ensure_core_binary(&self, settings: &mut Settings) -> Result<()> {
-        let _install = self.inner.install_lock.lock().await;
+        let _install = self.inner.system.lock_install().await;
         match self.inner.core.resolve_binary(settings.core, settings) {
             Ok(binary) => {
                 if settings.active_version(settings.core).is_none() {
@@ -5813,7 +5690,7 @@ impl AppService {
     /// Cached helper status. Never blocks: the monitor probes the pipe from a
     /// worker thread and stores the result here.
     pub fn helper_status(&self) -> HelperStatus {
-        self.inner.helper.read().clone()
+        self.inner.system.helper_status()
     }
 
     /// Re-probes the helper in the background and updates the snapshot.
@@ -5825,7 +5702,7 @@ impl AppService {
             let _doctor_op = doctor_op;
             let status = tokio::task::spawn_blocking(privilege::status).await;
             if let Ok(status) = status {
-                *service.inner.helper.write() = status;
+                service.inner.system.set_helper_status(status);
             }
             service.refresh_doctor();
         });
@@ -5833,7 +5710,7 @@ impl AppService {
 
     /// Only GUI startup and enabling hot reload proactively check the installed helper.
     async fn check_helper_update(&self) {
-        let _guard = self.inner.helper_lock.lock().await;
+        let _guard = self.inner.system.lock_helper().await;
         if !self.settings().hot_reload {
             return;
         }
@@ -5852,7 +5729,7 @@ impl AppService {
         })
         .await
         .unwrap_or(current);
-        *self.inner.helper.write() = status.clone();
+        self.inner.system.set_helper_status(status.clone());
         drop(op);
         let action_ok = match outcome {
             Ok(Ok(message)) => {
@@ -5889,11 +5766,10 @@ impl AppService {
             .shell
             .ops()
             .try_acquire_if(&[OpKind::Helper], &[], || {
-                (!self
-                    .inner
-                    .helper_update_attempted
-                    .swap(true, Ordering::SeqCst))
-                .then_some(())
+                self.inner
+                    .system
+                    .claim_helper_update_attempt()
+                    .then_some(())
             })
             .map(|(op, _)| op)
     }
@@ -5999,7 +5875,7 @@ impl AppService {
         };
         let service = self.clone();
         self.spawn(async move {
-            let _guard = service.inner.helper_lock.lock().await;
+            let _guard = service.inner.system.lock_helper().await;
             let stopped_core = if disrupts_helper {
                 service.prepare_helper_disruption(&op, restore_after).await
             } else {
@@ -6019,12 +5895,12 @@ impl AppService {
                 Ok((Ok(message), status)) => {
                     action_ok = true;
                     latest_status = Some(status.clone());
-                    *service.inner.helper.write() = status;
+                    service.inner.system.set_helper_status(status);
                     service.toast(ToastLevel::Success, format!("{label}完成：{message}"));
                 }
                 Ok((Err(err), status)) => {
                     latest_status = Some(status.clone());
-                    *service.inner.helper.write() = status;
+                    service.inner.system.set_helper_status(status);
                     service.notify(ToastLevel::Error, format!("{label}失败：{err}"));
                 }
                 Err(err) => {
@@ -6072,7 +5948,7 @@ impl AppService {
     }
 
     async fn ensure_helper(&self) -> std::result::Result<(), String> {
-        let _guard = self.inner.helper_lock.lock().await;
+        let _guard = self.inner.system.lock_helper().await;
         let service = self.clone();
         let result = tokio::task::spawn_blocking(move || {
             let current = privilege::status();
@@ -6095,15 +5971,15 @@ impl AppService {
         .await;
         match result {
             Ok((_, status)) if status.running => {
-                *self.inner.helper.write() = status;
+                self.inner.system.set_helper_status(status);
                 Ok(())
             }
             Ok((Err(err), status)) => {
-                *self.inner.helper.write() = status;
+                self.inner.system.set_helper_status(status);
                 Err(format!("此操作需要提权助手运行：{err}"))
             }
             Ok((Ok(message), status)) => {
-                *self.inner.helper.write() = status;
+                self.inner.system.set_helper_status(status);
                 Err(format!(
                     "此操作需要提权助手运行：{}",
                     if message.is_empty() {
@@ -6368,7 +6244,7 @@ impl AppService {
         let service = self.clone();
         self.spawn(async move {
             let _op = op;
-            let _install = service.inner.install_lock.lock().await;
+            let _install = service.inner.system.lock_install().await;
             let settings = service.settings();
             let network = service.resource_network();
             let candidate = match service
@@ -7173,7 +7049,7 @@ impl AppService {
                             }
                             return Err(Error::other(error));
                         }
-                        if service.inner.helper.read().needs_update {
+                        if service.inner.system.helper_needs_update() {
                             service.inner.mesh.verify_protocol().await?;
                         }
                         if service.inner.mesh.snapshot().profiles.iter().any(|p| {
@@ -7406,9 +7282,7 @@ impl AppService {
             *self.inner.compiled.write() = Some(compiled);
         }
         self.sync_vpn_monitor();
-        if let Some(pac) = self.inner.pac.lock().as_ref() {
-            pac.update_mesh(&plan);
-        }
+        self.inner.system.update_pac_mesh(&plan);
         self.publish_mesh_view();
         Ok(())
     }
@@ -7504,13 +7378,7 @@ impl AppService {
                     && !inner.shutting_down.load(Ordering::Acquire)
                 {
                     if let Ok(status) = tokio::task::spawn_blocking(privilege::status).await {
-                        let changed = {
-                            let mut guard = inner.helper.write();
-                            let diff = *guard != status;
-                            *guard = status;
-                            diff
-                        };
-                        if changed {
+                        if inner.system.replace_helper_status_if_changed(status) {
                             service.refresh_doctor();
                         }
                     }
@@ -7809,7 +7677,7 @@ impl AppService {
     }
 
     pub fn platform_proxy_backend(&self) -> String {
-        self.inner.proxy_backend.label().to_string()
+        self.inner.system.proxy_backend().label().to_string()
     }
 }
 
@@ -10295,7 +10163,7 @@ ZmFrZQ==
         service.save_settings(&next).unwrap();
         assert!(!service.record_core_check(core, &settings, Ok(Some(candidate()))));
         assert!(!service.snapshot().settings_update_available());
-        service.inner.helper.write().needs_update = true;
+        service.inner.system.set_helper_needs_update_for_test(true);
         assert!(service.snapshot().settings_update_available());
     }
 

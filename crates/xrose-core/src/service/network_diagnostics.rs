@@ -39,9 +39,9 @@ impl AppService {
     /// Blocking entry point for the CLI and the service's diagnostics worker.
     pub fn collect_network_report(&self) -> system::net_diag::NetworkReport {
         let helper = privilege::status();
-        *self.inner.helper.write() = helper.clone();
+        self.inner.system.set_helper_status(helper.clone());
         // Keep potentially slow OS commands outside the proxy mutex read by snapshots.
-        let manager = ProxyManager::new(self.paths().proxy_snapshot());
+        let manager = crate::system::ProxyManager::new(self.paths().proxy_snapshot());
         system::net_diag::collect(
             &self.model(),
             &self.settings(),

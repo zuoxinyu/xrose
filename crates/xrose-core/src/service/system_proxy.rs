@@ -1,5 +1,6 @@
 //! Serialize desktop proxy changes on a blocking worker. Snapshots only read cached UI state.
 use super::*;
+use crate::system::ProxyManager;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Change {
@@ -28,7 +29,7 @@ impl AppService {
     pub fn open_system_proxy_settings(&self) {
         let service = self.clone();
         self.spawn(async move {
-            if !service.inner.proxy_backend.open_settings().await {
+            if !service.inner.system.proxy_backend().open_settings().await {
                 service.toast(ToastLevel::Error, match service.settings().language {
                     crate::settings::Language::Zh => "无法打开系统代理页面，请从系统网络设置中查看",
                     crate::settings::Language::En => "Could not open proxy settings. Open the network settings for this device.",
@@ -46,19 +47,22 @@ impl AppService {
             self.toast(ToastLevel::Info, "组网模式已接管系统流量，无需开启系统代理");
             return;
         }
-        let mut requests = self.inner.proxy_requests.lock();
-        self.queue_proxy(
-            &mut requests,
-            if enabled {
-                Change::Enable
-            } else {
-                Change::Restore
-            },
-        );
+        self.inner.system.with_proxy_requests(|requests| {
+            self.queue_proxy(
+                requests,
+                if enabled {
+                    Change::Enable
+                } else {
+                    Change::Restore
+                },
+            );
+        });
     }
 
     pub(super) fn recover_system_proxy(&self) {
-        self.queue_proxy(&mut self.inner.proxy_requests.lock(), Change::Recover);
+        self.inner
+            .system
+            .with_proxy_requests(|requests| self.queue_proxy(requests, Change::Recover));
     }
 
     #[cfg(windows)]
@@ -71,15 +75,16 @@ impl AppService {
         {
             return;
         }
-        let mut requests = self.inner.proxy_requests.lock();
         let settings = self.settings();
-        if requests.target.is_none()
-            && settings.startup_proxy
-            && settings.resume_system_proxy
-            && !settings.system_proxy
-        {
-            self.queue_proxy(&mut requests, Change::Enable);
-        }
+        self.inner.system.with_proxy_requests(|requests| {
+            if requests.target.is_none()
+                && settings.startup_proxy
+                && settings.resume_system_proxy
+                && !settings.system_proxy
+            {
+                self.queue_proxy(requests, Change::Enable);
+            }
+        });
     }
 
     fn queue_proxy(&self, requests: &mut Requests, change: Change) {
@@ -108,22 +113,23 @@ impl AppService {
         {
             return;
         }
-        let mut requests = self.inner.proxy_requests.lock();
-        let enabled = requests
-            .target
-            .unwrap_or_else(|| self.settings().system_proxy);
-        if enabled
-            && (requests.target.is_some()
-                || !matches!(
-                    self.system_proxy_status(),
-                    Some(
-                        system::proxy::SystemProxyStatus::Off
-                            | system::proxy::SystemProxyStatus::External
-                    )
-                ))
-        {
-            self.queue_proxy(&mut requests, Change::Refresh);
-        }
+        let settings_enabled = self.settings().system_proxy;
+        let status = self.system_proxy_status();
+        self.inner.system.with_proxy_requests(|requests| {
+            let enabled = requests.target.unwrap_or(settings_enabled);
+            if enabled
+                && (requests.target.is_some()
+                    || !matches!(
+                        status,
+                        Some(
+                            system::proxy::SystemProxyStatus::Off
+                                | system::proxy::SystemProxyStatus::External
+                        )
+                    ))
+            {
+                self.queue_proxy(requests, Change::Refresh);
+            }
+        });
     }
 
     pub(super) async fn suspend_proxy_for_mesh(&self) -> Result<()> {
@@ -160,31 +166,38 @@ impl AppService {
     }
 
     pub(super) fn stop_managed_proxy(&self) {
-        let mut requests = self.inner.proxy_requests.lock();
-        requests.stopping_core = true;
-        if requests.target.is_some() || self.settings().system_proxy {
-            self.queue_proxy(&mut requests, Change::Restore);
-        }
+        let system_proxy = self.settings().system_proxy;
+        self.inner.system.with_proxy_requests(|requests| {
+            requests.stopping_core = true;
+            if requests.target.is_some() || system_proxy {
+                self.queue_proxy(requests, Change::Restore);
+            }
+        });
     }
 
     pub(super) fn finish_core_stop(&self) {
-        self.inner.proxy_requests.lock().stopping_core = false;
+        self.inner
+            .system
+            .with_proxy_requests(|requests| requests.stopping_core = false);
     }
 
     fn run_proxy_changes(&self, op: Option<OpGuard>) {
         let _op = op;
-        let manager = self.inner.proxy.lock();
+        let manager = self.inner.system.lock_proxy();
         loop {
-            let next = {
-                let mut requests = self.inner.proxy_requests.lock();
-                match requests.next.take() {
-                    Some(enabled) if !requests.closing => enabled,
-                    _ => {
-                        requests.target = None;
-                        drop(_op);
-                        return;
-                    }
-                }
+            let next =
+                self.inner
+                    .system
+                    .with_proxy_requests(|requests| match requests.next.take() {
+                        Some(enabled) if !requests.closing => Some(enabled),
+                        _ => {
+                            requests.target = None;
+                            None
+                        }
+                    });
+            let Some(next) = next else {
+                drop(_op);
+                return;
             };
             let enabled = next.enabling();
             #[cfg(windows)]
@@ -199,11 +212,11 @@ impl AppService {
             match result {
                 Ok(()) => {
                     if !enabled {
-                        self.inner.pac.lock().take();
+                        self.inner.system.stop_pac();
                     }
                     #[cfg(target_os = "macos")]
                     if !enabled {
-                        self.inner.proxy_observation.write().clear_expected();
+                        self.inner.system.clear_proxy_expected();
                     }
                     self.record_proxy_state(enabled, Some(next));
                 }
@@ -216,11 +229,11 @@ impl AppService {
                         }
                     }
                     if enabled {
-                        self.inner.pac.lock().take();
+                        self.inner.system.stop_pac();
                     }
                     #[cfg(target_os = "macos")]
                     if !manager.has_snapshot() {
-                        self.inner.proxy_observation.write().clear_expected();
+                        self.inner.system.clear_proxy_expected();
                     }
                     self.record_proxy_state(manager.has_snapshot(), None);
                     self.notify(
@@ -246,15 +259,14 @@ impl AppService {
         use std::time::{Duration, Instant};
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
-            {
-                let requests = self.inner.proxy_requests.lock();
-                if requests.closing
+            let cancelled = self.inner.system.with_proxy_requests(|requests| {
+                requests.closing
                     || requests.stopping_core
                     || requests.next.is_some()
                     || self.inner.shutting_down.load(Ordering::Acquire)
-                {
-                    return false;
-                }
+            });
+            if cancelled {
+                return false;
             }
             let state = self.inner.core.state();
             if state.phase == ProcessPhase::Running
@@ -265,11 +277,12 @@ impl AppService {
             {
                 let latest = self.inner.core.state();
                 if latest.phase == ProcessPhase::Running && latest.pid == state.pid {
-                    let requests = self.inner.proxy_requests.lock();
-                    return requests.next.is_none()
-                        && !requests.stopping_core
-                        && !requests.closing
-                        && !self.inner.shutting_down.load(Ordering::Acquire);
+                    return self.inner.system.with_proxy_requests(|requests| {
+                        requests.next.is_none()
+                            && !requests.stopping_core
+                            && !requests.closing
+                            && !self.inner.shutting_down.load(Ordering::Acquire)
+                    });
                 }
             }
             if !matches!(state.phase, ProcessPhase::Starting | ProcessPhase::Running)
@@ -332,20 +345,10 @@ impl AppService {
             let pac = system::build_pac(&http.host, http.port, &direct_domains, &direct_cidrs);
 
             let plan = self.inner.core.mesh_plan();
-            let mut running = self.inner.pac.lock();
-            let url = if let Some(server) = running
-                .as_mut()
-                .filter(|s| s.info.port == settings.pac_port)
-            {
-                server.update_script(pac, &plan);
-                server.info.url.clone()
-            } else {
-                let server = PacServer::start(pac, settings.pac_port)?;
-                server.update_mesh(&plan);
-                let url = server.info.url.clone();
-                *running = Some(server);
-                url
-            };
+            let url = self
+                .inner
+                .system
+                .upsert_pac(pac, settings.pac_port, &plan)?;
             Some(url)
         } else {
             None
@@ -354,15 +357,12 @@ impl AppService {
         manager.apply_endpoints(&http.host, http.port, socks, pac_url.as_deref(), refresh)?;
         #[cfg(target_os = "macos")]
         {
-            self.inner.proxy_observation.write().expect(
-                &http.host,
-                http.port,
-                socks,
-                pac_url.as_deref(),
-            );
+            self.inner
+                .system
+                .expect_proxy(&http.host, http.port, socks, pac_url.as_deref());
         }
         if pac_url.is_none() {
-            self.inner.pac.lock().take();
+            self.inner.system.stop_pac();
         }
         Ok(())
     }
@@ -370,7 +370,7 @@ impl AppService {
     pub(super) fn system_proxy_status(&self) -> Option<system::proxy::SystemProxyStatus> {
         #[cfg(target_os = "macos")]
         {
-            self.inner.proxy_observation.read().status()
+            self.inner.system.system_proxy_status()
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -380,7 +380,7 @@ impl AppService {
 
     #[cfg(target_os = "macos")]
     pub fn observe_system_proxy(&self) -> Option<impl Drop> {
-        let observation = self.inner.proxy_observation.clone();
+        let observation = self.inner.system.clone_proxy_observation();
         system::proxy::observer::subscribe(observation)
     }
 
@@ -401,21 +401,20 @@ impl AppService {
     }
 
     pub(super) fn close_system_proxy(&self) {
-        let managed = {
-            let mut requests = self.inner.proxy_requests.lock();
+        let managed = self.inner.system.with_proxy_requests(|requests| {
             requests.closing = true;
             requests.next = None;
             requests.managed
-        };
+        });
         if managed {
-            let manager = self.inner.proxy.lock();
+            let manager = self.inner.system.lock_proxy();
             if let Err(err) = manager.restore() {
                 self.notify(ToastLevel::Error, format!("退出时还原系统代理失败：{err}"));
             } else {
                 self.record_proxy_state(false, None);
             }
         }
-        self.inner.pac.lock().take();
+        self.inner.system.stop_pac();
     }
 }
 
@@ -430,7 +429,10 @@ mod tests {
         let service = AppService::with_paths(AppPaths::from_root(dir.path())).unwrap();
         service.with_settings_for_test(|s| s.startup_proxy = true);
         service.record_proxy_state(true, Some(Change::Enable));
-        service.inner.proxy_requests.lock().managed = true;
+        service
+            .inner
+            .system
+            .with_proxy_requests(|requests| requests.managed = true);
         assert!(!service.inner.paths.proxy_snapshot().exists());
         service.close_system_proxy();
         let after_exit = Settings::load(&service.paths().settings_file()).unwrap();
@@ -469,7 +471,10 @@ mod tests {
         });
         service.resume_startup_proxy();
         assert!(!service.is_busy(&OpKind::Proxy));
-        service.inner.proxy_requests.lock().next = Some(Change::Restore);
+        service
+            .inner
+            .system
+            .with_proxy_requests(|requests| requests.next = Some(Change::Restore));
         assert!(!service.wait_for_proxy_listener());
         assert!(!service.inner.paths.proxy_snapshot().exists());
     }
@@ -479,7 +484,7 @@ mod tests {
         use std::time::Duration;
         let dir = tempfile::tempdir().unwrap();
         let service = AppService::with_paths(AppPaths::from_root(dir.path())).unwrap();
-        let backend = service.inner.proxy.lock();
+        let backend = service.inner.system.lock_proxy();
         service.set_system_proxy(true);
         service.set_system_proxy(false);
         service.reapply_system_proxy();
@@ -494,7 +499,10 @@ mod tests {
             .unwrap();
         });
         let result = rx.recv_timeout(Duration::from_secs(3));
-        let next = service.inner.proxy_requests.lock().next;
+        let next = service
+            .inner
+            .system
+            .with_proxy_requests(|requests| requests.next);
         drop(backend);
         task.join().unwrap();
         assert_eq!(result.unwrap(), (true, false));

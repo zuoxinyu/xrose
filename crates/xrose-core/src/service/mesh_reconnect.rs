@@ -356,7 +356,7 @@ impl AppService {
         id: &str,
     ) -> Result<()> {
         // A missed status response can leave a healthy worker behind. Confirm before starting.
-        let Ok(_helper) = self.inner.helper_lock.try_lock() else {
+        let Some(_helper) = self.inner.system.try_lock_helper() else {
             return Ok(());
         };
         self.inner
