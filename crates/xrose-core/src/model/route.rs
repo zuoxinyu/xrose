@@ -236,6 +236,7 @@ pub enum DomainStrategy {
     #[default]
     AsIs,
     PreferIpv4,
+    Ipv4Only,
     PreferIpv6,
     IpIfNonMatch,
     IpOnDemand,
@@ -246,6 +247,7 @@ impl DomainStrategy {
         match self {
             DomainStrategy::AsIs => "AsIs",
             DomainStrategy::PreferIpv4 => "prefer_ipv4",
+            DomainStrategy::Ipv4Only => "ipv4_only",
             DomainStrategy::PreferIpv6 => "prefer_ipv6",
             DomainStrategy::IpIfNonMatch => "IPIfNonMatch",
             DomainStrategy::IpOnDemand => "IPOnDemand",

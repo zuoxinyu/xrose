@@ -165,7 +165,7 @@ pub fn default_inbounds() -> Vec<Inbound> {
     vec![mixed, tun]
 }
 
-/// Expand the optional LAN listener without modifying the saved profile.
+/// Expand runtime inbound overrides without modifying the saved profile.
 pub(crate) fn effective_inbounds(
     model: &super::AppModel,
     settings: &crate::settings::Settings,
@@ -176,6 +176,13 @@ pub(crate) fn effective_inbounds(
         .filter(|i| i.enabled)
         .cloned()
         .collect();
+    if !settings.tun_ipv6 {
+        for inbound in &mut inbounds {
+            if inbound.kind == InboundKind::Tun {
+                inbound.tun.inet6_address.clear();
+            }
+        }
+    }
     if settings.allow_lan && settings.separate_lan_port {
         if let Some(primary) = inbounds.iter_mut().find(|i| i.kind == InboundKind::Mixed) {
             let mut lan = primary.clone();

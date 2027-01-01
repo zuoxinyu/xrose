@@ -345,7 +345,7 @@ impl CoreAdapter for SingBoxAdapter {
             let account = (inbound.allow_lan && settings.lan_auth).then_some(&settings.lan_account);
             match inbound.kind {
                 InboundKind::Tun => {
-                    let mut tun = tun_inbound(inbound, ctx.core_version.as_ref());
+                    let mut tun = tun_inbound(inbound, ctx.core_version.as_ref())?;
                     if ctx.mesh.active {
                         let mut excludes = inbound.tun.route_exclude_addresses.clone();
                         excludes.extend(ctx.mesh.routes.iter().map(|r| r.cidr.clone()));
@@ -878,8 +878,8 @@ impl CoreAdapter for SingBoxAdapter {
         // --- DNS ---------------------------------------------------------
         let mut dns_section = Value::Null;
         if model.dns.enabled {
-            let ipv4_only =
-                ctx.mesh_transport && ctx.mesh_exit.as_ref().is_some_and(|exit| !exit.ipv6);
+            let ipv4_only = model.routing.domain_strategy == DomainStrategy::Ipv4Only
+                || (ctx.mesh_transport && ctx.mesh_exit.as_ref().is_some_and(|exit| !exit.ipv6));
             let (dns, bootstrap_tag) = build_dns(
                 model,
                 &default_group,
@@ -1009,11 +1009,21 @@ impl CoreAdapter for SingBoxAdapter {
     }
 }
 
-fn tun_inbound(inbound: &Inbound, core_version: Option<&semver::Version>) -> Value {
+fn tun_inbound(inbound: &Inbound, core_version: Option<&semver::Version>) -> Result<Value> {
+    let addresses: Vec<&str> = [
+        inbound.tun.inet4_address.as_str(),
+        inbound.tun.inet6_address.as_str(),
+    ]
+    .into_iter()
+    .filter(|addr| !addr.is_empty())
+    .collect();
+    if addresses.is_empty() {
+        return Err(Error::config("TUN 至少需要一个 IPv4 或 IPv6 地址段"));
+    }
     let mut value = json!({
         "type": "tun",
         "tag": inbound.tag,
-        "address": [inbound.tun.inet4_address, inbound.tun.inet6_address],
+        "address": addresses,
         "mtu": inbound.tun.mtu,
         "auto_route": inbound.tun.auto_route,
         "strict_route": inbound.tun.strict_route
@@ -1029,7 +1039,7 @@ fn tun_inbound(inbound: &Inbound, core_version: Option<&semver::Version>) -> Val
     if !inbound.tun.route_exclude_addresses.is_empty() {
         value["route_exclude_address"] = json!(inbound.tun.route_exclude_addresses);
     }
-    value
+    Ok(value)
 }
 
 /// Minimal configuration used only by private per-node or chain probes.
@@ -2975,6 +2985,7 @@ fn build_dns(
         "ipv4_only"
     } else {
         match model.routing.domain_strategy {
+            DomainStrategy::Ipv4Only => "ipv4_only",
             DomainStrategy::PreferIpv4
             | DomainStrategy::IpIfNonMatch
             | DomainStrategy::IpOnDemand => "prefer_ipv4",
@@ -5255,5 +5266,70 @@ mod tests {
         );
         assert_eq!(mesh["route"]["auto_detect_interface"], false);
         assert_eq!(mesh["route"]["default_interface"], "ppp0");
+    }
+
+    #[test]
+    fn tun_ipv6_toggle_and_ipv4_only_domain_strategy() {
+        let (mut model, mut settings, ctx) = sample();
+        settings.tun_enabled = true;
+        settings.tun_ipv6 = true;
+        settings.sync_inbounds(&mut model);
+        let original_v6 = model
+            .inbounds
+            .iter()
+            .find(|i| i.kind == InboundKind::Tun)
+            .unwrap()
+            .tun
+            .inet6_address
+            .clone();
+        assert!(!original_v6.is_empty());
+
+        let dual_stack = SingBoxAdapter.compile(&model, &settings, &ctx).unwrap();
+        let tun_dual = dual_stack.json["inbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["type"] == "tun")
+            .unwrap();
+        assert_eq!(tun_dual["address"].as_array().unwrap().len(), 2);
+
+        settings.tun_ipv6 = false;
+        model.routing.domain_strategy = DomainStrategy::Ipv4Only;
+        model.dns.servers[0].strategy = Some("prefer_ipv6".into());
+        let ipv4_cfg = SingBoxAdapter.compile(&model, &settings, &ctx).unwrap();
+        let tun_v4 = ipv4_cfg.json["inbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["type"] == "tun")
+            .unwrap();
+        assert_eq!(tun_v4["address"], json!(["172.19.0.1/30"]));
+        // Saved profile keeps its configured IPv6 address for when the toggle is re-enabled.
+        assert_eq!(
+            model
+                .inbounds
+                .iter()
+                .find(|i| i.kind == InboundKind::Tun)
+                .unwrap()
+                .tun
+                .inet6_address,
+            original_v6
+        );
+        assert_eq!(ipv4_cfg.json["dns"]["strategy"], "ipv4_only");
+        let dns_rules = ipv4_cfg.json["dns"]["rules"].as_array().unwrap();
+        assert_eq!(
+            dns_rules[0],
+            json!({
+                "query_type": ["AAAA"],
+                "action": "predefined",
+                "rcode": "NOERROR",
+                "answer": []
+            })
+        );
+        assert!(dns_rules.iter().all(|rule| {
+            rule.get("strategy")
+                .and_then(Value::as_str)
+                .is_none_or(|s| s == "ipv4_only")
+        }));
     }
 }

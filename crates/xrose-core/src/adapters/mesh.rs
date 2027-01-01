@@ -199,6 +199,9 @@ pub fn mesh_runtime_model(
     let mut tun = Inbound::new("mesh-system-tun", InboundKind::Tun, 0);
     tun.tun.mtu = 1280;
     tun.tun.strict_route = settings.tun_strict_route;
+    if !settings.tun_ipv6 {
+        tun.tun.inet6_address.clear();
+    }
     tun.sniff = false;
     effective.inbounds = vec![tun];
 
@@ -897,5 +900,24 @@ mod tests {
         settings.tun_strict_route = true;
         let (effective_true, _) = mesh_runtime_model(&model, &settings, runtime).unwrap();
         assert!(effective_true.inbounds[0].tun.strict_route);
+    }
+
+    #[test]
+    fn mesh_runtime_model_respects_tun_ipv6() {
+        let (model, mut settings, ctx) = fixture();
+        let runtime = ctx.mesh_exit.as_ref().unwrap();
+        settings.tun_ipv6 = false;
+        let (effective, effective_settings) =
+            mesh_runtime_model(&model, &settings, runtime).unwrap();
+        assert!(effective.inbounds[0].tun.inet6_address.is_empty());
+        assert!(!effective_settings.tun_ipv6);
+
+        let compiled = super::super::adapter_for(CoreKind::SingBox)
+            .compile(&model, &settings, &ctx)
+            .unwrap();
+        assert_eq!(
+            compiled.json["inbounds"][0]["address"],
+            json!(["172.19.0.1/30"])
+        );
     }
 }

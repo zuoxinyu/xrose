@@ -93,6 +93,8 @@ pub struct SettingsPatch {
     #[serde(default)]
     pub tun_enabled: Option<bool>,
     #[serde(default)]
+    pub tun_ipv6: Option<bool>,
+    #[serde(default)]
     pub allow_lan: Option<bool>,
     #[serde(default)]
     pub separate_lan_port: Option<bool>,
@@ -1812,6 +1814,20 @@ fn apply_single_op(
                     field: "tun_enabled".into(),
                     before: json!(before),
                     after: json!(te),
+                });
+            }
+            if let Some(tun_ipv6) = patch.tun_ipv6 {
+                let before = settings.tun_ipv6;
+                settings.tun_ipv6 = tun_ipv6;
+                sim.touches_system_control = true;
+                if settings.effective_tun() || model.work_mode == WorkMode::Mesh {
+                    sim.requires_core_reload_if_running = true;
+                }
+                sim.diff.push(DiffItem {
+                    object_id: "settings".into(),
+                    field: "tun_ipv6".into(),
+                    before: json!(before),
+                    after: json!(tun_ipv6),
                 });
             }
             if let Some(lan) = patch.allow_lan {
