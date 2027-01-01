@@ -68,7 +68,7 @@ impl AppService {
     #[cfg(windows)]
     pub(super) fn resume_startup_proxy(&self) {
         if !self.is_running()
-            || self.inner.last_start_failed.load(Ordering::Relaxed)
+            || self.inner.engine.last_start_failed()
             || self.model().work_mode == WorkMode::Mesh
             || self.inner.mesh.is_proxy_suspended()
             || self.inner.paths.proxy_snapshot().exists()
@@ -261,14 +261,14 @@ impl AppService {
             if cancelled {
                 return false;
             }
-            let state = self.inner.core.state();
+            let state = self.inner.engine.core().state();
             if state.phase == ProcessPhase::Running
-                && let Some(http) = self.inner.core.active_proxy("http")
+                && let Some(http) = self.inner.engine.core().active_proxy("http")
                 && state
                     .pid
                     .is_some_and(|pid| crate::system::port_owner::owns_listener(pid, http.port))
             {
-                let latest = self.inner.core.state();
+                let latest = self.inner.engine.core().state();
                 if latest.phase == ProcessPhase::Running && latest.pid == state.pid {
                     return self.inner.system.with_proxy_requests(|requests| {
                         requests.next.is_none()
@@ -307,20 +307,22 @@ impl AppService {
     fn apply_desktop_proxy(&self, manager: &ProxyManager, refresh: bool) -> crate::Result<()> {
         let http = self
             .inner
-            .core
+            .engine
+            .core()
             .active_proxy("http")
             .ok_or_else(|| Error::other("请先启动带 HTTP 或混合入站的内核，再开启系统代理"))?;
-        let socks = self.inner.core.active_proxy("socks");
+        let socks = self.inner.engine.core().active_proxy("socks");
         let settings = self.settings();
         let model = self
             .inner
-            .core
+            .engine
+            .core()
             .applied_model()
             .unwrap_or_else(|| (*self.model()).clone());
         let pac_url = if system::pac::use_pac(
             settings.pac_enabled,
             model.work_mode,
-            self.inner.core.native_tun_active(),
+            self.inner.engine.core().native_tun_active(),
         ) {
             let mut direct_domains = Vec::new();
             let mut direct_cidrs = vec![
@@ -337,7 +339,7 @@ impl AppService {
             }
             let pac = system::build_pac(&http.host, http.port, &direct_domains, &direct_cidrs);
 
-            let plan = self.inner.core.mesh_plan();
+            let plan = self.inner.engine.core().mesh_plan();
             let url = self
                 .inner
                 .system

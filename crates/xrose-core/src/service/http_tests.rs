@@ -207,10 +207,11 @@ impl AppService {
             return None;
         }
         let settings = self.settings();
-        let bypass_tun = self.inner.core.native_tun_active();
+        let bypass_tun = self.inner.engine.core().native_tun_active();
         let core = self
             .inner
-            .core
+            .engine
+            .core()
             .state()
             .core
             .filter(|_| bypass_tun)
@@ -230,7 +231,7 @@ impl AppService {
         if targets.is_empty() {
             return None;
         }
-        let binary = match self.inner.core.resolve_binary(core, &settings) {
+        let binary = match self.inner.engine.core().resolve_binary(core, &settings) {
             Ok(binary) => binary,
             Err(error) => {
                 self.toast(ToastLevel::Error, test_error_message(error));
@@ -319,7 +320,7 @@ impl AppService {
                     Ok(_) => latency_mode.detail_label().into(),
                     Err(error) => {
                         let reason = test_error_message(error);
-                        service.inner.core.logs().push(
+                        service.inner.engine.core().logs().push(
                             LogStream::App,
                             LogLevel::Warn,
                             format!(
@@ -454,7 +455,7 @@ impl AppService {
                                 .diagnostic
                                 .as_deref()
                                 .unwrap_or("所有探测请求均超时或连接失败");
-                            service.inner.core.logs().push(
+                            service.inner.engine.core().logs().push(
                                 LogStream::App,
                                 LogLevel::Warn,
                                 format!("可达性检测全部未通过（{label}）：{reason}"),
@@ -469,7 +470,7 @@ impl AppService {
                     }
                     Err(error) => {
                         let msg = test_error_message(error);
-                        service.inner.core.logs().push(
+                        service.inner.engine.core().logs().push(
                             LogStream::App,
                             LogLevel::Warn,
                             format!(
@@ -541,7 +542,8 @@ impl AppService {
             &snapshot,
             &self.model(),
             self.inner
-                .core
+                .engine
+                .core()
                 .mesh_exit_runtime()
                 .map(|runtime| runtime.node),
             profile,
@@ -590,7 +592,8 @@ impl AppService {
                     &snapshot,
                     &self.model(),
                     self.inner
-                        .core
+                        .engine
+                        .core()
                         .mesh_exit_runtime()
                         .map(|runtime| runtime.node),
                     profile,

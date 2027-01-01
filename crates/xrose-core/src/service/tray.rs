@@ -89,7 +89,9 @@ impl AppService {
             && target.node == id
             && self.tray_probe_target().as_ref() == Some(target)
         {
-            *self.inner.failed_proxy_probe.lock() = (!ok).then(|| target.clone());
+            self.inner
+                .engine
+                .set_failed_proxy_probe((!ok).then(|| target.clone()));
         }
     }
 
@@ -105,9 +107,9 @@ impl AppService {
         };
         let easytier = self.inner.mesh.controller().phase(MeshProvider::EasyTier);
         let tailscale = self.inner.mesh.controller().phase(MeshProvider::Tailscale);
-        let failed = self.inner.failed_proxy_probe.lock().clone();
+        let failed = self.inner.engine.failed_proxy_probe_clone();
         let failed_probe = failed.is_some() && failed == self.tray_probe_target();
-        let mode = self.inner.core.applied_work_mode();
+        let mode = self.inner.engine.core().applied_work_mode();
         let mesh_connected = if mode == Some(WorkMode::Mesh) {
             self.model()
                 .mesh_mode
@@ -136,7 +138,7 @@ impl AppService {
         let indicator = TrayIndicator::resolve(
             process.phase,
             mode,
-            self.inner.last_start_failed.load(Ordering::Relaxed)
+            self.inner.engine.last_start_failed()
                 || (process.phase == ProcessPhase::Starting && process.restarts > 0),
             failed_probe,
             mesh_connected,

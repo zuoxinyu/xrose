@@ -44,12 +44,10 @@ impl AppService {
             .statistics()
             .generation
             .fetch_add(1, Ordering::SeqCst);
-        self.inner
-            .telemetry
-            .statistics()
-            .data
-            .lock()
-            .rebase(enabled, CoreEpoch::from_state(&self.inner.core.state()));
+        self.inner.telemetry.statistics().data.lock().rebase(
+            enabled,
+            CoreEpoch::from_state(&self.inner.engine.core().state()),
+        );
     }
 
     pub fn set_traffic_statistics_enabled(&self, enabled: bool) {
@@ -220,7 +218,7 @@ impl AppService {
                         .statistics()
                         .data
                         .lock()
-                        .clear(CoreEpoch::from_state(&service.inner.core.state()));
+                        .clear(CoreEpoch::from_state(&service.inner.engine.core().state()));
                 }
                 _ => service.toast(ToastLevel::Error, "清空统计失败，请检查数据库权限后重试"),
             }
@@ -296,7 +294,7 @@ impl AppService {
     /// Best-effort final sample during exit; bounded so an unresponsive core or
     /// Windows closed-port TCP retry never delays shutdown.
     pub(super) async fn poll_traffic_statistics_for_shutdown(&self, budget: std::time::Duration) {
-        if self.inner.core.state().phase != crate::core::ProcessPhase::Running {
+        if self.inner.engine.core().state().phase != crate::core::ProcessPhase::Running {
             return;
         }
         let _ = tokio::time::timeout(budget, self.poll_traffic_statistics()).await;
@@ -305,11 +303,12 @@ impl AppService {
     /// Serialize manual refreshes and monitor ticks against the same counter baselines.
     pub(super) async fn poll_traffic_statistics(&self) {
         let _guard = self.inner.telemetry.statistics().operation.lock().await;
-        let state = self.inner.core.state();
+        let state = self.inner.engine.core().state();
         let Some(epoch) = CoreEpoch::from_state(&state) else {
             return;
         };
-        let Some((model, settings, inbound_tags)) = self.inner.core.statistics_context() else {
+        let Some((model, settings, inbound_tags)) = self.inner.engine.core().statistics_context()
+        else {
             return;
         };
         let generation = self
@@ -326,7 +325,7 @@ impl AppService {
                     .statistics()
                     .generation
                     .load(Ordering::SeqCst)
-                && CoreEpoch::from_state(&self.inner.core.state()).as_ref() == Some(&epoch)
+                && CoreEpoch::from_state(&self.inner.engine.core().state()).as_ref() == Some(&epoch)
         };
         let at = crate::util::now_unix;
         let success = if epoch.core == CoreKind::SingBox {
@@ -346,7 +345,12 @@ impl AppService {
                 }
                 _ => false,
             }
-        } else if let Ok(binary) = self.inner.core.resolve_binary(CoreKind::Xray, &settings) {
+        } else if let Ok(binary) = self
+            .inner
+            .engine
+            .core()
+            .resolve_binary(CoreKind::Xray, &settings)
+        {
             match XrayStatsClient::new(binary, settings.stats_port)
                 .query()
                 .await

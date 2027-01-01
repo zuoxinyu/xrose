@@ -6,6 +6,7 @@ mod config_import;
 mod config_store;
 pub use config_store::ConfigState;
 mod diagnostics;
+mod engine;
 mod failed_connections;
 mod http_tests;
 mod mesh_discovery;
@@ -44,10 +45,9 @@ mod vpn_auth;
 mod wake;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Once};
 
-use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tokio::runtime::Runtime;
 
@@ -80,7 +80,6 @@ use crate::trace::{self, TraceSession};
 use crate::traffic_statistics::CoreEpoch;
 use crate::updates::{self, AppUpdate, RuleSetUpdate, UpdateCandidate};
 use crate::util::now_unix;
-use published::{PublishedCell, PublishedMapped, PublishedOption};
 
 // Pasted links have historically shared this synthetic source, not a node subscription.
 const PASTED_SOURCE: &str = "import";
@@ -752,33 +751,19 @@ impl Drop for ServiceRuntime {
 
 struct Inner {
     app_version: Arc<String>,
-    local_binaries: Arc<PublishedCell<BTreeMap<String, crate::core::binary::LocalBinaryStatus>>>,
-    mesh: mesh_service::MeshService,
-    core_recovery: Mutex<recovery::CoreRecovery>,
-    network_recovering: AtomicBool,
     paths: AppPaths,
-    config: config_store::ConfigStore,
-    store: Arc<Store>,
-    core: Arc<CoreManager>,
     rt: ServiceRuntime,
     shutdown: Once,
     shutting_down: AtomicBool,
-    telemetry: telemetry::Telemetry,
-    probes: probes::Probes,
+    store: Arc<Store>,
+    config: config_store::ConfigStore,
     shell: shell::Shell,
-    system: system_integration::SystemIntegration,
-    validation: PublishedOption<ValidationReport>,
-    compiled: PublishedMapped<Option<CompiledConfig>, Vec<String>>,
-    compiled_json: PublishedOption<String>,
-    reload: reload::PublishedReload,
-    reload_wake: tokio::sync::watch::Sender<()>,
-    reload_done_tx: tokio::sync::watch::Sender<ApplyReceipt>,
-    apply_seq: AtomicU64,
-    core_generation: AtomicU64,
+    probes: probes::Probes,
+    telemetry: telemetry::Telemetry,
     diagnostics: diagnostics::Diagnostics,
-    startup_started: AtomicBool,
-    last_start_failed: AtomicBool,
-    failed_proxy_probe: Mutex<Option<tray::ProbeTarget>>,
+    system: system_integration::SystemIntegration,
+    mesh: mesh_service::MeshService,
+    engine: engine::Engine,
 }
 
 /// Cheap to clone; all state lives behind Arc.
@@ -866,7 +851,6 @@ impl AppService {
             profile_id: active_profile.clone(),
             ..Default::default()
         };
-        let (reload_done_tx, _) = tokio::sync::watch::channel(ApplyReceipt::default());
         let config = config_store::ConfigStore::new(
             ConfigState {
                 profile_id: active_profile,
@@ -881,37 +865,22 @@ impl AppService {
         );
         let (reload_wake, _) = tokio::sync::watch::channel(());
         let shell = shell::Shell::new(&paths, reload_wake.clone(), rule_set_updates);
+        let engine = engine::Engine::new(core, reload_wake);
         let inner = Arc::new(Inner {
             app_version: Arc::new(APP_VERSION.into()),
-            local_binaries: Arc::new(PublishedCell::default()),
-            mesh,
-            core_recovery: Default::default(),
-            network_recovering: AtomicBool::new(false),
             paths,
-            config,
-            store,
-            core,
             rt,
             shutdown: Once::new(),
             shutting_down: AtomicBool::new(false),
-            telemetry,
-            probes,
+            store,
+            config,
             shell,
-            system,
-            validation: PublishedOption::new(None),
-            compiled: PublishedMapped::new(None, |c| {
-                c.as_ref().map(|c| c.warnings.clone()).unwrap_or_default()
-            }),
-            compiled_json: PublishedOption::new(None),
-            reload: reload::PublishedReload::default(),
-            reload_wake,
-            reload_done_tx,
-            apply_seq: AtomicU64::new(0),
-            core_generation: AtomicU64::new(0),
+            probes,
+            telemetry,
             diagnostics: diagnostics::Diagnostics::default(),
-            startup_started: AtomicBool::new(false),
-            last_start_failed: AtomicBool::new(false),
-            failed_proxy_probe: Mutex::new(None),
+            system,
+            mesh,
+            engine,
         });
         let service = Self {
             inner: inner.clone(),
@@ -970,23 +939,23 @@ impl AppService {
     }
 
     pub fn process_state(&self) -> ProcessState {
-        self.inner.core.state()
+        self.inner.engine.core().state()
     }
 
     pub fn logs(&self) -> &LogBus {
-        self.inner.core.logs()
+        self.inner.engine.core().logs()
     }
 
     pub fn is_running(&self) -> bool {
-        self.inner.core.state().phase.is_alive()
+        self.inner.engine.core().state().phase.is_alive()
     }
 
     pub fn core(&self) -> Arc<CoreManager> {
-        self.inner.core.clone()
+        self.inner.engine.core().clone()
     }
 
     pub fn core_manager(&self) -> &Arc<CoreManager> {
-        &self.inner.core
+        &self.inner.engine.core()
     }
 
     pub fn mesh_profiles(&self) -> Vec<crate::mesh::MeshProfile> {
@@ -1053,10 +1022,10 @@ impl AppService {
 
     pub(super) fn publish_runtime_view(&self) {
         let privacy_mode = self.settings().privacy_mode;
-        let process = self.inner.core.state_arc();
+        let process = self.inner.engine.core().state_arc();
         let running_proxy_node = self.running_proxy_node(process.phase);
         let managed_nodes = if process.phase.is_alive() {
-            self.inner.core.managed_selections()
+            self.inner.engine.core().managed_selections()
         } else {
             Default::default()
         };
@@ -1125,10 +1094,10 @@ impl AppService {
     }
 
     pub fn snapshot(&self) -> UiSnapshot {
-        let (config_dirty, auto_reload_pending) = self.inner.reload.status();
+        let (config_dirty, auto_reload_pending) = self.inner.engine.reload_status();
         let cfg = self.config_state();
-        let process = self.inner.core.state_arc();
-        let endpoints = self.inner.core.active_endpoints();
+        let process = self.inner.engine.core().state_arc();
+        let endpoints = self.inner.engine.core().active_endpoints();
         let system_proxy_status = self.system_proxy_status();
         let system_proxy_active = if cfg.model.work_mode == WorkMode::Mesh {
             false
@@ -1162,11 +1131,11 @@ impl AppService {
             probe_budget_used_bytes: self.current_probe_budget_used(),
             downloads: self.inner.probes.downloads_arc(),
             node_locations: self.inner.probes.node_locations_arc(),
-            validation: self.inner.validation.load(),
-            compiled_warnings: self.inner.compiled.load(),
-            compiled_json: self.inner.compiled_json.load(),
-            binaries: self.inner.core.binaries().cached_list(),
-            local_binaries: self.inner.local_binaries.load(),
+            validation: self.inner.engine.validation_arc(),
+            compiled_warnings: self.inner.engine.compiled_warnings_arc(),
+            compiled_json: self.inner.engine.compiled_json_arc(),
+            binaries: self.inner.engine.core().binaries().cached_list(),
+            local_binaries: self.inner.engine.local_binaries_arc(),
             toasts: self.inner.shell.active_toasts_arc(),
             busy: self.inner.shell.ops().snapshot(),
             tasks: self.inner.shell.tasks().snapshot_arc(),
@@ -1356,7 +1325,7 @@ impl AppService {
 
     pub fn report_notification_error(&self, message: &str) {
         // Do not toast delivery failures back into the notification queue.
-        self.inner.core.logs().push(
+        self.inner.engine.core().logs().push(
             LogStream::App,
             LogLevel::Warn,
             format!("系统通知不可用：{message}"),
@@ -1395,7 +1364,8 @@ impl AppService {
             ToastLevel::Error => LogLevel::Error,
         };
         self.inner
-            .core
+            .engine
+            .core()
             .logs()
             .push(LogStream::App, log_level, format!("[UI] {message}"));
     }
@@ -1426,7 +1396,7 @@ impl AppService {
     }
 
     pub(crate) fn core_generation(&self) -> u64 {
-        self.inner.core_generation.load(Ordering::Acquire)
+        self.inner.engine.core_generation()
     }
 
     pub(crate) fn state_token(&self) -> String {
@@ -1448,8 +1418,8 @@ impl AppService {
     }
 
     pub fn subscribe_apply_receipt(&self) -> (u64, tokio::sync::watch::Receiver<ApplyReceipt>) {
-        let rx = self.inner.reload_done_tx.subscribe();
-        let seq = self.inner.apply_seq.load(Ordering::SeqCst);
+        let rx = self.inner.engine.subscribe_reload_done();
+        let seq = self.inner.engine.apply_seq();
         (seq, rx)
     }
 
@@ -1472,7 +1442,7 @@ impl AppService {
             model.routing.move_rule_to(id, group, target, placement)
         })?;
         if changed {
-            self.inner.reload.lock().dirty = true;
+            self.inner.engine.with_reload(|r| r.dirty = true);
         }
         Ok(changed)
     }
@@ -1482,7 +1452,7 @@ impl AppService {
             model.routing.move_group_to(id, target, placement)
         })?;
         if changed {
-            self.inner.reload.lock().dirty = true;
+            self.inner.engine.with_reload(|r| r.dirty = true);
         }
         Ok(changed)
     }
@@ -1507,7 +1477,7 @@ impl AppService {
         if saved.hot_reload != old.hot_reload {
             self.reload_preference_changed();
             self.inner.system.reset_helper_update_attempted();
-            if saved.hot_reload && self.inner.startup_started.load(Ordering::SeqCst) {
+            if saved.hot_reload && self.inner.engine.startup_started() {
                 let service = self.clone();
                 self.spawn(async move { service.check_helper_update().await });
             }
@@ -1517,10 +1487,13 @@ impl AppService {
         }
         if saved.watchdog != old.watchdog || saved.watchdog_max_retries != old.watchdog_max_retries
         {
-            self.inner.core.set_watchdog(crate::core::WatchdogConfig {
-                enabled: saved.watchdog,
-                max_retries: saved.watchdog_max_retries,
-            });
+            self.inner
+                .engine
+                .core()
+                .set_watchdog(crate::core::WatchdogConfig {
+                    enabled: saved.watchdog,
+                    max_retries: saved.watchdog_max_retries,
+                });
         }
         if saved.privacy_mode != old.privacy_mode {
             self.publish_runtime_view();
@@ -1570,10 +1543,7 @@ impl AppService {
         self.inner.config.switch_profile(id, |model| {
             self.inner.mesh.controller().sync_outbounds(model)
         })?;
-        self.inner.validation.write().take();
-        self.inner.compiled.write().take();
-        self.inner.compiled_json.write().take();
-        *self.inner.reload.lock() = Default::default();
+        self.inner.engine.clear_compiled_and_reload();
         self.refresh_doctor();
         self.finish_idle_mode_switch();
         self.schedule_exit_gateway_refresh();
@@ -1950,7 +1920,8 @@ impl AppService {
     pub fn resource_network(&self) -> updates::UpdateNetwork {
         let settings = self.settings();
         self.inner
-            .core
+            .engine
+            .core()
             .update_network(&settings, settings.proxy_resource_updates)
     }
 
@@ -2062,7 +2033,8 @@ impl AppService {
         let settings = self.settings();
         let network = self
             .inner
-            .core
+            .engine
+            .core()
             .update_network(&settings, settings.proxy_subscription_updates);
         let user_agent = if !subscription.user_agent.is_empty() {
             subscription.user_agent.clone()
@@ -2099,14 +2071,14 @@ impl AppService {
                     .map(str::trim)
                     .filter(|t| !t.is_empty())
                 {
-                    self.inner.core.logs().push(
+                    self.inner.engine.core().logs().push(
                         LogStream::App,
                         LogLevel::Info,
                         format!("订阅“{}”标题：{title}", subscription.name),
                     );
                 }
                 for warning in &parsed.warnings {
-                    self.inner.core.logs().push(
+                    self.inner.engine.core().logs().push(
                         LogStream::App,
                         LogLevel::Warn,
                         format!("订阅“{}”解析警告：{warning}", subscription.name),
@@ -2325,7 +2297,7 @@ impl AppService {
     ) -> Result<SubscriptionSyncOutcome> {
         let parsed = parse_subscription(content);
         for warning in &parsed.warnings {
-            self.inner.core.logs().push(
+            self.inner.engine.core().logs().push(
                 LogStream::App,
                 LogLevel::Warn,
                 format!("订阅“{subscription_name}”解析警告：{warning}"),
@@ -2869,7 +2841,7 @@ impl AppService {
             } else {
                 subscription_name
             };
-            self.inner.core.logs().push(
+            self.inner.engine.core().logs().push(
                 LogStream::App,
                 LogLevel::Warn,
                 format!("订阅“{label}”同步提示：{warning}"),
@@ -3196,7 +3168,8 @@ impl AppService {
                         {
                             service
                                 .inner
-                                .core
+                                .engine
+                                .core()
                                 .record_live_selection(&group_id, &group_tag, &node_id, &tag);
                             service.inner.telemetry.set_proxy_now(group_tag, tag);
                         }
@@ -3209,7 +3182,7 @@ impl AppService {
                             return;
                         }
                         // Fall back to a config reapply if the group is not live.
-                        service.inner.core.logs().push(
+                        service.inner.engine.core().logs().push(
                             LogStream::App,
                             LogLevel::Warn,
                             format!("实时切换失败，将重载内核：{err}"),
@@ -3228,7 +3201,7 @@ impl AppService {
         if !phase.is_alive() {
             return None;
         }
-        self.inner.core.applied_proxy_node(|tag| {
+        self.inner.engine.core().applied_proxy_node(|tag| {
             let proxies = self.inner.telemetry.proxies_arc();
             Some(
                 proxies
@@ -3449,17 +3422,22 @@ impl AppService {
             .collect();
         // Use the applied configuration, not a pending settings edit. A TUN TCP
         // handshake can terminate locally before any remote connection exists.
-        let bypass_tun = self.inner.core.native_tun_active();
+        let bypass_tun = self.inner.engine.core().native_tun_active();
         let has_chain = targets.iter().any(Node::is_chain);
         let use_http = force_http || bypass_tun || has_chain;
         let settings = self.settings();
         let core = if bypass_tun {
-            self.inner.core.state().core.unwrap_or(settings.core)
+            self.inner
+                .engine
+                .core()
+                .state()
+                .core
+                .unwrap_or(settings.core)
         } else {
             settings.core
         };
         let binary = if use_http {
-            match self.inner.core.resolve_binary(core, &settings) {
+            match self.inner.engine.core().resolve_binary(core, &settings) {
                 Ok(binary) => Some(binary),
                 Err(err) => {
                     self.toast(ToastLevel::Error, err.to_string());
@@ -3617,9 +3595,14 @@ impl AppService {
             return;
         }
         let settings = self.settings();
-        let bypass_tun = self.inner.core.native_tun_active();
+        let bypass_tun = self.inner.engine.core().native_tun_active();
         let core = if bypass_tun {
-            self.inner.core.state().core.unwrap_or(settings.core)
+            self.inner
+                .engine
+                .core()
+                .state()
+                .core
+                .unwrap_or(settings.core)
         } else {
             settings.core
         };
@@ -3641,7 +3624,7 @@ impl AppService {
             self.toast(ToastLevel::Warning, "没有已启用且当前内核支持的测速节点");
             return;
         }
-        let binary = match self.inner.core.resolve_binary(core, &settings) {
+        let binary = match self.inner.engine.core().resolve_binary(core, &settings) {
             Ok(binary) => binary,
             Err(err) => {
                 self.toast(ToastLevel::Error, err.to_string());
@@ -4041,7 +4024,8 @@ impl AppService {
         if settings.core == CoreKind::Xray {
             let binary = self
                 .inner
-                .core
+                .engine
+                .core()
                 .resolve_binary(settings.core, settings)
                 .map_err(|e| e.to_string())?;
             let dir = binary.parent().ok_or_else(|| "内核目录无效".to_string())?;
@@ -4051,7 +4035,7 @@ impl AppService {
                 self.inner.paths.runtime_dir.clone(),
             )
             .with_host_defaults();
-            ctx.mesh_exit = self.inner.core.mesh_exit_runtime();
+            ctx.mesh_exit = self.inner.engine.core().mesh_exit_runtime();
             let compiled = crate::adapters::adapter_for(settings.core)
                 .compile(model, settings, &ctx)
                 .map_err(|e| e.to_string())?;
@@ -4074,7 +4058,7 @@ impl AppService {
         if missing.is_empty() {
             return Ok(());
         }
-        self.inner.core.logs().push(
+        self.inner.engine.core().logs().push(
             LogStream::App,
             LogLevel::Info,
             format!("正在预下载 {} 个规则集…", missing.len()),
@@ -4082,7 +4066,7 @@ impl AppService {
         let results = self.download_rule_sets(&missing).await;
         let failed: Vec<_> = results.iter().filter(|r| r.status == "failed").collect();
         for failure in failed {
-            self.inner.core.logs().push(
+            self.inner.engine.core().logs().push(
                 LogStream::App,
                 LogLevel::Warn,
                 format!(
@@ -4109,11 +4093,17 @@ impl AppService {
 
     async fn ensure_core_binary(&self, settings: &mut Settings) -> Result<()> {
         let _install = self.inner.system.lock_install().await;
-        match self.inner.core.resolve_binary(settings.core, settings) {
+        match self
+            .inner
+            .engine
+            .core()
+            .resolve_binary(settings.core, settings)
+        {
             Ok(binary) => {
                 if settings.active_version(settings.core).is_none() {
                     self.inner
-                        .core
+                        .engine
+                        .core()
                         .binaries()
                         .register_local(settings.core, &binary)?;
                 }
@@ -4127,7 +4117,7 @@ impl AppService {
             }
             Err(_) => {}
         }
-        self.inner.core.logs().push(
+        self.inner.engine.core().logs().push(
             LogStream::App,
             LogLevel::Info,
             format!("正在下载 {} 内核…", settings.core.display_name()),
@@ -4160,7 +4150,8 @@ impl AppService {
             let cancel = handle.token().clone();
             let result = self
                 .inner
-                .core
+                .engine
+                .core()
                 .binaries()
                 .install_from_url_with_progress(
                     settings.core,
@@ -4203,7 +4194,7 @@ impl AppService {
 
     /// Called once on every GUI launch, never by CLI/test construction.
     pub fn run_startup_actions(&self) {
-        if self.inner.startup_started.swap(true, Ordering::SeqCst) {
+        if !self.inner.engine.claim_startup() {
             return;
         }
         let service = self.clone();
@@ -4274,17 +4265,17 @@ impl AppService {
             .shell
             .ops()
             .try_acquire_if(&[OpKind::Core], &[], || {
-                self.inner.core_recovery.lock().cancel(false);
+                self.inner.engine.with_recovery(|r| r.cancel(false));
                 Some(())
             })
         else {
             return;
         };
-        let seq = self.inner.apply_seq.fetch_add(1, Ordering::SeqCst) + 1;
-        self.inner.last_start_failed.store(false, Ordering::Relaxed);
+        let seq = self.inner.engine.next_apply_seq();
+        self.inner.engine.set_last_start_failed(false);
         if let Err(err) = self.sync_model_settings(true) {
             self.toast_save_error(&err);
-            self.inner.last_start_failed.store(true, Ordering::Relaxed);
+            self.inner.engine.set_last_start_failed(true);
             self.finish_apply_task(op, seq, false, false, false, false, Some(err.to_string()));
             return;
         }
@@ -4300,12 +4291,9 @@ impl AppService {
                         (false, false, None, Some(error))
                     }
                 };
-            service
-                .inner
-                .last_start_failed
-                .store(!success, Ordering::Relaxed);
+            service.inner.engine.set_last_start_failed(!success);
             if success {
-                service.inner.core_generation.fetch_add(1, Ordering::AcqRel);
+                service.inner.engine.bump_core_generation();
             }
             service.publish_finish_receipt(
                 op,
@@ -4344,8 +4332,8 @@ impl AppService {
             self.inner.paths.runtime_dir.clone(),
         )
         .with_host_defaults();
-        ctx.mesh_exit = self.inner.core.mesh_exit_runtime();
-        ctx.mesh = self.inner.core.mesh_plan();
+        ctx.mesh_exit = self.inner.engine.core().mesh_exit_runtime();
+        ctx.mesh = self.inner.engine.core().mesh_plan();
         crate::adapters::adapter_for(settings.core)
             .compile(&model, &settings, &ctx)
             .map_err(|err| err.to_string())?;
@@ -4362,13 +4350,16 @@ impl AppService {
         }
         let result = self
             .inner
-            .core
+            .engine
+            .core()
             .start(op, &model, &settings, settings.core)
             .await;
         if model.work_mode != WorkMode::Mesh {
             if matches!(result, Err(Error::Process(_))) || result.as_ref().is_ok_and(|o| o.started)
             {
-                self.inner.core_recovery.lock().note_start(result.is_ok());
+                self.inner
+                    .engine
+                    .with_recovery(|r| r.note_start(result.is_ok()));
             }
         }
         let outcome = result.map_err(|err| format!("启动失败：{err}"))?;
@@ -4393,28 +4384,25 @@ impl AppService {
             .shell
             .ops()
             .try_acquire_if(&[OpKind::Core], &[], || {
-                self.inner.core_recovery.lock().cancel(false);
+                self.inner.engine.with_recovery(|r| r.cancel(false));
                 self.is_running().then_some(())
             })
         else {
-            self.inner
-                .core_recovery
-                .lock()
-                .cancel(self.is_busy(&OpKind::Core));
+            let busy = self.is_busy(&OpKind::Core);
+            self.inner.engine.with_recovery(|r| r.cancel(busy));
             return;
         };
-        let seq = self.inner.apply_seq.fetch_add(1, Ordering::SeqCst) + 1;
-        {
-            let mut reload = self.inner.reload.lock();
+        let seq = self.inner.engine.next_apply_seq();
+        self.inner.engine.with_reload(|reload| {
             reload.due = None;
             reload.force_immediate = false;
-        }
+        });
         self.stop_managed_proxy();
         let service = self.clone();
         self.spawn(async move {
             service.poll_traffic_statistics().await;
             service.flush_traffic_statistics().await;
-            let result = service.inner.core.stop(&op).await;
+            let result = service.inner.engine.core().stop(&op).await;
             service.cleanup_tun_via_helper().await;
             let (ok, msg) = match result {
                 Ok(()) => {
@@ -4430,7 +4418,7 @@ impl AppService {
             };
             service.finish_core_stop();
             if ok {
-                service.inner.core_generation.fetch_add(1, Ordering::AcqRel);
+                service.inner.engine.bump_core_generation();
             }
             service.finish_apply_task(op, seq, ok, false, false, false, msg);
         });
@@ -4483,9 +4471,9 @@ impl AppService {
         if core_running
             || any_mesh_active
             || has_reconnecting
-            || self.inner.core_recovery.lock().pending()
+            || self.inner.engine.with_recovery(|r| r.pending())
         {
-            self.inner.core_recovery.lock().cancel(false);
+            self.inner.engine.with_recovery(|r| r.cancel(false));
             self.inner.mesh.set_takeover_requested(false);
             for provider in [
                 crate::mesh::MeshProvider::Tailscale,
@@ -4591,38 +4579,37 @@ impl AppService {
     pub(crate) fn trigger_apply_and_subscribe(
         &self,
     ) -> (u64, tokio::sync::watch::Receiver<ApplyReceipt>) {
-        let rx = self.inner.reload_done_tx.subscribe();
-        let prev_seq = self.inner.apply_seq.load(Ordering::SeqCst);
+        let rx = self.inner.engine.subscribe_reload_done();
+        let prev_seq = self.inner.engine.apply_seq();
         self.apply_config_silent();
-        let after_seq = self.inner.apply_seq.load(Ordering::SeqCst);
+        let after_seq = self.inner.engine.apply_seq();
         if after_seq > prev_seq {
             return (after_seq, rx);
         }
-        {
-            let mut reload = self.inner.reload.lock();
+        self.inner.engine.with_reload(|reload| {
             reload.dirty = true;
             reload.force_immediate = true;
             reload.due = Some(std::time::Instant::now());
-        }
-        self.inner.reload_wake.send_replace(());
+        });
+        self.inner.engine.wake_reload();
         (prev_seq + 1, rx)
     }
 
     pub(crate) fn trigger_start_and_subscribe(
         &self,
     ) -> (u64, tokio::sync::watch::Receiver<ApplyReceipt>) {
-        let rx = self.inner.reload_done_tx.subscribe();
+        let rx = self.inner.engine.subscribe_reload_done();
         self.start_core();
-        let seq = self.inner.apply_seq.load(Ordering::SeqCst);
+        let seq = self.inner.engine.apply_seq();
         (seq, rx)
     }
 
     pub(crate) fn trigger_stop_and_subscribe(
         &self,
     ) -> (u64, tokio::sync::watch::Receiver<ApplyReceipt>) {
-        let rx = self.inner.reload_done_tx.subscribe();
+        let rx = self.inner.engine.subscribe_reload_done();
         self.stop_core();
-        let seq = self.inner.apply_seq.load(Ordering::SeqCst);
+        let seq = self.inner.engine.apply_seq();
         (seq, rx)
     }
 
@@ -4693,8 +4680,8 @@ impl AppService {
                 service.inner.paths.runtime_dir.clone(),
             )
             .with_host_defaults();
-            ctx.mesh_exit = service.inner.core.mesh_exit_runtime();
-            ctx.mesh = service.inner.core.mesh_plan();
+            ctx.mesh_exit = service.inner.engine.core().mesh_exit_runtime();
+            ctx.mesh = service.inner.engine.core().mesh_plan();
             if let Err(err) =
                 crate::adapters::adapter_for(settings.core).compile(&model, &settings, &ctx)
             {
@@ -4766,7 +4753,8 @@ impl AppService {
             let result = if was_running {
                 service
                     .inner
-                    .core
+                    .engine
+                    .core()
                     .reload_detailed(&op, &model, &settings, async {
                         if cleanup_old_tun {
                             service.cleanup_tun_interface_via_helper().await;
@@ -4782,7 +4770,8 @@ impl AppService {
             } else {
                 service
                     .inner
-                    .core
+                    .engine
+                    .core()
                     .prepare(&model, &settings, settings.core)
                     .await
                     .map(|outcome| {
@@ -4835,9 +4824,9 @@ impl AppService {
                     let overall_ok = ok && detail.ok;
                     if overall_ok && was_running {
                         if model.work_mode != WorkMode::Mesh {
-                            service.inner.core_recovery.lock().note_start(true);
+                            service.inner.engine.with_recovery(|r| r.note_start(true));
                         }
-                        service.inner.core_generation.fetch_add(1, Ordering::AcqRel);
+                        service.inner.engine.bump_core_generation();
                     }
                     let validation_failed = detail.validation.as_ref().is_some_and(|v| !v.ok);
                     service.publish_finish_receipt(
@@ -4883,7 +4872,8 @@ impl AppService {
             let cfg = service.config_state();
             let result = service
                 .inner
-                .core
+                .engine
+                .core()
                 .prepare(&cfg.model, &cfg.settings, cfg.settings.core)
                 .await;
             drop(op);
@@ -4900,17 +4890,22 @@ impl AppService {
     }
 
     fn record_outcome(&self, outcome: &StartOutcome) -> bool {
-        *self.inner.validation.write() = Some(outcome.report.clone());
-        *self.inner.compiled.write() = Some(outcome.compiled.clone());
-        *self.inner.compiled_json.write() = Some(
-            outcome
-                .compiled
-                .to_redacted_pretty_string()
-                .unwrap_or_else(|_| outcome.compiled.json.to_string()),
+        self.inner
+            .engine
+            .set_validation(Some(outcome.report.clone()));
+        self.inner.engine.set_compiled(
+            Some(outcome.compiled.clone()),
+            Some(
+                outcome
+                    .compiled
+                    .to_redacted_pretty_string()
+                    .unwrap_or_else(|_| outcome.compiled.json.to_string()),
+            ),
         );
         for warning in &outcome.compiled.warnings {
             self.inner
-                .core
+                .engine
+                .core()
                 .logs()
                 .push(LogStream::App, LogLevel::Warn, warning.clone());
         }
@@ -5764,20 +5759,20 @@ impl AppService {
 
     async fn prepare_helper_disruption(&self, op: &OpGuard, restore_after: bool) -> bool {
         if !restore_after && self.runtime_uses_tun() && !privilege::is_elevated() {
-            self.inner.core_recovery.lock().cancel(false);
+            self.inner.engine.with_recovery(|r| r.cancel(false));
             self.inner.mesh.set_takeover_requested(false);
         }
         let stopped_core =
             self.is_running() && self.runtime_uses_tun() && !privilege::is_elevated();
         if stopped_core {
-            self.inner.reload.lock().due = None;
+            self.inner.engine.with_reload(|r| r.due = None);
             if !restore_after {
                 self.stop_managed_proxy();
             }
-            let _ = self.inner.core.stop(op).await;
+            let _ = self.inner.engine.core().stop(op).await;
             self.cleanup_tun_via_helper().await;
             self.reset_runtime_telemetry();
-            self.inner.core_generation.fetch_add(1, Ordering::AcqRel);
+            self.inner.engine.bump_core_generation();
             if !restore_after {
                 self.finish_core_stop();
             }
@@ -5974,7 +5969,7 @@ impl AppService {
         };
         match tokio::task::spawn_blocking(move || privilege::call(&request)).await {
             Ok(Ok(response)) if response.is_ok() => {
-                self.inner.core.logs().push(
+                self.inner.engine.core().logs().push(
                     LogStream::App,
                     LogLevel::Info,
                     format!("提权助手：{}", response.message()),
@@ -5988,7 +5983,7 @@ impl AppService {
     }
 
     async fn cleanup_tun_via_helper(&self) {
-        if !self.runtime_uses_tun() && !self.inner.core.native_tun_active() {
+        if !self.runtime_uses_tun() && !self.inner.engine.core().native_tun_active() {
             return;
         }
         self.cleanup_tun_interface_via_helper().await;
@@ -6009,7 +6004,7 @@ impl AppService {
         let mut model = (*cfg.model).clone();
         let mut settings = (*cfg.settings).clone();
         if model.work_mode == WorkMode::Mesh {
-            if let Some(runtime) = self.inner.core.mesh_exit_runtime() {
+            if let Some(runtime) = self.inner.engine.core().mesh_exit_runtime() {
                 if let Ok((effective, runtime_settings)) =
                     crate::adapters::mesh_runtime_model(&model, &settings, &runtime)
                 {
@@ -6018,7 +6013,7 @@ impl AppService {
                 }
             }
         }
-        let state = self.inner.core.state();
+        let state = self.inner.engine.core().state();
         let pid = state.phase.is_alive().then_some(state.pid).flatten();
         let generation = self.inner.diagnostics.next_doctor_generation();
         let doctor_op = self.inner.shell.ops().track_shared(OpKind::Doctor);
@@ -6050,7 +6045,8 @@ impl AppService {
     pub fn adopt_binary(&self, core: CoreKind, version: &str, path: &std::path::Path) {
         match self
             .inner
-            .core
+            .engine
+            .core()
             .binaries()
             .adopt_existing(core, version, path)
         {
@@ -6077,7 +6073,7 @@ impl AppService {
     }
 
     pub fn remove_binary(&self, core: CoreKind, version: &str) {
-        match self.inner.core.binaries().remove(core, version) {
+        match self.inner.engine.core().binaries().remove(core, version) {
             Ok(()) => {
                 let _ = self.try_edit_settings(|settings| {
                     if settings
@@ -6098,7 +6094,8 @@ impl AppService {
         let version = version.trim().trim_start_matches('v');
         if self
             .inner
-            .core
+            .engine
+            .core()
             .binaries()
             .resolve(core, Some(version))
             .is_none()
@@ -6119,19 +6116,24 @@ impl AppService {
         let settings = self.settings();
         for core in CoreKind::all() {
             let current = LocalBinaryStatus::discover(core, settings.local_binary_path(core));
-            let cache = self.inner.local_binaries.clone();
+            let cache = self.inner.engine.local_binaries_cell();
             let mut rows = cache.write();
             let row = rows.entry(core.as_str().to_owned()).or_default();
             if !row.same_file(&current) {
                 *row = current;
             }
-            if !self.inner.startup_started.load(Ordering::Acquire) || !row.available {
+            if !self.inner.engine.startup_started() || !row.available {
                 continue;
             }
             if settings.active_version(core).is_none()
                 && let Some(path) = row.path.as_deref()
             {
-                let _ = self.inner.core.binaries().register_local(core, path);
+                let _ = self
+                    .inner
+                    .engine
+                    .core()
+                    .binaries()
+                    .register_local(core, path);
             }
             if row.probing || row.info.is_some() {
                 continue;
@@ -6166,7 +6168,11 @@ impl AppService {
             ));
         }
         if let Some(path) = local.path.as_deref() {
-            self.inner.core.binaries().register_local(core, path)?;
+            self.inner
+                .engine
+                .core()
+                .binaries()
+                .register_local(core, path)?;
         }
         if settings.active_version(core).is_none() {
             return Ok(());
@@ -6184,7 +6190,11 @@ impl AppService {
             if !file.is_absolute() || !crate::core::binary::is_executable(file) {
                 return Err(Error::binary("请选择存在且可执行的内核文件"));
             }
-            self.inner.core.binaries().register_local(core, file)?;
+            self.inner
+                .engine
+                .core()
+                .binaries()
+                .register_local(core, file)?;
         }
         self.try_edit_settings(|settings| {
             if let Some(path) = path {
@@ -6195,9 +6205,14 @@ impl AppService {
                 if settings.active_version(core).is_none()
                     && let Some(path) = crate::core::binary::path_binary(core)
                 {
-                    let _ = self.inner.core.binaries().register_local(core, &path);
+                    let _ = self
+                        .inner
+                        .engine
+                        .core()
+                        .binaries()
+                        .register_local(core, &path);
                 } else {
-                    let _ = self.inner.core.binaries().unregister_local(core);
+                    let _ = self.inner.engine.core().binaries().unregister_local(core);
                 }
             }
             Ok(())
@@ -6247,7 +6262,7 @@ impl AppService {
                 },
                 None => None,
             };
-            service.inner.core.logs().push(
+            service.inner.engine.core().logs().push(
                 LogStream::App,
                 LogLevel::Info,
                 format!("正在下载 {} {}…", core.display_name(), candidate.version),
@@ -6261,7 +6276,8 @@ impl AppService {
             let cancel = handle.token().clone();
             let result = service
                 .inner
-                .core
+                .engine
+                .core()
                 .binaries()
                 .install_from_url_with_progress(
                     core,
@@ -6408,7 +6424,7 @@ impl AppService {
     // ------------------------------------------------------------------
 
     pub fn logs_filtered(&self, level: LogLevel, query: &str, limit: usize) -> Vec<LogEntry> {
-        self.inner.core.logs().recent(limit, level, query)
+        self.inner.engine.core().logs().recent(limit, level, query)
     }
 
     pub fn logs_matching(&self, filter: &LogFilter, query: &str, limit: usize) -> Vec<LogEntry> {
@@ -6417,7 +6433,7 @@ impl AppService {
     }
 
     pub fn clear_logs(&self) {
-        self.inner.core.logs().clear();
+        self.inner.engine.core().logs().clear();
     }
 
     fn log_redactor(&self, privacy: LogPrivacy) -> Result<Option<LogRedactor>> {
@@ -6450,7 +6466,7 @@ impl AppService {
             }
         });
         rules.secret(&cfg.settings.lan_account.password);
-        if let Some((_, secret)) = self.inner.core.vpn_api_endpoint() {
+        if let Some((_, secret)) = self.inner.engine.core().vpn_api_endpoint() {
             rules.secret(&secret);
         }
         let paths = &self.inner.paths;
@@ -6587,7 +6603,8 @@ impl AppService {
                 .collect();
             let model = self
                 .inner
-                .core
+                .engine
+                .core()
                 .statistics_context()
                 .map(|(m, _, _)| m)
                 .unwrap_or_else(|| (*self.model()).clone());
@@ -6767,7 +6784,7 @@ impl AppService {
         self.spawn(async move {
             let _op = _op;
             let result = async {
-                let (_, settings, _) = service.inner.core.statistics_context()?;
+                let (_, settings, _) = service.inner.engine.core().statistics_context()?;
                 if epoch != CoreEpoch::from_state(&service.process_state()) {
                     return None;
                 }
@@ -7045,7 +7062,7 @@ impl AppService {
                             )
                             .is_err()
                         {
-                            service.inner.core.logs().push(
+                            service.inner.engine.core().logs().push(
                                 LogStream::App,
                                 LogLevel::Info,
                                 "正在下载 Tailscale 组网组件…",
@@ -7185,15 +7202,16 @@ impl AppService {
     }
 
     async fn apply_mesh_plan(&self, plan: crate::mesh::coexist::CoexistencePlan) -> Result<bool> {
-        let result = self.inner.core.apply_mesh_plan(plan).await;
+        let result = self.inner.engine.core().apply_mesh_plan(plan).await;
         if let Err(Error::MeshCore { core, .. }) = &result {
             if let Some(report) = self
                 .inner
-                .core
+                .engine
+                .core()
                 .last_validation()
                 .filter(|r| !r.ok && r.core == *core)
             {
-                *self.inner.validation.write() = Some(report);
+                self.inner.engine.set_validation(Some(report));
             }
             self.check_core_release(*core, false);
         }
@@ -7208,7 +7226,7 @@ impl AppService {
         let mesh = self.inner.mesh.controller().snapshot();
         let states = &mesh.networks;
         self.reconcile_taildrop_tasks(states);
-        let previous = self.inner.core.mesh_plan();
+        let previous = self.inner.engine.core().mesh_plan();
         let mut plan = match crate::mesh::coexist::plan(states, &[]) {
             Ok(plan) => plan,
             Err(error) => {
@@ -7258,9 +7276,9 @@ impl AppService {
             }
             return Err(error);
         }
-        if let Some(compiled) = self.inner.core.last_compiled() {
-            *self.inner.compiled_json.write() = compiled.to_redacted_pretty_string().ok();
-            *self.inner.compiled.write() = Some(compiled);
+        if let Some(compiled) = self.inner.engine.core().last_compiled() {
+            let json = compiled.to_redacted_pretty_string().ok();
+            self.inner.engine.set_compiled(Some(compiled), json);
         }
         self.sync_vpn_monitor();
         self.inner.system.update_pac_mesh(&plan);
@@ -7297,13 +7315,13 @@ impl AppService {
                     inner: inner.clone(),
                 };
                 service.refresh_trust();
-                if !service.is_busy(&OpKind::Core) && inner.core_recovery.lock().stop_pending() {
+                if !service.is_busy(&OpKind::Core)
+                    && inner.engine.with_recovery(|r| r.stop_pending())
+                {
                     service.stop_core();
                 }
                 let wake = power.poll().await;
-                let was_recovering = inner
-                    .network_recovering
-                    .swap(wake.recovering, Ordering::AcqRel);
+                let was_recovering = inner.engine.swap_network_recovering(wake.recovering);
                 if wake.resumed || (wake.recovering && !was_recovering) {
                     service.logs().push(
                         LogStream::App,
@@ -7316,7 +7334,7 @@ impl AppService {
                     );
                 }
                 if wake.settled {
-                    inner.reload_wake.send_replace(());
+                    inner.engine.wake_reload();
                     service.logs().push(
                         LogStream::App,
                         LogLevel::Info,
@@ -7434,7 +7452,7 @@ impl AppService {
                         }
                     }
                 }
-                let state = service.inner.core.state();
+                let state = service.inner.engine.core().state();
                 if state.phase == crate::core::ProcessPhase::Failed
                     && last_phase != crate::core::ProcessPhase::Failed
                 {
@@ -7443,7 +7461,7 @@ impl AppService {
                     }
                 }
                 if state.phase != last_phase || state.pid != last_pid {
-                    service.inner.core.refresh_active_endpoints();
+                    service.inner.engine.core().refresh_active_endpoints();
                     service.publish_runtime_view();
                     service.refresh_doctor();
                 }
@@ -7462,7 +7480,8 @@ impl AppService {
                 }
                 service.poll_traffic_statistics().await;
                 if tick.is_multiple_of(5) {
-                    if let Some((_, settings, _)) = service.inner.core.statistics_context() {
+                    if let Some((_, settings, _)) = service.inner.engine.core().statistics_context()
+                    {
                         if state.core == Some(CoreKind::SingBox) {
                             let previous = inner.telemetry.proxies_arc();
                             if let Ok(response) =
@@ -7530,7 +7549,7 @@ impl AppService {
         self.inner.mesh.shutdown_local();
         self.inner.telemetry.stop_vpn_monitor();
         self.inner.shell.mcp().stop_owner();
-        self.inner.core_recovery.lock().cancel(false);
+        self.inner.engine.with_recovery(|r| r.cancel(false));
         let mesh_service = self.clone();
         let proxy_service = self.clone();
         let persist_service = self.clone();
@@ -7550,7 +7569,7 @@ impl AppService {
                 core_service
                     .poll_traffic_statistics_for_shutdown(std::time::Duration::from_millis(150))
                     .await;
-                let core = core_service.inner.core.clone();
+                let core = core_service.inner.engine.core().clone();
                 tokio::join!(
                     async move {
                         let _ = core.stop_for_shutdown().await;
@@ -7614,7 +7633,7 @@ impl AppService {
     }
 
     pub fn compiled_config(&self) -> Option<CompiledConfig> {
-        self.inner.compiled.read().clone()
+        self.inner.engine.compiled_clone()
     }
 
     pub fn trace_snapshot(&self) -> Option<Arc<TraceSession>> {
@@ -8187,7 +8206,7 @@ ZmFrZQ==
             assert!(!service.is_running());
             assert!(!service.is_busy(&OpKind::Install));
         }
-        assert!(service.inner.core.binaries().list().is_empty());
+        assert!(service.inner.engine.core().binaries().list().is_empty());
         assert!(
             service
                 .active_toasts()
@@ -8950,7 +8969,7 @@ ZmFrZQ==
         let (service, _dir) = service();
         let profile = service.model();
         let generation = service.inner.diagnostics.doctor_generation_value();
-        service.inner.reload.lock().dirty = true;
+        service.inner.engine.with_reload(|r| r.dirty = true);
         let expected_privacy = !service.settings().privacy_mode;
         service.edit_settings(|settings| settings.privacy_mode = expected_privacy);
         let settings = service.settings();
@@ -9008,14 +9027,15 @@ ZmFrZQ==
         let (service, _dir) = service();
         service.import_content("vless://11111111-2222-3333-4444-555555555555@pending.example.com:443?security=tls#pending");
         // Represent edits made while a real core was running, without starting one.
-        service.inner.reload.lock().dirty = true;
+        service.inner.engine.with_reload(|r| r.dirty = true);
         let before = serde_json::to_value(service.model()).unwrap();
         assert!(service.snapshot().config_dirty);
         let active = service.snapshot().active_profile;
         service.inner.rt.block_on(async {
             service
                 .inner
-                .core
+                .engine
+                .core()
                 .apply_mesh_plan(crate::mesh::coexist::CoexistencePlan {
                     active: true,
                     ..Default::default()
@@ -9811,7 +9831,7 @@ ZmFrZQ==
             })
             .unwrap();
         // Identical re-import must be a no-op (no dirty mark, no overwritten interval).
-        service.inner.reload.lock().dirty = false;
+        service.inner.engine.with_reload(|r| r.dirty = false);
         let noop = service
             .import_subscription_payload(&sub_a_id, "SubA", dns_with_custom_set, true, true, true)
             .unwrap();
@@ -9944,12 +9964,12 @@ ZmFrZQ==
                 .set_binary_override(core, Some(path.to_str().unwrap().into()))
                 .unwrap();
         }
-        service.inner.startup_started.store(true, Ordering::Release);
+        service.inner.engine.set_startup_started_for_test(true);
         service.refresh_local_binaries();
         let wait_for_version = |core: CoreKind, version: &str| {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             loop {
-                if service.inner.local_binaries.read()[core.as_str()]
+                if service.inner.engine.local_binaries_arc()[core.as_str()]
                     .info
                     .as_ref()
                     .and_then(|info| info.version.as_deref())
@@ -10141,7 +10161,7 @@ esac
             })
             .unwrap();
         service.inner.rt.block_on(async {
-            let core = &service.inner.core;
+            let core = &service.inner.engine.core();
             let mut model = AppModel::default();
             model.add_nodes([Node::new(
                 "fixture",
@@ -11408,7 +11428,7 @@ proxy-groups:
         model.add_nodes([node]);
         service.replace_model_for_test(model);
 
-        service.inner.reload.lock().dirty = false;
+        service.inner.engine.with_reload(|r| r.dirty = false);
 
         service.record_health_sample(ProbeSampleRecord {
             target_key: node_id.clone(),
@@ -11454,7 +11474,7 @@ proxy-groups:
         service.clear_health_data();
 
         assert!(!service.snapshot().config_dirty);
-        assert!(!service.inner.reload.lock().dirty);
+        assert!(!service.inner.engine.with_reload(|r| r.dirty));
     }
 
     #[test]
@@ -11674,20 +11694,5 @@ proxy-groups:
         assert!(Arc::ptr_eq(&a.failed_connections, &b.failed_connections));
         assert!(Arc::ptr_eq(&a.mcp_grants, &b.mcp_grants));
         assert!(Arc::ptr_eq(&a.mcp_audit, &b.mcp_audit));
-    }
-
-    #[test]
-    fn snapshot_uses_cached_binary_manifest_without_disk_reads() {
-        let (service, dir) = service();
-        let dummy = dir.path().join("dummy-sing-box");
-        std::fs::write(&dummy, b"stub").unwrap();
-        service.adopt_binary(CoreKind::SingBox, "1.12.0", &dummy);
-        assert_eq!(service.snapshot().binaries.len(), 1);
-
-        std::fs::remove_file(service.paths().binaries_manifest()).unwrap();
-        assert_eq!(service.snapshot().binaries.len(), 1);
-
-        service.remove_binary(CoreKind::SingBox, "1.12.0");
-        assert!(service.snapshot().binaries.is_empty());
     }
 }

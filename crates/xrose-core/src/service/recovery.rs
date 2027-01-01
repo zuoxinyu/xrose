@@ -82,7 +82,8 @@ impl AppService {
         }
         let (model, settings, _) = self
             .inner
-            .core
+            .engine
+            .core()
             .statistics_context()
             .ok_or_else(|| Error::config("没有可恢复的代理配置"))?;
         if model.work_mode == WorkMode::Mesh {
@@ -92,7 +93,8 @@ impl AppService {
             .await?;
         let outcome = self
             .inner
-            .core
+            .engine
+            .core()
             .start(op, &model, &settings, settings.core)
             .await?;
         if !self.record_outcome(&outcome) || !outcome.started {
@@ -107,7 +109,7 @@ impl AppService {
     pub(super) fn schedule_proxy_recovery(&self) {
         let cfg = self.config_state();
         if self.inner.shutting_down.load(Ordering::Acquire)
-            || self.inner.network_recovering.load(Ordering::Acquire)
+            || self.inner.engine.is_network_recovering()
             || cfg.model.work_mode == WorkMode::Mesh
         {
             return;
@@ -127,13 +129,14 @@ impl AppService {
                 OpKind::Power,
             ],
             || {
-                let mut intent = self.inner.core_recovery.lock();
-                if intent.target.is_none() {
-                    return None;
-                }
                 let state = self.process_state();
-                let target = intent.claim(&state, Instant::now(), limit)?;
-                Some((target, intent.attempts))
+                self.inner.engine.with_recovery(|intent| {
+                    if intent.target.is_none() {
+                        return None;
+                    }
+                    let target = intent.claim(&state, Instant::now(), limit)?;
+                    Some((target, intent.attempts))
+                })
             },
         ) else {
             return;
@@ -142,7 +145,10 @@ impl AppService {
         self.spawn(async move {
             let _op = op;
             if service.inner.shutting_down.load(Ordering::Acquire)
-                || service.inner.core_recovery.lock().target.is_none()
+                || service
+                    .inner
+                    .engine
+                    .with_recovery(|intent| intent.target.is_none())
                 || service.model().work_mode == WorkMode::Mesh
             {
                 return;
@@ -153,15 +159,15 @@ impl AppService {
                 format!("自动恢复主代理（第 {attempt}/{limit} 次）"),
             );
             let result = service.recover_proxy(&_op, target).await;
-            let cancelled = service.inner.core_recovery.lock().target.is_none();
+            let cancelled = service
+                .inner
+                .engine
+                .with_recovery(|intent| intent.target.is_none());
             if !cancelled {
-                service
-                    .inner
-                    .last_start_failed
-                    .store(result.is_err(), Ordering::Relaxed);
+                service.inner.engine.set_last_start_failed(result.is_err());
                 match result {
                     Ok(()) => {
-                        service.inner.core_generation.fetch_add(1, Ordering::AcqRel);
+                        service.inner.engine.bump_core_generation();
                         service
                             .logs()
                             .push(LogStream::App, LogLevel::Info, "主代理恢复启动完成");
@@ -176,7 +182,10 @@ impl AppService {
                             Error::Config(_) | Error::Binary(_) | Error::Unsupported(_)
                         ) || attempt >= limit;
                         if terminal {
-                            service.inner.core_recovery.lock().cancel(false);
+                            service
+                                .inner
+                                .engine
+                                .with_recovery(|intent| intent.cancel(false));
                             service.notify(
                                 ToastLevel::Error,
                                 "主代理自动恢复失败，请检查内核和配置后重新启动",
@@ -262,30 +271,34 @@ mod tests {
     fn wake_and_busy_operations_never_consume_the_retry_budget() {
         let dir = tempfile::tempdir().unwrap();
         let service = AppService::with_paths(AppPaths::from_root(dir.path())).unwrap();
-        {
-            let mut intent = service.inner.core_recovery.lock();
+        service.inner.engine.with_recovery(|intent| {
             intent.note_start(true);
             intent.due = Some(Instant::now());
-        }
-        service
-            .inner
-            .network_recovering
-            .store(true, Ordering::Release);
+        });
+        service.inner.engine.set_network_recovering_for_test(true);
         service.schedule_proxy_recovery();
         assert!(!service.is_busy(&OpKind::Core));
         let mesh_guard = service.hold_busy_for_test(OpKind::Mesh);
-        service
-            .inner
-            .network_recovering
-            .store(false, Ordering::Release);
+        service.inner.engine.set_network_recovering_for_test(false);
         service.schedule_proxy_recovery();
         drop(mesh_guard);
-        assert_eq!(service.inner.core_recovery.lock().attempts, 0);
+        assert_eq!(
+            service.inner.engine.with_recovery(|intent| intent.attempts),
+            0
+        );
         let core_guard = service.hold_busy_for_test(OpKind::Core);
         service.stop_core();
-        service.inner.core_recovery.lock().note_start(true);
+        service
+            .inner
+            .engine
+            .with_recovery(|intent| intent.note_start(true));
         drop(core_guard);
-        assert!(service.inner.core_recovery.lock().target.is_none());
+        assert!(
+            service
+                .inner
+                .engine
+                .with_recovery(|intent| intent.target.is_none())
+        );
     }
 
     #[test]
@@ -293,19 +306,23 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let service = AppService::with_paths(AppPaths::from_root(dir.path())).unwrap();
         for unified in [false, true] {
-            {
-                let mut intent = service.inner.core_recovery.lock();
+            service.inner.engine.with_recovery(|intent| {
                 intent.note_start(false);
                 intent.note_start(true);
                 intent.claim(&ProcessState::default(), Instant::now(), 5);
                 assert!(intent.pending());
-            }
+            });
             if unified {
                 service.toggle_proxy_and_mesh();
             } else {
                 service.stop_core();
             }
-            assert!(service.inner.core_recovery.lock().target.is_none());
+            assert!(
+                service
+                    .inner
+                    .engine
+                    .with_recovery(|intent| intent.target.is_none())
+            );
             assert!(!service.is_busy(&OpKind::Core));
         }
     }

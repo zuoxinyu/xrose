@@ -29,7 +29,7 @@ impl AppService {
         {
             return Ok(None);
         }
-        let binary = self.inner.core.resolve_binary(core, settings)?;
+        let binary = self.inner.engine.core().resolve_binary(core, settings)?;
         crate::core::binary::probe_version(&binary)
             .await
             .map(Some)

@@ -387,11 +387,7 @@ impl AppService {
             }
             return Ok(());
         }
-        if self
-            .inner
-            .network_recovering
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
+        if self.inner.engine.is_network_recovering() {
             return Ok(());
         }
         self.logs().push(
@@ -412,7 +408,7 @@ impl AppService {
         self.inner
             .mesh
             .with_connection_errors_mut(|errors| errors.remove(id));
-        self.inner.core.logs().push(
+        self.inner.engine.core().logs().push(
             LogStream::App,
             LogLevel::Info,
             format!("已重新启动 {} 组网连接", provider.label()),
@@ -458,7 +454,7 @@ impl AppService {
             }
         }
         let profile_id = profile.id.clone();
-        let mut preflight = self.inner.core.mesh_plan();
+        let mut preflight = self.inner.engine.core().mesh_plan();
         preflight.active = true;
         preflight.transport_process = self.mesh_transport_process();
         if let Err(error) = self.apply_mesh_plan(preflight).await {

@@ -106,7 +106,7 @@ impl AppService {
         self.ensure_helper().await.map_err(Error::other)?;
         self.inner.mesh.controller().refresh().await?;
         let old_model = self.model();
-        let old_runtime = self.inner.core.mesh_exit_runtime();
+        let old_runtime = self.inner.engine.core().mesh_exit_runtime();
         let previous_client = self.inner.mesh.client_profile_clone();
         let active = self
             .active_profile_id()
@@ -221,7 +221,7 @@ impl AppService {
                 candidate.nodes.push(runtime.node.clone());
             }
             self.reconcile_mesh().await?;
-            self.inner.core.set_mesh_exit(Some(runtime));
+            self.inner.engine.core().set_mesh_exit(Some(runtime));
             let applied_settings = self
                 .activate_mesh_runtime(op, &candidate, was_running)
                 .await?;
@@ -325,16 +325,17 @@ impl AppService {
                         .is_ok();
                 }
             }
-            self.inner.core.set_mesh_exit(old_runtime);
+            self.inner.engine.core().set_mesh_exit(old_runtime);
             if was_running {
                 restored &= self
                     .inner
-                    .core
+                    .engine
+                    .core()
                     .reload(op, &old_model, &self.settings(), async {})
                     .await
                     .is_ok_and(|outcome| outcome.started && outcome.report.ok);
             } else {
-                restored &= self.inner.core.stop(op).await.is_ok();
+                restored &= self.inner.engine.core().stop(op).await.is_ok();
             }
             restored &= self.reconcile_mesh().await.is_ok();
             if old_model.work_mode != WorkMode::Mesh {
@@ -368,8 +369,8 @@ impl AppService {
             self.paths().runtime_dir.clone(),
         )
         .with_host_defaults();
-        ctx.mesh_exit = self.inner.core.mesh_exit_runtime();
-        ctx.mesh = self.inner.core.mesh_plan();
+        ctx.mesh_exit = self.inner.engine.core().mesh_exit_runtime();
+        ctx.mesh = self.inner.engine.core().mesh_plan();
         crate::adapters::adapter_for(settings.core).compile(model, &settings, &ctx)?;
         self.ensure_core_binary(&mut settings).await?;
         self.ensure_rule_sets(model, &settings)
@@ -377,12 +378,14 @@ impl AppService {
             .map_err(Error::other)?;
         let outcome = if running {
             self.inner
-                .core
+                .engine
+                .core()
                 .reload(op, model, &settings, async {})
                 .await?
         } else {
             self.inner
-                .core
+                .engine
+                .core()
                 .start(op, model, &settings, settings.core)
                 .await?
         };
@@ -510,7 +513,8 @@ impl AppService {
             self.reconcile_mesh().await?;
         }
         self.inner
-            .core
+            .engine
+            .core()
             .set_mesh_exit(Some(self.mesh_exit_runtime(model, &profile)?));
         self.inner.mesh.with_reconnect(|r| {
             r.remember(profile.provider, &profile.id, profile.auto_reconnect);
@@ -560,7 +564,7 @@ impl AppService {
             }
             self.inner.mesh.take_client_profile();
         }
-        self.inner.core.set_mesh_exit(None);
+        self.inner.engine.core().set_mesh_exit(None);
         Ok(())
     }
 }

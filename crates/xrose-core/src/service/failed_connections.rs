@@ -16,14 +16,19 @@ impl AppService {
         self.logs().set_core_line_observer(move |stream, line| {
             let Some(inner) = weak.upgrade() else { return };
             let service = AppService { inner };
-            service.inner.core.observe_core_log_line(stream, line);
+            service
+                .inner
+                .engine
+                .core()
+                .observe_core_log_line(stream, line);
             let core = service
                 .process_state()
                 .core
                 .unwrap_or_else(|| service.settings().core);
             let model = service
                 .inner
-                .core
+                .engine
+                .core()
                 .statistics_context()
                 .map(|(m, _, _)| m)
                 .unwrap_or_else(|| (*service.model()).clone());

@@ -265,12 +265,9 @@ impl AppService {
     fn switch_session_current(&self, expected: &ProcessState) -> bool {
         let actual = self.process_state();
         same_session(&actual, expected)
-            && !self
-                .inner
-                .network_recovering
-                .load(std::sync::atomic::Ordering::Acquire)
+            && !self.inner.engine.is_network_recovering()
             && !self.is_busy(&OpKind::Core)
-            && !self.inner.reload.lock().dirty
+            && !self.inner.engine.with_reload(|r| r.dirty)
     }
 
     pub(super) fn start_node_switch_scheduler(&self) {
@@ -295,8 +292,7 @@ impl AppService {
                 }
                 let due = |g: &OutboundGroup| states.get(&g.id).and_then(|s| s.due);
                 let group = service
-                    .inner
-                    .core
+                    .inner.engine.core()
                     .managed_probe_groups()
                     .into_iter()
                     .filter(|g| g.members.len() > 1 && due(g).is_none_or(|t| t <= Instant::now()))
@@ -319,7 +315,7 @@ impl AppService {
                 let state = states.entry(group.id.clone()).or_default();
                 // Dropping the round cancels its isolated probe when the user stops or applies.
                 let result = tokio::select! {
-                    res = service.measure_group(&service.inner.core, &process, &group, state, true) => res,
+                    res = service.measure_group(&service.inner.engine.core(), &process, &group, state, true) => res,
                     _ = service.wait_for_switch_cancel(&process) => Ok(None),
                 };
                 drop(probe_op);
@@ -471,7 +467,7 @@ impl AppService {
                                     } else {
                                         "出口分流已按性能优先策略切换节点".into()
                                     };
-                                    service.inner.core.logs().push(
+                                    service.inner.engine.core().logs().push(
                                         LogStream::App,
                                         LogLevel::Info,
                                         message,
@@ -507,10 +503,7 @@ impl AppService {
 
     fn exit_switch_session_current(&self, core: &CoreManager, expected: &ProcessState) -> bool {
         same_session(&core.state(), expected)
-            && !self
-                .inner
-                .network_recovering
-                .load(std::sync::atomic::Ordering::Acquire)
+            && !self.inner.engine.is_network_recovering()
             && !self.is_busy(&OpKind::Core)
             && !self.is_busy(&OpKind::ExitPolicy)
     }
@@ -530,7 +523,7 @@ impl AppService {
         recover: bool,
         scores: Option<(f32, f32)>,
     ) -> bool {
-        self.inner.core.logs().push(
+        self.inner.engine.core().logs().push(
             LogStream::App,
             LogLevel::Info,
             if recover {
@@ -541,7 +534,8 @@ impl AppService {
         );
         match self
             .inner
-            .core
+            .engine
+            .core()
             .switch_managed_node(op, process, group, id)
             .await
         {
@@ -562,7 +556,8 @@ impl AppService {
                         "已按性能优先策略切换节点".into()
                     };
                     self.inner
-                        .core
+                        .engine
+                        .core()
                         .logs()
                         .push(LogStream::App, LogLevel::Info, message);
                 }
@@ -597,7 +592,7 @@ impl AppService {
             return Ok(None);
         };
         let url = group.url.as_deref().unwrap_or(&settings.urltest_url);
-        let bypass_tun = self.inner.core.native_tun_active();
+        let bypass_tun = self.inner.engine.core().native_tun_active();
         let mode = group.switch_mode();
         let current_settings = self.settings();
         let latency_mode = current_settings.http_latency_mode;

@@ -1,13 +1,15 @@
 //! Pending configuration reloads. A failed attempt stays dirty until the next
 //! edit or an explicit retry, so a bad configuration cannot cause a restart loop.
 
-use super::*;
-use std::time::{Duration, Instant};
-
-const EDIT_DELAY: Duration = Duration::from_millis(500);
-
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
+
+use super::*;
+
+const EDIT_DELAY: Duration = Duration::from_millis(500);
 
 #[derive(Default)]
 pub(super) struct ReloadState {
@@ -85,17 +87,17 @@ impl AppService {
     /// and statistics polling can take seconds and must not gate reloads.
     pub(super) fn start_reload_worker(&self) {
         let weak = Arc::downgrade(&self.inner);
-        let mut wake = self.inner.reload_wake.subscribe();
+        let mut wake = self.inner.engine.subscribe_reload_wake();
         self.spawn(async move {
             loop {
                 let Some(inner) = weak.upgrade() else { break };
                 let service = AppService { inner };
                 let deadline = if service.is_running()
-                    && !service.inner.network_recovering.load(Ordering::Acquire)
+                    && !service.inner.engine.is_network_recovering()
                     && !service.is_busy(&OpKind::Core)
                     && !service.is_busy(&OpKind::Helper)
                 {
-                    service.inner.reload.lock().due
+                    service.inner.engine.with_reload(|r| r.due)
                 } else {
                     None
                 };
@@ -120,32 +122,37 @@ impl AppService {
         self.schedule_exit_gateway_refresh();
         if self.is_running() || self.is_busy(&OpKind::Core) {
             let settings = self.settings();
-            let mut reload = self.inner.reload.lock();
-            reload.dirty = true;
-            reload.schedule(settings.hot_reload, Instant::now());
-            self.inner.reload_wake.send_replace(());
+            self.inner.engine.with_reload(|reload| {
+                reload.dirty = true;
+                reload.schedule(settings.hot_reload, Instant::now());
+            });
+            self.inner.engine.wake_reload();
         }
     }
 
     pub(super) fn reload_preference_changed(&self) {
         let settings = self.settings();
-        let mut reload = self.inner.reload.lock();
-        reload.schedule(settings.hot_reload && self.is_running(), Instant::now());
-        self.inner.reload_wake.send_replace(());
+        let running = self.is_running();
+        self.inner.engine.with_reload(|reload| {
+            reload.schedule(settings.hot_reload && running, Instant::now());
+        });
+        self.inner.engine.wake_reload();
     }
 
     pub(super) fn finish_config_apply(&self, model: &AppModel, settings: &Settings) {
         let cfg = self.config_state();
-        let mut reload = self.inner.reload.lock();
-        if reload.force_immediate && self.is_running() {
-            reload.dirty = true;
-            reload.due = Some(Instant::now());
-            return;
-        }
-        reload.force_immediate = false;
-        reload.dirty =
-            *cfg.model != *model || cfg.settings.requires_core_restart(settings, &cfg.model);
-        reload.schedule(cfg.settings.hot_reload && self.is_running(), Instant::now());
+        let running = self.is_running();
+        self.inner.engine.with_reload(|reload| {
+            if reload.force_immediate && running {
+                reload.dirty = true;
+                reload.due = Some(Instant::now());
+                return;
+            }
+            reload.force_immediate = false;
+            reload.dirty =
+                *cfg.model != *model || cfg.settings.requires_core_restart(settings, &cfg.model);
+            reload.schedule(cfg.settings.hot_reload && running, Instant::now());
+        });
     }
 
     /// Claim the operation and consume the queued edit together. A concurrent
@@ -156,29 +163,29 @@ impl AppService {
             .shell
             .ops()
             .try_acquire_if(&[OpKind::Core], &[], || {
-                let mut reload = self.inner.reload.lock();
-                if automatic
-                    && (!(settings.hot_reload || reload.force_immediate)
-                        || self.inner.network_recovering.load(Ordering::Acquire)
-                        || !self.is_running()
-                        || !reload.ready(Instant::now()))
-                {
-                    return None;
-                }
-                reload.due = None;
-                reload.force_immediate = false;
-                let seq = self.inner.apply_seq.fetch_add(1, Ordering::SeqCst) + 1;
-                reload.target_seq = seq;
-                Some(seq)
+                self.inner.engine.with_reload(|reload| {
+                    if automatic
+                        && (!(settings.hot_reload || reload.force_immediate)
+                            || self.inner.engine.is_network_recovering()
+                            || !self.is_running()
+                            || !reload.ready(Instant::now()))
+                    {
+                        return None;
+                    }
+                    reload.due = None;
+                    reload.force_immediate = false;
+                    let seq = self.inner.engine.next_apply_seq();
+                    reload.target_seq = seq;
+                    Some(seq)
+                })
             })
     }
 
     pub(super) fn publish_apply_receipt(&self, receipt: ApplyReceipt) {
-        {
-            let mut reload = self.inner.reload.lock();
+        self.inner.engine.with_reload(|reload| {
             reload.applied_seq = reload.applied_seq.max(receipt.seq);
-        }
-        let _ = self.inner.reload_done_tx.send(receipt);
+        });
+        self.inner.engine.send_apply_receipt(receipt);
     }
 }
 
@@ -292,7 +299,7 @@ exec sleep 90
         service.select_node("proxy", &node_id);
         wait(|| {
             !service.is_busy(&OpKind::Core)
-                && service.inner.core.applied_work_mode() == Some(WorkMode::Proxy)
+                && service.inner.engine.core().applied_work_mode() == Some(WorkMode::Proxy)
         });
         assert_ne!(service.process_state().pid, direct_pid);
         assert_eq!(service.tray_status().indicator, TrayIndicator::Proxy);
@@ -317,7 +324,7 @@ exec sleep 90
         service.select_direct_mode().unwrap();
         wait(|| {
             !service.is_busy(&OpKind::Core)
-                && service.inner.core.applied_work_mode() == Some(WorkMode::Direct)
+                && service.inner.engine.core().applied_work_mode() == Some(WorkMode::Direct)
         });
         assert_eq!(
             service.model().group("proxy").unwrap().selected.as_deref(),
@@ -356,7 +363,7 @@ exec sleep 90
         });
         service.set_dns_enabled(false);
         wait(|| !service.is_busy(&OpKind::Core) && !service.snapshot().config_dirty);
-        let (applied, _, _) = service.inner.core.statistics_context().unwrap();
+        let (applied, _, _) = service.inner.engine.core().statistics_context().unwrap();
         assert!(!applied.dns.enabled);
         let good_pid = service.process_state().pid.unwrap();
         let good = fs::read_to_string(&config).unwrap();
@@ -418,7 +425,7 @@ exec sleep 90
                 && !service.snapshot().config_dirty
         });
         assert_eq!(
-            service.inner.core.last_config_path(),
+            service.inner.engine.core().last_config_path(),
             Some(service.paths().generated_config("sing-box"))
         );
         drop(api);

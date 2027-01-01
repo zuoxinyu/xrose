@@ -26,18 +26,22 @@ impl VpnMonitorState {
 impl AppService {
     /// Align the OpenVPN gRPC status stream with the currently running sing-box core.
     pub(super) fn sync_vpn_monitor(&self) {
-        let state = self.inner.core.state();
+        let state = self.inner.engine.core().state();
         let desired = if state.phase.is_alive() && !self.inner.shutting_down.load(Ordering::Acquire)
         {
-            self.inner.core.vpn_api_endpoint().map(|(port, secret)| {
-                (
-                    state.pid,
-                    state.helper_session.clone(),
-                    state.restarts,
-                    port,
-                    secret,
-                )
-            })
+            self.inner
+                .engine
+                .core()
+                .vpn_api_endpoint()
+                .map(|(port, secret)| {
+                    (
+                        state.pid,
+                        state.helper_session.clone(),
+                        state.restarts,
+                        port,
+                        secret,
+                    )
+                })
         } else {
             None
         };
@@ -69,7 +73,7 @@ impl AppService {
                 if inner.shutting_down.load(Ordering::Acquire) {
                     break;
                 }
-                let state = inner.core.state();
+                let state = inner.engine.core().state();
                 if !state.phase.is_alive()
                     || state.pid != pid
                     || state.helper_session != helper_session
@@ -127,7 +131,7 @@ impl AppService {
                 backoff_ms = (backoff_ms * 2).min(1500);
             }
             if let Some(inner) = weak.upgrade() {
-                let state = inner.core.state();
+                let state = inner.engine.core().state();
                 if !state.phase.is_alive()
                     || state.pid != pid
                     || state.helper_session != helper_session
@@ -164,7 +168,7 @@ impl AppService {
         password: String,
         secret: String,
     ) {
-        let Some((port, api_secret)) = self.inner.core.vpn_api_endpoint() else {
+        let Some((port, api_secret)) = self.inner.engine.core().vpn_api_endpoint() else {
             self.toast(ToastLevel::Error, "内核未运行或未启用 OpenVPN 认证接口");
             return;
         };
@@ -207,7 +211,7 @@ impl AppService {
     }
 
     pub fn cancel_openvpn_challenge(&self, node_id: String, challenge_id: String) {
-        let Some((port, api_secret)) = self.inner.core.vpn_api_endpoint() else {
+        let Some((port, api_secret)) = self.inner.engine.core().vpn_api_endpoint() else {
             self.toast(ToastLevel::Error, "内核未运行或未启用 OpenVPN 认证接口");
             return;
         };

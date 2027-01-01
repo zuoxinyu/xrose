@@ -216,7 +216,10 @@ impl AppService {
             let mut paths = self.paths().clone();
             paths.runtime_dir = paths.runtime_dir.join("mesh-exit-policy").join(&profile.id);
             paths.ensure()?;
-            Arc::new(CoreManager::new(paths, self.inner.core.logs().clone()))
+            Arc::new(CoreManager::new(
+                paths,
+                self.inner.engine.core().logs().clone(),
+            ))
         };
         core.set_exit_bridge(bridge.clone());
         let outcome = if core.state().phase.is_alive() {

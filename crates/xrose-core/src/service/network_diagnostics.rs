@@ -14,11 +14,16 @@ impl AppService {
             .as_ref()
             .ok_or_else(|| Error::config("请先选择组网出口"))?;
         if !self.is_running()
-            || !self.inner.core.native_tun_active()
-            || !self.inner.core.applied_model().is_some_and(|applied| {
-                applied.work_mode == WorkMode::Mesh
-                    && applied.mesh_mode.target.as_ref() == Some(target)
-            })
+            || !self.inner.engine.core().native_tun_active()
+            || !self
+                .inner
+                .engine
+                .core()
+                .applied_model()
+                .is_some_and(|applied| {
+                    applied.work_mode == WorkMode::Mesh
+                        && applied.mesh_mode.target.as_ref() == Some(target)
+                })
             || !self
                 .inner
                 .mesh
@@ -37,7 +42,8 @@ impl AppService {
         }
         let runtime = self
             .inner
-            .core
+            .engine
+            .core()
             .mesh_exit_runtime()
             .ok_or_else(|| Error::config("组网出口不可用，请重新连接"))?;
         crate::adapters::mesh_runtime_model(model, settings, &runtime)
