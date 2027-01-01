@@ -1,6 +1,6 @@
 # 实施计划：配置状态与 AppService 拆分
 
-> 状态：阶段 0–3 已完成 · 统计数据取自 v0.6.2 · 现有分层见[架构说明](ARCHITECTURE.md)
+> 状态：阶段 0–4 已完成 · 统计数据取自 v0.6.2 · 现有分层见[架构说明](ARCHITECTURE.md)
 
 **`AppModel` 的结构不拆，改变它的持有和发布方式；`AppService` 按状态归属拆成组件。** 目标是让读取配置和生成界面快照不再等待任何写入，让互斥关系由类型和模块私有性保证，并为后续数据面后端留出接口。
 
@@ -11,7 +11,7 @@
 | 配置状态分散（阶段 2 已合并） | 原 `model`、`settings`、`revisions`、`active_profile`、`subs`、`profiles` 共 6 把锁，一次保存依次获取其中 3–4 把（现已合并为 `ConfigStore`，读取无锁） |
 | 写路径不统一（阶段 1 已收口） | 原有 `commit_model_change*` / `save_model_change*` 44 处（含测试 8 处）；原地修改后调用 `persist_model*` 25 处，原地写 `model` 的生产代码约 30 处（现已统一收口至 `service/config_store.rs`，`persist_model*` 已删除） |
 | 读路径整体克隆（阶段 2 已改 `Arc`） | 原 `.model()` 231 处，`.settings()` 130 处（现 `model()`、`settings()`、`subscriptions()`、`profiles()` 均返回 `Arc`，设置写入改为字段级编辑） |
-| 互斥依赖字符串 | `set_busy` 115 处，直接 `busy.write()` 50 处，核心 `is_busy` 109 处（含测试），界面引用约 98 处 |
+| 互斥依赖字符串（阶段 4 已收口） | 原 `set_busy` 115 处，直接 `busy.write()` 50 处，核心 `is_busy` 109 处（含测试），界面引用约 98 处（现已全部替换为 `OpKind`、`OpSet`、`OpRegistry` 与 RAII `OpGuard` / `SharedOpGuard`，`CoreManager` 生命周期入口以 `&OpGuard` 为准入参数，代码中已无字符串 `busy` 键） |
 | 操作锁重复 | `CoreManager`、`MeshController` 与统计模块各有 `operation` 异步锁，与 `busy` 键并存 |
 | 内核差异外泄 | `service.rs` 与 `service/` 下 `CoreKind::` 分支 53 处（生产代码约 21 处），界面 16 处 |
 | 单体规模 | `service.rs` 11,989 行（非空 11,471 行），`Inner` 有 86 个字段，其中 56 个带独立锁 |
