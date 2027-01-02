@@ -722,15 +722,24 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn watchdog_can_be_reenabled_after_transaction_verification() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("watchdog-probe.cmd");
+        let trigger = dir.path().join("crash.flag");
+        std::fs::write(
+            &script,
+            "@echo off\r\n:wait\r\nif exist \"%~1\" (\r\n  del /q \"%~1\" >nul 2>&1\r\n  exit /b 1\r\n)\r\nping -n 2 127.0.0.1 >nul 2>&1\r\ngoto wait\r\n",
+        )
+        .unwrap();
+
         let supervisor = ProcessSupervisor::new(LogBus::new(50));
-        let shell = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
-            .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+        let shell =
+            PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32\\cmd.exe");
         let mut spec = SpawnSpec::new(CoreKind::SingBox, shell);
         spec.args = vec![
-            "-NoProfile".into(),
-            "-NonInteractive".into(),
-            "-Command".into(),
-            "Start-Sleep -Milliseconds 600; exit 1".into(),
+            "/D".into(),
+            "/C".into(),
+            script.display().to_string(),
+            trigger.display().to_string(),
         ];
         supervisor
             .start(
@@ -742,9 +751,9 @@ mod tests {
             )
             .await
             .unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        let start_deadline = std::time::Instant::now() + Duration::from_secs(15);
         while supervisor.state().phase == ProcessPhase::Starting
-            && std::time::Instant::now() < deadline
+            && std::time::Instant::now() < start_deadline
         {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -753,12 +762,17 @@ mod tests {
             enabled: true,
             max_retries: 1,
         });
-        while supervisor.state().restarts == 0 && std::time::Instant::now() < deadline {
+        std::fs::write(&trigger, b"1").unwrap();
+        let restart_deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while supervisor.state().restarts == 0
+            && supervisor.state().phase != ProcessPhase::Failed
+            && std::time::Instant::now() < restart_deadline
+        {
             tokio::time::sleep(Duration::from_millis(40)).await;
         }
-        let retried = supervisor.state().restarts;
+        let state = supervisor.state();
         supervisor.stop().await.unwrap();
-        assert_eq!(retried, 1);
+        assert_eq!(state.restarts, 1, "unexpected state: {state:?}");
     }
 
     #[test]
