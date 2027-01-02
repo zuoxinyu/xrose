@@ -355,11 +355,9 @@ impl Probe {
         let is_direct = target.is_direct();
         let mut config = match &target {
             ProbeRoute::Hops(hops) => {
-                let version = if core == CoreKind::Xray {
-                    crate::core::binary::xray_version(binary).await
-                } else {
-                    None
-                };
+                let version = crate::adapters::dataplane_for(core)
+                    .detect_version(binary)
+                    .await;
                 crate::adapters::compile_versioned_probe_hops(core, hops, port, version.as_ref())?
             }
             ProbeRoute::Direct => crate::adapters::compile_direct_probe(core, port),
