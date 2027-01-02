@@ -9,6 +9,7 @@ pub fn is_valid_interface_name(name: &str) -> bool {
 
 /// Returns `true` for virtual/loopback/tunnel interface names that must never
 /// be automatically selected as a core's outbound uplink.
+#[cfg(any(target_os = "macos", test))]
 fn is_excluded_auto_interface(name: &str) -> bool {
     let lower = name.trim().to_ascii_lowercase();
     lower.is_empty()
@@ -29,6 +30,7 @@ fn is_excluded_auto_interface(name: &str) -> bool {
 
 /// Returns `true` when `name` is a PPP / point-to-point dial-up interface that
 /// sing-box's Darwin `auto_detect_interface` cannot automatically bind.
+#[cfg(any(target_os = "macos", test))]
 fn is_ppp_interface_name(name: &str) -> bool {
     let lower = name.trim().to_ascii_lowercase();
     lower.starts_with("ppp") && lower[3..].chars().all(|c| c.is_ascii_digit()) && lower.len() > 3
@@ -36,6 +38,7 @@ fn is_ppp_interface_name(name: &str) -> bool {
 
 /// Decides whether `primary` should override `auto_detect_interface: true` with
 /// an explicit `default_interface` binding.
+#[cfg(any(target_os = "macos", test))]
 fn should_override_auto_detect(primary: &str, point_to_point: bool, tun_or_loopback: bool) -> bool {
     let primary = primary.trim();
     if primary.is_empty() || tun_or_loopback || is_excluded_auto_interface(primary) {

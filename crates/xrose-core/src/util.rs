@@ -86,12 +86,10 @@ fn replace_file_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
     fs::rename(from, to)
 }
 
-fn persist_tempfile_with_retry(
-    mut file: tempfile::NamedTempFile,
-    path: &Path,
-) -> std::io::Result<()> {
+fn persist_tempfile_with_retry(file: tempfile::NamedTempFile, path: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
     {
+        let mut file = file;
         for delay_ms in WINDOWS_REPLACE_RETRY_DELAYS_MS {
             match file.persist(path) {
                 Ok(_) => return Ok(()),
@@ -102,8 +100,12 @@ fn persist_tempfile_with_retry(
                 Err(err) => return Err(err.error),
             }
         }
+        file.persist(path).map(|_| ()).map_err(|e| e.error)
     }
-    file.persist(path).map(|_| ()).map_err(|e| e.error)
+    #[cfg(not(windows))]
+    {
+        file.persist(path).map(|_| ()).map_err(|e| e.error)
+    }
 }
 
 pub fn atomic_write_json<T: serde::Serialize>(path: &Path, value: &T) -> Result<()> {
